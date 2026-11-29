@@ -158,7 +158,7 @@ test('the operator preserves fractional source times and confirms the seven-day 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/creators/company?platform=instagram&creator=' + creator);
     const profile = page.getByRole('region', { name: 'Creator profile' });
-    await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
+    await expect(profile.getByText('Comparable verified organic measurement')).toBeVisible();
     await expect(profile.getByText('Non-comparable measurement')).toBeVisible();
     await expect(profile.getByText('Paid traffic · Window end differs from the seven-day cutoff')).toBeVisible();
   });
@@ -192,6 +192,6 @@ test('the operator preserves fractional source times and confirms the seven-day 
   const lead = page.locator('details.rc-candidate').filter({ hasText: 'Controlled publication' });
   await expect(lead.getByText('Research lead', { exact: true })).toBeVisible();
   await lead.locator('summary').click();
-  await expect(lead.getByText('Comparable organic measurement')).toBeVisible();
+  await expect(lead.getByText('Comparable verified organic measurement')).toBeVisible();
   await expect(lead.getByText('Non-comparable measurement')).toBeVisible();
 });

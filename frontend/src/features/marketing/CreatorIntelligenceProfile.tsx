@@ -12,6 +12,7 @@ import { useMarketing } from './workspace';
 export function PerformanceContext({ creator, platform }: { creator: CreatorDetail; platform: Platform }) {
   const basis = creator.performance_basis?.[platform];
   const history = creator.historical_by_platform[platform];
+  if (basis?.availability === 'non_comparable') return <p>Only non-comparable measurements are available.</p>;
   if (!history || !basis?.observations) return <p>Comparable performance unavailable.</p>;
   return <>
     <p className="hl-note">{basis.scope === 'organic' ? 'Verified organic' : 'Legacy traffic scope unverified'}

@@ -78,11 +78,12 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.getByLabel('Reviewed topic').selectOption(topic);
     await page.getByLabel('Publication recency').selectOption('90');
     await expect(page.getByRole('button', { name: names.bowl, exact: true })).toBeVisible();
+    await expect(page.getByText(/Comparable verified organic performance/)).toBeVisible();
     await page.screenshot({animations: 'disabled', path: join(evidenceDir, '01-desktop-discovery.png')});
     await page.getByRole('button', { name: names.bowl, exact: true }).click();
-    await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
+    await expect(profile.getByText('Comparable verified organic measurement')).toBeVisible();
     await expect(profile.getByText('Observed views 0 · Likes 0 · Comments 0')).toBeVisible();
-    await profile.getByText('Comparable organic measurement').scrollIntoViewIfNeeded();
+    await profile.getByText('Comparable verified organic measurement').scrollIntoViewIfNeeded();
     await page.screenshot({animations: 'disabled', path: join(evidenceDir, '02-desktop-profile.png')});
     await profile.getByRole('button', { name: 'Close profile' }).click();
     await expect(page.getByRole('button', { name: names.bowl, exact: true })).toBeFocused();

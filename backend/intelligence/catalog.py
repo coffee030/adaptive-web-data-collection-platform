@@ -26,6 +26,9 @@ METRIC_DEFINITIONS = {
     "tiktok": "tiktok-video-views-v1",
     "facebook": "facebook-video-views-v1",
 }
+PerformanceAvailability = Literal[
+    "verified_organic", "legacy_unverified", "non_comparable", "unavailable"
+]
 
 
 def seven_day_cutoff(published_at: datetime) -> datetime:
@@ -258,7 +261,12 @@ class Catalog:
                     )
                 continue
             if row.window_end == seven_day_cutoff(post.record.data.published_at):
-                if post.performance is None:
+                if "measurement_counts_unavailable" in reasons:
+                    if len(post.non_comparable) < 10:
+                        post.non_comparable.append(
+                            ExcludedMeasurement(observation=item, reasons=reasons)
+                        )
+                elif post.performance is None:
                     post.performance = item
             elif post.other_window is None:
                 post.other_window = item
@@ -329,6 +337,7 @@ class PostDetail(BaseModel):
 
 class PerformanceBasis(BaseModel):
     scope: Literal["organic", "legacy_unverified"]
+    availability: PerformanceAvailability
     definition: str | None
     observations: int
     first_publication: datetime | None
@@ -386,6 +395,16 @@ def post_detail(post: EligibleContent) -> PostDetail:
     )
 
 
+def performance_availability(
+    posts: list[EligibleContent], strict_organic: bool
+) -> PerformanceAvailability:
+    if any(post.performance is not None for post in posts):
+        return "verified_organic" if strict_organic else "legacy_unverified"
+    if any(post.non_comparable or post.other_window for post in posts):
+        return "non_comparable"
+    return "unavailable"
+
+
 def detail(
     creator: Creator, platform=None, *, extended=False, as_of=None
 ) -> CreatorDetail:
@@ -400,13 +419,13 @@ def detail(
     posts = [post for post in creator.posts if post.record.data.platform in platforms]
     basis = {}
     for key in platforms:
-        measured = [
-            post
-            for post in posts
-            if post.performance and post.record.data.platform == key
-        ]
+        platform_posts = [post for post in posts if post.record.data.platform == key]
+        measured = [post for post in platform_posts if post.performance]
         basis[key] = PerformanceBasis(
             scope="organic" if creator.strict_organic else "legacy_unverified",
+            availability=performance_availability(
+                platform_posts, creator.strict_organic
+            ),
             definition=METRIC_DEFINITIONS.get(key) if creator.strict_organic else None,
             observations=len(measured),
             first_publication=measured[-1].record.data.published_at
