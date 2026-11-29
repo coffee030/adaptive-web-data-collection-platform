@@ -15,7 +15,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.application.jobs import Jobs, database_now
+from backend.application.jobs import ACTIVE_ATTEMPT, Jobs, database_now
 from backend.core.contracts import CollectionError
 from backend.intelligence.indexing import INDEX_CLAIM_WINDOW, Indexing
 from backend.intelligence import commons_works, public_directory, public_feed
@@ -30,6 +30,7 @@ from backend.trends.rss_schedule import poll as poll_google_rss
 from backend.trends.service import poll as poll_wikimedia
 
 from .celery_app import INTELLIGENCE_TASK, MARKETING_TASK, TASK, app
+from .presence import WATCHDOG_SECONDS, detect_offline
 
 LOGGER = logging.getLogger(__name__)
 POLL_SECONDS = 1
@@ -69,13 +70,14 @@ class Dispatcher:
         self.jobs = Jobs(sessions)
         self.publish = publish
         self.broker_resume_at = 0.0
+        self.next_presence_check = 0.0
 
     def recover_one(self) -> bool:
         with self.jobs.sessions.begin() as session:
             row = session.scalar(
                 select(JobRow)
                 .where(
-                    JobRow.status == "running",
+                    JobRow.status.in_(ACTIVE_ATTEMPT),
                     JobRow.lease_expires_at <= func.now(),
                 )
                 .order_by(JobRow.lease_expires_at, JobRow.id)
@@ -89,7 +91,12 @@ class Dispatcher:
             )
             self.jobs._add_event(session, row, "WORKER_LOST", error=error)
             self.jobs.retry(
-                session, row, error, timedelta(seconds=5), kind="RECOVERY_REQUESTED"
+                session,
+                row,
+                error,
+                timedelta(seconds=5),
+                kind="RECOVERY_REQUESTED",
+                delay_from=row.lease_expires_at,
             )
             return True
 
@@ -131,6 +138,9 @@ class Dispatcher:
             return True
 
     def poll(self) -> None:
+        if monotonic() >= self.next_presence_check:
+            self.next_presence_check = monotonic() + WATCHDOG_SECONDS
+            detect_offline(self.jobs.sessions)
         for _ in range(BATCH_SIZE):
             if not self.recover_one():
                 break
