@@ -224,3 +224,49 @@ def test_confirmed_creator_readiness_is_contextual_read_only_and_rechecks_policy
         assert client.get(research + "/" + run["id"]).json() == run
     with store.sessions() as session:
         assert session.scalar(select(func.count()).select_from(ResearchRunRow)) == 2
+
+
+def test_quote_and_survey_history_distinguishes_unavailable_from_zero(pilot):
+    client, store, scope = pilot
+    assert assign_policy(client).is_success
+    bundle = evidence_bundle("a")
+    for row in bundle.values():
+        store.ingest(scope, row["id"], dataset(row))
+    quote = bundle["quote"]
+    for row in (
+        dict(quote, id="usd-zero", currency="USD", amount_minor=0),
+        dict(quote, id="indicative", quote_type="indicative", amount_minor=None),
+        dict(
+            quote,
+            id="expired",
+            observed_at=quote["observed_at"] - timedelta(days=3),
+            valid_until=quote["observed_at"],
+        ),
+        dict(
+            bundle["audience"],
+            id="past-survey",
+            market="GB",
+            period_start=quote["observed_at"] - timedelta(days=150),
+            period_end=quote["observed_at"] - timedelta(days=100),
+        ),
+    ):
+        store.ingest(scope, row["id"], dataset(row))
+    path = DATA + "/partner/creators/a"
+    profile = client.get(path).json()
+    assert {item["data"]["id"] for item in profile["quotes"]} == {"a-quote", "usd-zero"}
+    terms = {item["data"]["id"]: item["data"] for item in profile["commercial_quotes"]}
+    assert (
+        terms["usd-zero"]["currency"] == "USD"
+        and terms["usd-zero"]["amount_minor"] == 0
+    )
+    assert terms["indicative"]["quote_type"] == "indicative"
+    assert terms["indicative"]["amount_minor"] is None
+    assert set(terms) == {"a-quote", "usd-zero", "indicative", "expired"}
+    assert profile["past_audiences"][0]["market"] == "GB"
+    assert "share" not in profile["past_audiences"][0]
+    store.withdraw(scope, "usd-zero")
+    refreshed = client.get(path).json()
+    assert all(
+        item["data"]["id"] != "usd-zero" for item in refreshed["commercial_quotes"]
+    )
+    assert client.get(DATA + "/partner/creators/unknown").status_code == 404

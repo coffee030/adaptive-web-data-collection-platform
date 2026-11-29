@@ -162,6 +162,10 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     const table = comparison.getByRole('region', { name: 'Creator comparison' });
     await expect(table).toBeVisible();
     expect(await table.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+    await table.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => table.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
+    await table.evaluate(node => { node.scrollLeft = 0; });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({animations: 'disabled', path: join(evidenceDir, '06-mobile-comparison.png')});
     await page.keyboard.press('Escape');
@@ -181,10 +185,9 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     expect(receipt).toMatch(/^[0-9a-f]{64}$/);
     await page.goto('/operations/intelligence-datasets');
     const lock = page.getByRole('button', { name: 'Unlock Data Operations' });
-    if (await lock.isVisible()) {
-      await page.getByLabel('Workstation operator credential', { exact: true }).fill(token);
-      await lock.click();
-    }
+    await expect(lock).toBeVisible();
+    await page.getByLabel('Workstation operator credential', { exact: true }).fill(token);
+    await lock.click();
     await page.getByRole('button', { name: 'Load companies' }).click();
     await page.getByLabel('Dataset destination').selectOption(company);
     await page.getByLabel('Dataset ID', {exact: true}).fill('bowl-profile');
@@ -192,12 +195,13 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await expect(page.getByRole('region', {name: 'Dataset status'})).toContainText('bowl-profile');
     page.once('dialog', dialog => dialog.accept());
     await page.getByRole('button', {name: 'Withdraw dataset'}).click();
-    await expect(page.getByRole('region', {name: 'Dataset status'})).toContainText('withdrawn');
+    await expect(page.getByRole('region', {name: 'Dataset status'})).toContainText(/withdrawn/i);
     await page.goto(directory);
     await page.getByRole('button', { name: 'Compare shortlist' }).click();
     await expect(page.getByRole('dialog').getByText('1 selected creators are unavailable in this workspace.')).toBeVisible();
     await expect(page.getByRole('dialog')).not.toContainText(names.bowl);
     expect((await page.request.get(customer + '/bowl')).status()).toBe(404);
+    await expect(page.getByText('Saving company campaign…')).toHaveCount(0);
     const campaign = (await (await page.request.get(base + '/companies/campaigns')).json())[0];
     const saved = await page.request.put(base + '/companies/campaigns/' + campaign.id, {data: {
       version: campaign.version, draft: { ...campaign.draft, evaluation: planInput },
