@@ -13,10 +13,9 @@ from backend.core.contracts import CollectionError, CollectionRunResult
 from backend.core.evidence import EvidenceError, LocalEvidenceStore
 from backend.core.profiles import ProfileError, ProfileRepository
 from backend.core.runner import CollectionRunner
-from backend.persistence.models import JobRow, SourceRow
+from backend.persistence.models import JobRow, ProfileRow, SourceRow
 from backend.persistence.profiles import source_from_row
 from backend.persistence.results import publish_results
-from backend.persistence.models import ProfileRow, SourceRow
 
 from .inputs import Entry
 from .jobs import ACTIVE_ATTEMPT, Job, Jobs, job_from_row
