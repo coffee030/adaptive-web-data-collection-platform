@@ -151,7 +151,10 @@ export function FirstPartyEvidence({ company }: { company: string }) {
       Object.assign(record, {
         name: get('name'),
         description: get('description'),
-        accounts: [{ platform, account_id: get('account') }],
+        accounts: [{
+          platform, account_id: get('account'),
+          ...(fields.has('identity_review') ? { identity_review: 'verified-v1' } : {}),
+        }],
       });
     if (kind === 'content')
       Object.assign(record, {
@@ -160,6 +163,7 @@ export function FirstPartyEvidence({ company }: { company: string }) {
         published_at: time('published'),
         text: get('text'),
         languages: get('language') ? [get('language')] : [],
+        ...(get('format_review') ? { format_review: get('format_review') } : {}),
         reviewed_facts: get('facts')
           .split(',')
           .map((s) => s.trim())
@@ -187,7 +191,16 @@ export function FirstPartyEvidence({ company }: { company: string }) {
         share: Number(get('share')) / 100,
       });
     if (kind === 'performance') {
-      Object.assign(record, { platform, post_id: get('post'), window_end: time('window') });
+      Object.assign(record, {
+        platform, post_id: get('post'), window_end: time('window'),
+        measurement: {
+          account_id: get('account'),
+          window_start: time('window_start'),
+          scope: get('measurement_scope'),
+          definition: get('definition') || null,
+          review: fields.has('measurement_review') ? 'independent-v1' : null,
+        },
+      });
       for (const key of ['views', 'likes', 'comments'])
         if (get(key) !== '') record[key] = Number(get(key));
       if (record.views == null && record.likes == null && record.comments == null) {
@@ -204,6 +217,16 @@ export function FirstPartyEvidence({ company }: { company: string }) {
       commercial_display: fields.has('display'),
       pilot_analytics: fields.has('analytics'),
       company_plan_export: fields.has('export'),
+      reviewed_purposes: {
+        version: 'commercial-lexical-v1',
+        company_id: company,
+        lexical_index_and_retrieval: fields.has('lexical'),
+        local_analytics: fields.has('analytics'),
+        commercial_recommendation: fields.has('recommendation'),
+        customer_display: fields.has('display'),
+        authenticated_mcp_disclosure: fields.has('mcp'),
+        local_embeddings: false,
+      },
     };
     const ctrl = new AbortController();
     flight.current = ctrl;
@@ -225,7 +248,7 @@ export function FirstPartyEvidence({ company }: { company: string }) {
           cause instanceof ApiError && cause.code === 'receipt_exists'
             ? 'This record already exists with different contents. Review the original before replacing it.'
             : cause instanceof ApiError && cause.status === 403
-              ? 'The operator or supplied permission does not authorize this use.'
+              ? 'This intake requires a configured company policy and permission for every listed use.'
               : 'Check the references, reported dates, permission dates and figures.',
         );
     } finally {
@@ -237,8 +260,8 @@ export function FirstPartyEvidence({ company }: { company: string }) {
     <details className="first-party-entry">
       <summary>Record creator-supplied evidence</summary>
       <p>
-        Use a separate permission record for each type of evidence. Only record material the creator
-        has authorized this company to analyze and display.
+        Use an opaque permission reference for each evidence type. The supported company review
+        uses lexical search and excludes embeddings. Keep private proof in the approved private store.
       </p>
       <form ref={formRef} className="period-form" onSubmit={submit} onChange={change}>
         <fieldset disabled={busy}>
@@ -293,7 +316,7 @@ export function FirstPartyEvidence({ company }: { company: string }) {
             <input type="url" name="url" maxLength={2048} />
           </label>
           <div className="form-pair" key={kind}>
-            {(kind === 'profile' || kind === 'content') && (
+            {(kind === 'profile' || kind === 'content' || kind === 'performance') && (
               <Reference name="account" label="Platform account identifier" />
             )}
             {kind === 'profile' && (
@@ -305,6 +328,10 @@ export function FirstPartyEvidence({ company }: { company: string }) {
                 <label>
                   Profile description
                   <textarea name="description" maxLength={1000} />
+                </label>
+                <label className="check-line">
+                  <input type="checkbox" name="identity_review" />
+                  The linked evidence verifies this creator and platform account.
                 </label>
               </>
             )}
@@ -328,6 +355,15 @@ export function FirstPartyEvidence({ company }: { company: string }) {
                 <label>
                   Reviewed fact references (optional)
                   <input name="facts" placeholder="Comma-separated" />
+                </label>
+                <label>
+                  Reviewed publication format
+                  <select name="format_review">
+                    <option value="">Unverified</option>
+                    <option value="standard-video-v1">Standard video</option>
+                    <option value="short-video-v1">Short video</option>
+                    <option value="social-post-v1">Social post</option>
+                  </select>
                 </label>
               </>
             )}
@@ -363,7 +399,32 @@ export function FirstPartyEvidence({ company }: { company: string }) {
             {kind === 'performance' && (
               <>
                 <Reference name="post" label="Published content record identifier" />
+                <Timestamp name="window_start" label="Measurement window started" />
                 <Timestamp name="window" label="Measurement window ended" />
+                <label>
+                  Measurement scope
+                  <select name="measurement_scope">
+                    <option value="unknown">Unknown or unverified</option>
+                    <option value="organic">Organic</option>
+                    <option value="paid">Paid</option>
+                    <option value="combined">Combined</option>
+                  </select>
+                </label>
+                <label>
+                  Metric definition
+                  <select name="definition">
+                    <option value="">Unverified</option>
+                    <option value="youtube-video-views-v1">YouTube video views</option>
+                    <option value="youtube-engaged-views-v1">YouTube engaged views</option>
+                    <option value="instagram-reel-views-v1">Instagram Reel views</option>
+                    <option value="tiktok-video-views-v1">TikTok video views</option>
+                    <option value="facebook-video-views-v1">Facebook video views</option>
+                  </select>
+                </label>
+                <label className="check-line">
+                  <input type="checkbox" name="measurement_review" />
+                  The independent source verifies this scope, definition and window.
+                </label>
                 <div className="first-party-window">
                   <p>
                     Record the actual end of the source’s measurement window. Historical comparisons
@@ -449,6 +510,18 @@ export function FirstPartyEvidence({ company }: { company: string }) {
             Display in this commercial workspace is authorized.
           </label>
           <label className="check-line">
+            <input type="checkbox" name="lexical" required />
+            Lexical indexing and retrieval are authorized.
+          </label>
+          <label className="check-line">
+            <input type="checkbox" name="recommendation" required />
+            Commercial recommendation and allocation are authorized.
+          </label>
+          <label className="check-line">
+            <input type="checkbox" name="mcp" required />
+            Disclosure through authenticated company MCP clients is authorized.
+          </label>
+          <label className="check-line">
             <input type="checkbox" name="export" />
             Including this evidence in company plan exports is authorized.
           </label>
@@ -465,7 +538,8 @@ export function FirstPartyEvidence({ company }: { company: string }) {
               <>
                 {' '}
                 The reported window matches the linked publication’s seven-day cutoff at{' '}
-                <time>{receipt.performance_window.expected_window_end}</time>.
+                <time>{receipt.performance_window.expected_window_end}</time>. Scope, review and
+                metric definition determine comparison eligibility.
               </>
             )}
             {receipt.performance_window?.status === 'other_window' && (

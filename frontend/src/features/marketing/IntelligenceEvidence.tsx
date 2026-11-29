@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from 'react';
 import { Loading, RequestProblem } from '../../components/feedback';
 import { ApiError } from '../../lib/api';
-import { amount, date, deliverableOptions, languageOptions, platformOptions, visibleFor, isFresh,
+import { amount, date, decisionReason, deliverableOptions, languageOptions, platformOptions, visibleFor, isFresh,
   type ContentEvidence, type DataMode, type EvidenceRef, type History, type Measure, type Observed, type Quote, type Survey } from './intelligence';
 
 export function IntelligenceError({ error, retry }: { error: ApiError; retry: () => void }) {
@@ -53,9 +53,26 @@ export function SourcePost({ post, mode }: { post: ContentEvidence; mode: DataMo
     <blockquote lang={originalLanguage === 'mix' ? undefined : originalLanguage}>{data.text}</blockquote>
     {data.reviewed_facts.length > 0 && <p>Reviewed facts · {data.reviewed_facts.join(', ')}</p>}
     <SourceRef evidence={evidence} />
-    {performance && <div className="hl-history"><p>Observed views {performance.data.views ?? 'Unavailable'} · Likes {performance.data.likes ?? 'Unavailable'} · Comments {performance.data.comments ?? 'Unavailable'}</p>
-      <SourceRef evidence={performance.evidence} /></div>}
+    {performance && <PostMeasurement observation={performance} title={performance.data.measurement ? 'Comparable organic measurement' : 'Legacy seven-day measurement'} />}
+    {post.other_window && visibleFor(mode, post.other_window.evidence) && <PostMeasurement observation={post.other_window} title="Other reported window" />}
+    {post.non_comparable?.filter(item => visibleFor(mode, item.observation.evidence)).map(({ observation, reasons }) =>
+      <PostMeasurement key={observation.evidence.dataset_id + '/' + observation.evidence.row_id} observation={observation} title="Non-comparable measurement" reasons={reasons} />)}
   </article>;
+}
+
+function PostMeasurement({ observation, title, reasons }: {
+  observation: NonNullable<ContentEvidence['performance']>;
+  title: string;
+  reasons?: string[];
+}) {
+  const { data, evidence } = observation;
+  return <div className="hl-history">
+    <strong>{title}</strong>
+    {data.measurement && <p>Scope: {data.measurement.scope} · {data.measurement.definition ?? 'Definition unavailable'}</p>}
+    <p>Observed views {data.views ?? 'Unavailable'} · Likes {data.likes ?? 'Unavailable'} · Comments {data.comments ?? 'Unavailable'}</p>
+    {reasons && <p>{reasons.map(decisionReason).join(' · ')}</p>}
+    <SourceRef evidence={evidence} />
+  </div>;
 }
 
 export function QuoteEvidence({ quote, mode }: { quote: Observed<Quote> | null; mode: DataMode }) {

@@ -58,8 +58,19 @@ interface Post {
 }
 export interface ContentEvidence {
   content: Observed<Post>;
-  performance: Observed<{ views: number | null; likes: number | null; comments: number | null; window_end: string }> | null;
+  performance: Observed<{
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    window_end: string;
+    measurement?: {
+      scope: 'organic' | 'paid' | 'combined' | 'unknown';
+      definition: string | null;
+      window_start: string;
+    };
+  }> | null;
   other_window?: ContentEvidence['performance'];
+  non_comparable?: { observation: NonNullable<ContentEvidence['performance']>; reasons: string[] }[];
 }
 export type MatchBasis = 'name' | 'description' | 'post_text' | 'reviewed_topic' | 'related_content';
 export interface CreatorSummary {
@@ -70,6 +81,7 @@ export interface CreatorSummary {
   audience: 'available' | 'unknown';
 }
 export interface CreatorDetail extends CreatorSummary {
+  comparison_basis?: 'verified-organic-v1';
   posts: ContentEvidence[];
   historical: History | null;
   historical_by_platform: Partial<Record<Platform, History>>;
@@ -108,7 +120,41 @@ export interface Recommendation {
   eligible: boolean;
   limitations: string[];
 }
-export interface CampaignResult {
+export interface DecisionStatus {
+  decision_policy?: string;
+  decision_blockers?: string[];
+  comparison_eligible_creators?: number;
+  comparison_required_creators?: number;
+}
+
+export function decisionReason(code: string) {
+  const labels: Record<string, string> = {
+    campaign_market_required: 'Specify the campaign market',
+    campaign_outside_bound_policy: 'Campaign criteria fall outside the company decision policy',
+    campaign_cap_outside_bound_policy: 'Budget differs from the bound campaign cap',
+    eligible_comparison_creators_required: 'More eligible creators are required for comparison',
+    verified_creator_account_required: 'Verified creator account required',
+    reviewed_relevant_recent_content_required: 'Reviewed relevant recent content required',
+    linked_reviewed_content_format_required: 'Linked and reviewed content format required',
+    comparable_organic_performance_required: 'Comparable organic performance required',
+    observed_market_survey_required: 'Observed market survey required',
+    measurement_scope_paid: 'Paid traffic',
+    measurement_scope_combined: 'Combined traffic',
+    measurement_scope_unknown: 'Unknown traffic scope',
+    measurement_purpose_review_required: 'Current purpose review required',
+    legacy_measurement_basis: 'Legacy measurement basis',
+    measurement_basis_unverified: 'Measurement basis unverified',
+    incompatible_metric_definition: 'Incompatible metric definition',
+    measurement_account_mismatch: 'Account does not match the publication',
+    measurement_window_start_mismatch: 'Window start differs from publication',
+    measurement_window_end_mismatch: 'Window end differs from the seven-day cutoff',
+    measurement_counts_unavailable: 'Counts unavailable',
+    linked_content_purpose_review_required: 'Linked content requires current purpose review',
+  };
+  return labels[code] ?? code.replaceAll('_', ' ');
+}
+
+export interface CampaignResult extends DecisionStatus {
   allocation_export_receipt?: string | null;
   reviewed_count?: number;
   exclusions?: Record<string,number>;
@@ -161,7 +207,8 @@ export async function runCampaign(mode: DataMode, input: CampaignRequest, signal
   const visible = report.recommendations.every(candidate => visibleFor(mode, candidate.profile_evidence)
     && candidate.evidence.every(post => visibleFor(mode, post.content.evidence)
       && (!post.performance || visibleFor(mode, post.performance.evidence))
-      && (!post.other_window || visibleFor(mode, post.other_window.evidence)))
+      && (!post.other_window || visibleFor(mode, post.other_window.evidence))
+      && (post.non_comparable ?? []).every(item => visibleFor(mode, item.observation.evidence)))
     && Object.values(candidate.requirement_evidence).every(item => visibleFor(mode, item))
     && (!candidate.market_evidence || visibleFor(mode, candidate.market_evidence.evidence))
     && (!candidate.quote || (visibleFor(mode, candidate.quote.evidence) && isFresh(candidate.quote.data.valid_until))));
@@ -227,7 +274,10 @@ export const visibleFor = (mode: DataMode, evidence: EvidenceRef) =>
 export function campaignExpiry(report: CampaignResult) {
   const times = report.recommendations.flatMap(candidate => [
     candidate.profile_evidence.expires_at,
-    ...candidate.evidence.flatMap(post => [post.content.evidence.expires_at, post.performance?.evidence.expires_at, post.other_window?.evidence.expires_at]),
+    ...candidate.evidence.flatMap(post => [
+      post.content.evidence.expires_at, post.performance?.evidence.expires_at, post.other_window?.evidence.expires_at,
+      ...(post.non_comparable ?? []).map(item => item.observation.evidence.expires_at),
+    ]),
     ...Object.values(candidate.requirement_evidence).map(evidence => evidence.expires_at),
     candidate.market_evidence?.evidence.expires_at, candidate.quote?.evidence.expires_at, candidate.quote?.data.valid_until,
   ]).map(value => Date.parse(value ?? '')).filter(Number.isFinite);

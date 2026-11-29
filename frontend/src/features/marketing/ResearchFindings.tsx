@@ -3,9 +3,11 @@ import { Panel } from '../../components/studio/Workspace';
 import {
   amount,
   date,
+  decisionReason,
   platformOptions,
   type CampaignRequest,
   type ContentEvidence,
+  type DecisionStatus,
   type EvidenceRef,
   type Observed,
   type ScenarioResult,
@@ -46,13 +48,14 @@ interface Candidate {
   content: Observed<{ text: string; published_at: string }> | null;
   performance?: ContentEvidence['performance'];
   other_window?: ContentEvidence['performance'];
+  non_comparable?: ContentEvidence['non_comparable'];
   quote: Observed<{ amount_minor: number; valid_until: string; terms: string }> | null;
   audience: Observed<{ market: string; share: string | null }> | null;
   historical: { median_views: { value: string | null; observations: number | null } };
   factors: Record<string, number | null>;
 }
 
-interface Strategy {
+interface Strategy extends DecisionStatus {
   name: string;
   platform: CampaignRequest['platform'];
   budget_minor: number;
@@ -82,9 +85,11 @@ function EvidenceCitation({ evidence }: { evidence: EvidenceRef }) {
 function ReportedMeasurement({
   measurement,
   comparable,
+  exclusion,
 }: {
   measurement: NonNullable<ContentEvidence['performance']>;
   comparable: boolean;
+  exclusion?: string[];
 }) {
   const { data, evidence } = measurement;
   const counts = (['views', 'likes', 'comments'] as const).flatMap((unit) =>
@@ -92,12 +97,15 @@ function ReportedMeasurement({
   );
   return (
     <div className="rc-measurement">
-      <strong>{comparable ? 'Seven-day post measurement' : 'Latest other reported window'}</strong>
+      <strong>{exclusion ? 'Non-comparable measurement' : comparable
+        ? data.measurement ? 'Comparable organic measurement' : 'Seven-day post measurement'
+        : 'Latest other reported window'}</strong>
+      {data.measurement && <p>Scope: {data.measurement.scope} · {data.measurement.definition ?? 'Definition unavailable'}</p>}
       <p>
         {counts.length ? counts.join(' · ') : 'Counts unavailable'} · Window ended{' '}
         <time dateTime={data.window_end}>{data.window_end}</time>.
       </p>
-      {!comparable && (
+      {exclusion ? <p>{exclusion.map(decisionReason).join(' · ')}</p> : !comparable && (
         <p>This measurement uses a different cutoff and is excluded from seven-day comparisons.</p>
       )}
       <p><EvidenceCitation evidence={evidence} /></p>
@@ -159,7 +167,7 @@ const reasons: Record<string, string> = {
 function explain(value: string) {
   return (
     reasons[value] ??
-    value.replace('required_fact_unverified:', 'Evidence needed for ').replaceAll('_', ' ')
+    decisionReason(value.replace('required_fact_unverified:', 'Evidence needed for '))
   );
 }
 
@@ -373,6 +381,12 @@ function Options({ report, initialIndex, onUse }: { report: ResearchReport; init
         )}
         {option.status === 'infeasible' && <p>The verified constraints and current quotes do not fit this strategy.</p>}
         {option.status === 'needs_evidence' && <p>Inspect the evidence gaps for this strategy before funding it.</p>}
+        {option.comparison_required_creators != null && (
+          <p>{option.comparison_eligible_creators} of {option.comparison_required_creators} creators required for the evidence comparison.</p>
+        )}
+        {Boolean(option.decision_blockers?.length) && (
+          <ul>{option.decision_blockers?.map(reason => <li key={reason}>{decisionReason(reason)}</li>)}</ul>
+        )}
         {hasAllocation(option) && option.allocated_minor != null && (
           <p>
             {amount(option.budget_minor - option.allocated_minor, option.currency)} remains under
@@ -395,7 +409,9 @@ function Options({ report, initialIndex, onUse }: { report: ResearchReport; init
           <details className="rc-candidate" key={c.id}>
             <summary>
               {c.name}
-              <span>{c.selected ? 'Selected' : c.eligible ? 'Eligible' : 'Needs evidence'}</span>
+              <span>{c.selected ? 'Selected' : c.eligible
+                ? option.decision_policy ? 'Eligible paid candidate' : 'Eligible'
+                : option.decision_policy ? 'Research lead' : 'Needs evidence'}</span>
             </summary>
             {c.content && (
               <blockquote>
@@ -429,6 +445,10 @@ function Options({ report, initialIndex, onUse }: { report: ResearchReport; init
             {c.other_window && (
               <ReportedMeasurement measurement={c.other_window} comparable={false} />
             )}
+            {c.non_comparable?.map(({ observation, reasons }) => (
+              <ReportedMeasurement key={observation.evidence.dataset_id + '/' + observation.evidence.row_id}
+                measurement={observation} comparable={false} exclusion={reasons} />
+            ))}
             {c.limitations.length > 0 && <p>{c.limitations.map(explain).join(' · ')}</p>}
           </details>
         ))}

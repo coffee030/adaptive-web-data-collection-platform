@@ -13,10 +13,20 @@ from sqlalchemy import column, func, select, true
 from sqlalchemy.dialects.postgresql import JSONB
 
 from backend.application.jobs import database_now
+from backend.marketing.company_models import CompanyRow
 from backend.marketing.store import MarketingError
 from backend.persistence.database import settings
 
-from .contracts import Content, ImportDataset, Mode, Profile, Ref
+from .contracts import (
+    Content,
+    Grant,
+    ImportDataset,
+    Mode,
+    Profile,
+    Ref,
+    private_source_link,
+)
+from .qualification import DecisionPolicy, POLICIES
 from .models import DatasetRow
 from .semantic import INDEX_VERSION, character_grams, content_key
 
@@ -39,16 +49,51 @@ class Config:
     demo_enabled: bool = False
     workspace: str = ""
     public_demo_directory: bool = False
+    commercial_policies: tuple[tuple[str, DecisionPolicy], ...] = ()
+    controlled_fixtures: bool = False
 
     @classmethod
     def load(cls):
         config = settings()
         path = config.get("MARKETING_MODEL_DIR")
+        bindings = {}
+        for entry in (config.get("MARKETING_COMMERCIAL_POLICIES") or "").split(","):
+            if not entry.strip():
+                continue
+            company, sep, policy = entry.strip().partition("=")
+            if not sep or company in bindings or policy not in POLICIES:
+                raise ValueError("Invalid commercial policy binding")
+            bindings[TypeAdapter(Ref).validate_python(company)] = policy
         return cls(
             model_dir=Path(path) if path else None,
             demo_enabled=config.get("MARKETING_DEMO_ENABLED") == "1",
             workspace=config.get("MARKETING_PARTNER_WORKSPACE") or "",
             public_demo_directory=config.get("MARKETING_PUBLIC_DEMO_DIRECTORY") == "1",
+            commercial_policies=tuple(bindings.items()),
+        )
+
+    def policy(self, scope: Scope) -> DecisionPolicy | None:
+        return (
+            dict(self.commercial_policies).get(scope.workspace)
+            if scope.mode == "partner"
+            else None
+        )
+
+    def allows(self, scope: Scope, grant: Grant) -> bool:
+        reviewed = grant.reviewed_purposes
+        return grant.allows(scope.mode, fixture=self.controlled_fixtures) and (
+            reviewed is None
+            or (
+                reviewed.company_id == scope.workspace
+                and self.policy(scope) is not None
+            )
+        )
+
+    def allows_vectors(self, scope: Scope, grant: Grant) -> bool:
+        return (
+            grant.reviewed_purposes is None
+            and self.policy(scope) is None
+            and self.allows(scope, grant)
         )
 
 
@@ -85,6 +130,7 @@ class Snapshot:
     as_of: datetime
     datasets: list[Dataset]
     revision: str
+    decision_policy: DecisionPolicy | None = None
 
 
 class DatasetStatus(BaseModel):
@@ -239,11 +285,11 @@ class IntelligenceStore:
         expected_imported_at: datetime | None = None,
         create_only: bool = False,
     ) -> DatasetStatus:
-        if not body.grant.allows(scope.mode):
+        if not self.config.allows(scope, body.grant):
             raise MarketingError(
                 403,
                 "grant_restricted",
-                "Dataset grant does not permit this workspace use",
+                "Dataset grant or company does not support the reviewed workspace purposes",
             )
         payload = body.model_dump(mode="json")
         if not body.grant.company_plan_export:
@@ -255,6 +301,13 @@ class IntelligenceStore:
         with self.sessions.begin() as session:
             lock_scope(session, scope)
             now = database_now(session)
+            if (
+                body.grant.reviewed_purposes
+                and session.get(CompanyRow, scope.workspace) is None
+            ):
+                raise MarketingError(
+                    403, "grant_restricted", "Reviewed intake requires a named company"
+                )
             if body.grant.expires_at <= now:
                 raise MarketingError(409, "grant_expired", "Dataset grant has expired")
             if any(record.observed_at > now for record in body.records):
@@ -290,6 +343,35 @@ class IntelligenceStore:
             if row and row.digest == digest:
                 row.refresh_error = None
                 return dataset_view(row, now)
+            if (
+                scope.mode == "partner"
+                and body.grant.reviewed_purposes is None
+                and (
+                    (
+                        row
+                        and row.payload
+                        and "reviewed_purposes" in row.payload["grant"]
+                    )
+                    or (
+                        not self.config.controlled_fixtures
+                        and (
+                            expected_imported_at is None
+                            or self.config.policy(scope) is not None
+                        )
+                    )
+                )
+            ):
+                raise MarketingError(
+                    403,
+                    "purpose_review_required",
+                    "Partner intake requires the current company purpose review",
+                )
+            if any(private_source_link(record.source_url) for record in body.records):
+                raise MarketingError(
+                    422,
+                    "unsafe_source_link",
+                    "Use a public source link or an opaque reference",
+                )
             check_import(session, scope, now, dataset_id, body)
             if row is None:
                 row = DatasetRow(
@@ -305,7 +387,12 @@ class IntelligenceStore:
                 if isinstance(item, Content)
             }
             preceding_grams = row.grams or {}
-            previous = (row.vectors or {}) if row.model_version == INDEX_VERSION else {}
+            vector_allowed = self.config.allows_vectors(scope, body.grant)
+            previous = (
+                (row.vectors or {})
+                if vector_allowed and row.model_version == INDEX_VERSION
+                else {}
+            )
             row.digest, row.payload = digest, payload
             row.grams = {
                 key: preceding_grams[key]
@@ -319,7 +406,9 @@ class IntelligenceStore:
             row.imported_at = now
             row.claim = row.lease_until = None
             row.state = (
-                "ready" if not docs or len(row.vectors) == len(docs) else "lexical"
+                "ready"
+                if not vector_allowed or len(row.vectors) == len(docs)
+                else "lexical"
             )
             row.due_at = now if row.state == "lexical" else None
             row.refresh_error = None
@@ -357,13 +446,14 @@ class IntelligenceStore:
             now = database_now(session)
             datasets = []
             revisions = []
-            for row in session.scalars(
-                active(scope, now).order_by(DatasetRow.dataset_id)
-            ):
+            for row, grant in self.authorized_rows(session, scope, now):
                 body = ImportDataset.model_validate(row.payload)
-                if not body.grant.allows(scope.mode):
-                    continue
-                vectors = row.vectors if row.model_version == INDEX_VERSION else {}
+                vectors = (
+                    row.vectors
+                    if row.model_version == INDEX_VERSION
+                    and self.config.allows_vectors(scope, grant)
+                    else {}
+                )
                 datasets.append(
                     Dataset(
                         row.dataset_id, body, row.grams or {}, vectors or {}, row.state
@@ -371,38 +461,40 @@ class IntelligenceStore:
                 )
                 revisions.append(f"{row.dataset_id}:{row.digest}")
             return Snapshot(
-                now, datasets, sha256("\n".join(revisions).encode()).hexdigest()
+                now,
+                datasets,
+                sha256("\n".join(revisions).encode()).hexdigest(),
+                self.config.policy(scope),
             )
+
+    def authorized_rows(self, session, scope: Scope, now: datetime):
+        for row in session.scalars(active(scope, now).order_by(DatasetRow.dataset_id)):
+            grant = Grant.model_validate(row.payload["grant"])
+            if self.config.allows(scope, grant):
+                yield row, grant
 
     def processing_status(self, scope: Scope) -> tuple[str, set[str], int, int]:
         with self.sessions() as session:
-            query = active(scope, database_now(session)).with_only_columns(
-                DatasetRow.dataset_id,
-                DatasetRow.digest,
-                DatasetRow.state,
-                DatasetRow.model_version,
-            )
-            rows = session.execute(query.order_by(DatasetRow.dataset_id)).all()
-            signature = "\n".join(f"{row.dataset_id}:{row.digest}" for row in rows)
+            rows = list(self.authorized_rows(session, scope, database_now(session)))
+            signature = "\n".join(f"{row.dataset_id}:{row.digest}" for row, _ in rows)
             return (
                 sha256(signature.encode()).hexdigest(),
-                {row.state for row in rows},
+                {row.state for row, _ in rows},
                 len(rows),
                 sum(
-                    row.state == "ready" and row.model_version == INDEX_VERSION
-                    for row in rows
+                    row.state == "ready"
+                    and row.model_version == INDEX_VERSION
+                    and self.config.allows_vectors(scope, grant)
+                    for row, grant in rows
                 ),
             )
 
     def assert_current(self, scope: Scope, revision: str) -> None:
         with self.sessions() as session:
             now = database_now(session)
-            rows = active(scope, now).with_only_columns(
-                DatasetRow.dataset_id, DatasetRow.digest
-            )
             current = "\n".join(
-                f"{key}:{digest}"
-                for key, digest in session.execute(rows.order_by(DatasetRow.dataset_id))
+                f"{row.dataset_id}:{row.digest}"
+                for row, _ in self.authorized_rows(session, scope, now)
             )
             if sha256(current.encode()).hexdigest() != revision:
                 raise MarketingError(

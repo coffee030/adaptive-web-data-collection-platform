@@ -11,10 +11,10 @@ from sqlalchemy import func, select, tuple_
 from backend.application.jobs import database_now
 from backend.marketing.company_models import CompanyRow
 
-from .contracts import Content, ImportDataset
+from .contracts import Content, Grant, ImportDataset
 from .models import DatasetRow
 from .semantic import INDEX_VERSION, content_key, embed
-from .store import DEMO, IntelligenceStore, drop_payload, valid_workspace
+from .store import DEMO, IntelligenceStore, Scope, drop_payload, valid_workspace
 
 INDEX_CLAIM_WINDOW = timedelta(seconds=120)
 RETRY_DELAY = timedelta(minutes=15)
@@ -39,7 +39,7 @@ class Indexing(IntelligenceStore):
             scopes.extend(
                 ("partner", key) for key in session.scalars(select(CompanyRow.id))
             )
-        return scopes
+        return [key for key in scopes if self.config.policy(Scope(*key)) is None]
 
     def maintain(self, *, purge: bool = True) -> None:
         with self.sessions.begin() as session:
@@ -79,9 +79,10 @@ class Indexing(IntelligenceStore):
             enabled = tuple_(DatasetRow.mode, DatasetRow.workspace).in_(
                 self.enabled_scopes(session)
             )
+            vector_grant = ~DatasetRow.payload["grant"].has_key("reviewed_purposes")
             busy = (
                 select(DatasetRow.id)
-                .where(enabled, DatasetRow.expires_at > now)
+                .where(enabled, vector_grant, DatasetRow.expires_at > now)
                 .where(
                     (DatasetRow.state == "running")
                     | (DatasetRow.claim.is_not(None) & (DatasetRow.due_at > now))
@@ -94,6 +95,7 @@ class Indexing(IntelligenceStore):
                 select(DatasetRow)
                 .where(
                     enabled,
+                    vector_grant,
                     DatasetRow.state.in_(READY_TO_INDEX),
                     DatasetRow.expires_at > now,
                     DatasetRow.due_at <= now,
@@ -103,6 +105,11 @@ class Indexing(IntelligenceStore):
                 .with_for_update(skip_locked=True)
             )
             if row is None:
+                return False
+            if not self.config.allows_vectors(
+                Scope(row.mode, row.workspace),
+                Grant.model_validate(row.payload["grant"]),
+            ):
                 return False
             token = uuid4()
             try:
@@ -130,8 +137,9 @@ class Indexing(IntelligenceStore):
             ):
                 return
             body = ImportDataset.model_validate(row.payload)
-            if not body.grant.allows(row.mode):
-                drop_payload(row, "withdrawn")
+            if not self.config.allows_vectors(
+                Scope(row.mode, row.workspace), body.grant
+            ):
                 return
             previous = row.vectors if row.model_version == INDEX_VERSION else {}
             docs = {
@@ -152,6 +160,11 @@ class Indexing(IntelligenceStore):
                 or row.state != "running"
                 or row.expires_at <= now
                 or row.lease_until <= now
+                or (row.mode, row.workspace) not in self.enabled_scopes(session)
+                or not self.config.allows_vectors(
+                    Scope(row.mode, row.workspace),
+                    Grant.model_validate(row.payload["grant"]),
+                )
             ):
                 return
             if output is None:

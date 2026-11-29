@@ -27,7 +27,7 @@ def allocation_rows(
         ("Allocation", result.plan.status),
         ("Evidence checked at", result.as_of.isoformat()),
         (
-            "Confirmed creator spend (HKD)",
+            f"Confirmed creator spend ({result.campaign.currency})",
             "Unavailable"
             if result.plan.total_minor is None
             else result.plan.total_minor / 100,
@@ -42,7 +42,7 @@ def allocation_rows(
                 ("Selected creator", candidate.name),
                 ("Profile source", candidate.profile_evidence.reference),
                 ("Profile attribution", candidate.profile_evidence.attribution),
-                ("Quoted fee (HKD)", quote.data.amount_minor / 100),
+                (f"Quoted fee ({quote.data.currency})", quote.data.amount_minor / 100),
                 ("Quote valid until", quote.data.valid_until.isoformat()),
                 ("Quote source", quote.evidence.reference),
                 ("Quote attribution", quote.evidence.attribution),

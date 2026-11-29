@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .analytics import Historical, history
 from .contracts import (
@@ -14,11 +14,18 @@ from .contracts import (
     Performance,
     Profile,
     Quote,
+    private_source_link,
 )
 from .semantic import content_key
 from .store import Dataset, Snapshot
 
 AUDIENCE_WINDOW = timedelta(days=90)
+METRIC_DEFINITIONS = {
+    "youtube": "youtube-video-views-v1",
+    "instagram": "instagram-reel-views-v1",
+    "tiktok": "tiktok-video-views-v1",
+    "facebook": "facebook-video-views-v1",
+}
 
 
 def seven_day_cutoff(published_at: datetime) -> datetime:
@@ -43,11 +50,19 @@ class Evidence(BaseModel):
     source_url: str | None = None
     observed_at: datetime
     expires_at: datetime
+    reviewed: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Observed[T](BaseModel):
     data: T
     evidence: Evidence
+
+
+class ExcludedMeasurement(BaseModel):
+    observation: Observed[Performance]
+    reasons: list[str]
 
 
 @dataclass
@@ -58,6 +73,8 @@ class EligibleContent:
     vector: list[float] | None
     performance: Observed[Performance] | None = None
     other_window: Observed[Performance] | None = None
+    organic_performance: Observed[Performance] | None = None
+    non_comparable: list[ExcludedMeasurement] = field(default_factory=list)
 
 
 @dataclass
@@ -66,12 +83,18 @@ class Creator:
     posts: list[EligibleContent] = field(default_factory=list)
     quotes: list[Observed[Quote]] = field(default_factory=list)
     audiences: list[Observed[Audience]] = field(default_factory=list)
+    strict_organic: bool = False
 
     @property
     def id(self) -> str:
         return self.record.data.creator_id
 
     def history(self, platform=None) -> Historical:
+        if self.strict_organic and platform is None:
+            platforms = {account.platform for account in self.record.data.accounts}
+            if len(platforms) != 1:
+                return history([])
+            platform = next(iter(platforms))
         return history(
             [
                 post.performance.data
@@ -100,7 +123,36 @@ def evidence(dataset: Dataset, row) -> Evidence:
         source_url=str(row.source_url) if row.source_url else None,
         observed_at=row.observed_at,
         expires_at=grant.expires_at,
+        reviewed=True if grant.reviewed_purposes else None,
     )
+
+
+def measurement_exclusions(item: Observed[Performance], content: Content) -> list[str]:
+    row = item.data
+    basis = row.measurement
+    reasons = []
+    if not item.evidence.reviewed:
+        reasons.append("measurement_purpose_review_required")
+    if basis is None:
+        reasons.append("legacy_measurement_basis")
+    else:
+        if basis.scope != "organic":
+            reasons.append(f"measurement_scope_{basis.scope}")
+        if basis.review != "independent-v1":
+            reasons.append("measurement_basis_unverified")
+        if not basis.definition or basis.definition != METRIC_DEFINITIONS.get(
+            row.platform
+        ):
+            reasons.append("incompatible_metric_definition")
+        if basis.account_id != content.account_id:
+            reasons.append("measurement_account_mismatch")
+        if basis.window_start != content.published_at:
+            reasons.append("measurement_window_start_mismatch")
+    if row.window_end != seven_day_cutoff(content.published_at):
+        reasons.append("measurement_window_end_mismatch")
+    if row.views is None and row.likes is None and row.comments is None:
+        reasons.append("measurement_counts_unavailable")
+    return reasons
 
 
 def _newest(records):
@@ -120,7 +172,12 @@ class Catalog:
         self.snapshot = snapshot
         self.creators: dict[str, Creator] = {}
         entries = [
-            (dataset, row)
+            (
+                dataset,
+                row.model_copy(update={"source_url": None})
+                if private_source_link(row.source_url)
+                else row,
+            )
             for dataset in snapshot.datasets
             for row in dataset.body.records
             if row.observed_at <= snapshot.as_of
@@ -128,7 +185,8 @@ class Catalog:
         for dataset, row in entries:
             if isinstance(row, Profile):
                 self.creators[row.creator_id] = Creator(
-                    Observed[Profile](data=row, evidence=evidence(dataset, row))
+                    Observed[Profile](data=row, evidence=evidence(dataset, row)),
+                    strict_organic=snapshot.decision_policy is not None,
                 )
         posts: dict[tuple[str, str, str], EligibleContent] = {}
         survey = []
@@ -176,13 +234,30 @@ class Catalog:
             post = posts.get((row.creator_id, row.platform, row.post_id))
             if not post:
                 continue
+            reasons = measurement_exclusions(item, post.record.data)
+            if snapshot.decision_policy and not post.record.evidence.reviewed:
+                reasons.append("linked_content_purpose_review_required")
+            if not reasons and post.organic_performance is None:
+                post.organic_performance = item
+            if snapshot.decision_policy or row.measurement or item.evidence.reviewed:
+                if reasons and len(post.non_comparable) < 10:
+                    post.non_comparable.append(
+                        ExcludedMeasurement(observation=item, reasons=reasons)
+                    )
+                continue
             if row.window_end == seven_day_cutoff(post.record.data.published_at):
                 if post.performance is None:
                     post.performance = item
             elif post.other_window is None:
                 post.other_window = item
+        if snapshot.decision_policy:
+            for post in posts.values():
+                post.performance = post.organic_performance
         groups = set()
-        for item in _newest(survey):
+        ordered_surveys = _newest(survey)
+        if snapshot.decision_policy:
+            ordered_surveys.sort(key=lambda item: not item.evidence.reviewed)
+        for item in ordered_surveys:
             row = item.data
             group = (row.creator_id, row.platform, row.market)
             if group not in groups:
@@ -233,6 +308,9 @@ class PostDetail(BaseModel):
     content: Observed[Content]
     performance: Observed[Performance] | None
     other_window: Observed[Performance] | None = None
+    non_comparable: list[ExcludedMeasurement] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class CreatorDetail(CreatorSummary):
@@ -241,6 +319,9 @@ class CreatorDetail(CreatorSummary):
     historical_by_platform: dict[str, Historical]
     quotes: list[Observed[Quote]]
     audiences: list[Observed[Audience]]
+    comparison_basis: Literal["verified-organic-v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def summary(creator: Creator) -> CreatorSummary:
@@ -264,6 +345,7 @@ def detail(creator: Creator) -> CreatorDetail:
                 content=post.record,
                 performance=post.performance,
                 other_window=post.other_window,
+                non_comparable=post.non_comparable or None,
             )
             for post in creator.posts[:20]
         ],
@@ -271,4 +353,5 @@ def detail(creator: Creator) -> CreatorDetail:
         historical_by_platform=historical,
         quotes=creator.active_quotes(),
         audiences=creator.audiences,
+        comparison_basis="verified-organic-v1" if creator.strict_organic else None,
     )

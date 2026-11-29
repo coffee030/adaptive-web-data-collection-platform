@@ -111,6 +111,7 @@ RESEARCH_RECOVERY = {
     "research_request_changed": "Read the existing request or use a new key for a genuinely new request.",
     "research_snapshot_invalid": "The saved confirmation could not be verified. Stop this action and report the integrity problem.",
     "research_evidence_changed": "Refresh evidence for the existing run and reopen its findings.",
+    "research_policy_changed": "The company decision policy changed. Submit a new research run.",
     "research_pending": "Read the current run progress before opening findings.",
     "research_capacity": "Finish or cancel an active company research run before starting another.",
     "catalog_changed": "Read the current research progress and reopen findings after source updates settle.",

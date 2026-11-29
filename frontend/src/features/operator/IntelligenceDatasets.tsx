@@ -18,6 +18,8 @@ const refreshIssues: Record<string, string> = {
   refresh_conflict: 'Prepare the update from the current refresh version below.',
   refresh_grant_changed: 'Review the changed grant and use the operator import to authorize it.',
   grant_restricted: 'Review whether the grant permits this workspace use.',
+  purpose_review_required: 'Use an operator import after reviewing this company’s current purposes.',
+  unsafe_source_link: 'Replace the credential-bearing link with an opaque reference.',
   future_observation: 'Check the observation timestamps in the delivery.',
 };
 
@@ -90,7 +92,9 @@ export function IntelligenceDatasets() {
       const reason: Record<string,string> = {
         grant_expired: 'The grant has expired. Obtain current authorization before importing.',
         dataset_withdrawn: 'This identifier has been withdrawn and cannot be reused.',
-        grant_restricted: 'The grant does not authorize this workspace. Check the permitted use.',
+        grant_restricted: 'Check the named company, its configured policy and the reviewed purposes.',
+        purpose_review_required: 'New partner intake requires the versioned company purpose review.',
+        unsafe_source_link: 'Use a public source link or keep the proof private and supply an opaque reference.',
         operator_required: 'Enter a valid local marketing operator token.',
         identity_conflict: 'One or more record identities conflict with an existing dataset.',
       };

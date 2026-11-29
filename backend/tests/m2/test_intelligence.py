@@ -4,6 +4,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 from test_m3_broker import broker_url, dispatcher, wait_for, worker  # noqa: F401
@@ -178,6 +179,7 @@ def partner_body():
     }
 
 
+@pytest.mark.usefixtures("legacy_partner_fixtures")
 def test_private_browser_pilot_separates_customer_operator_and_core(
     pg_engine, tmp_path, monkeypatch
 ):
@@ -225,6 +227,7 @@ def test_private_browser_pilot_separates_customer_operator_and_core(
         assert client.get(catalog, auth=("partner", OPERATOR_TOKEN)).status_code == 403
 
 
+@pytest.mark.usefixtures("legacy_partner_fixtures")
 def test_customer_end_to_end_and_permission_isolation(
     pg_engine, sessions, tmp_path, monkeypatch
 ):
@@ -480,7 +483,7 @@ def test_real_dispatcher_indexes_after_restart(
 def test_partner_refresh_obeys_revision_grant_workspace_expiry_and_withdrawal(
     sessions, pg_url, pg_schema, tmp_path
 ):
-    store = Indexing(sessions, Config(workspace=WORKSPACE))
+    store = Indexing(sessions, Config(workspace=WORKSPACE, controlled_fixtures=True))
     scope = Scope("partner", WORKSPACE)
     dataset_id = "opt-in-profile"
     directory = tmp_path / WORKSPACE

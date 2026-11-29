@@ -96,6 +96,7 @@ function CompareRecords({ mode, ids, platform, close }: { mode: DataMode; ids: s
   const request = useResource(load, useCatalogRevision());
   const result = request.result.state === 'ready' ? request.result.data : undefined;
   const creators = result?.creators.filter(row => visibleFor(mode,row.profile.evidence)) ?? [];
+  const organic = creators.some(row => row.comparison_basis === 'verified-organic-v1');
   const comparable = (Object.keys(platformOptions) as Platform[]).filter(key =>
     creators.filter(row => row.historical_by_platform[key]?.median_views.value != null).length >= 2);
   return <Overlay title="Compare shortlisted creators" close={close} wide>
@@ -106,7 +107,7 @@ function CompareRecords({ mode, ids, platform, close }: { mode: DataMode; ids: s
       {result.unavailable_ids.length > 0 && <p role="status">{result.unavailable_ids.length} selected creators are unavailable in this workspace.</p>}
       {creators.length === 0 ? <p>No eligible comparison records are available.</p> :
         <TableRegion label="Creator comparison"><table className="hl-comparison"><thead><tr><th scope="col">Creator</th><th scope="col">Platforms</th>
-          <th scope="col">Current firm quotes</th><th scope="col">Audience evidence</th>{platform && <th scope="col">{platformOptions[platform]} · Median views (7-day window)</th>}</tr></thead>
+          <th scope="col">Current firm quotes</th><th scope="col">Audience evidence</th>{platform && <th scope="col">{platformOptions[platform]} · Median {organic ? 'organic ' : ''}views (7-day window)</th>}</tr></thead>
           <tbody>{creators.map(creator => <tr key={creator.profile.data.creator_id}><th scope="row">{creator.profile.data.name}</th>
             <td>{creator.profile.data.accounts.map(account => platformOptions[account.platform]).join(', ')}</td><td><ComparisonQuotes creator={creator} mode={mode} platform={platform} /></td><td><ComparisonAudience creator={creator} mode={mode} platform={platform}/></td>
             {platform && <td>{measureText(creator.historical_by_platform[platform]?.median_views)}</td>}</tr>)}</tbody></table></TableRegion>}

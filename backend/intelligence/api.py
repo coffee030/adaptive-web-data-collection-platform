@@ -288,7 +288,7 @@ def processing(scope: CustomerScope, store: Store) -> Processing:
     revision, states, eligible, indexed = store.processing_status(scope)
     if not states:
         state = "empty"
-    elif store.config.model_dir is None or "fallback" in states:
+    elif store.config.policy(scope) or store.config.model_dir is None or "fallback" in states:
         state = "fallback"
     elif states & {"lexical", "running"}:
         state = "preparing"

@@ -39,6 +39,8 @@ function failure(error: unknown) {
     return 'The source evidence changed. Refresh the research to review current findings.';
   if (error.code === 'research_capacity')
     return 'Four company research runs are active. Finish or cancel one to start another.';
+  if (error.code === 'research_policy_changed')
+    return 'The company decision policy changed. Submit a new research run for a current decision.';
   if (error.code === 'research_snapshot_invalid')
     return 'The confirmed research brief could not be verified. Reopen the run and contact your workspace administrator if the problem persists.';
   if (error.status === 404)

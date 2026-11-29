@@ -1,7 +1,9 @@
 """Partner grants and campaign inputs used by the intelligence API."""
 
 from decimal import Decimal
+from re import sub
 from typing import Annotated, Literal
+from urllib.parse import parse_qsl
 
 from pydantic import (
     AwareDatetime,
@@ -43,6 +45,27 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ReviewedPurposes(StrictModel):
+    version: Literal["commercial-lexical-v1"]
+    company_id: Ref
+    lexical_index_and_retrieval: bool
+    local_analytics: bool
+    commercial_recommendation: bool
+    customer_display: bool
+    authenticated_mcp_disclosure: bool
+    local_embeddings: bool
+
+    def supported(self) -> bool:
+        return (
+            self.lexical_index_and_retrieval
+            and self.local_analytics
+            and self.commercial_recommendation
+            and self.customer_display
+            and self.authenticated_mcp_disclosure
+            and not self.local_embeddings
+        )
+
+
 class Grant(StrictModel):
     owner_ref: Ref
     authorization_ref: Ref
@@ -53,15 +76,59 @@ class Grant(StrictModel):
     pilot_analytics: bool = False
     commercial_display: bool = False
     company_plan_export: bool = False
+    reviewed_purposes: ReviewedPurposes | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
-    def allows(self, mode: Mode) -> bool:
+    def allows(self, mode: Mode, *, fixture: bool = False) -> bool:
         if mode == "demo":
-            return self.origin == "synthetic" and self.academic_demo
+            return (
+                self.origin == "synthetic"
+                and self.academic_demo
+                and self.reviewed_purposes is None
+            )
         return (
-            self.origin != "synthetic"
+            (
+                self.origin != "synthetic"
+                or (fixture and self.reviewed_purposes is not None)
+            )
             and self.pilot_analytics
             and self.commercial_display
+            and (self.reviewed_purposes is None or self.reviewed_purposes.supported())
         )
+
+
+def private_source_link(value: HttpUrl | None) -> bool:
+    if not value:
+        return False
+    if value.username or value.password:
+        return True
+    sensitive = {
+        "key",
+        "apikey",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "auth",
+        "authorization",
+        "signature",
+        "sig",
+        "credential",
+        "password",
+        "code",
+        "secret",
+        "clientsecret",
+        "session",
+        "sessionid",
+        "jwt",
+    }
+    return any(
+        (name := sub(r"[^a-z0-9]", "", key.lower())) in sensitive
+        or name.startswith(("xamz", "xgoog", "xms"))
+        for part in (value.query, value.fragment)
+        for key, _ in parse_qsl(part or "", keep_blank_values=True)
+    )
 
 
 class InputRow(StrictModel):
@@ -84,6 +151,9 @@ class InputRow(StrictModel):
 class PlatformAccount(StrictModel):
     platform: Platform
     account_id: Ref
+    identity_review: Literal["verified-v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Profile(InputRow):
@@ -103,6 +173,26 @@ class Content(InputRow):
     ]
     languages: list[Language] = Field(default_factory=list, max_length=4)
     reviewed_facts: list[Ref] = Field(default_factory=list, max_length=10)
+    format_review: (
+        Literal["standard-video-v1", "short-video-v1", "social-post-v1"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class Measurement(StrictModel):
+    scope: Literal["organic", "paid", "combined", "unknown"]
+    definition: (
+        Literal[
+            "youtube-video-views-v1",
+            "youtube-engaged-views-v1",
+            "instagram-reel-views-v1",
+            "tiktok-video-views-v1",
+            "facebook-video-views-v1",
+        ]
+        | None
+    ) = None
+    review: Literal["independent-v1"] | None = None
+    account_id: Ref
+    window_start: AwareDatetime
 
 
 class Performance(InputRow):
@@ -113,6 +203,9 @@ class Performance(InputRow):
     views: Count | None = None
     likes: Count | None = None
     comments: Count | None = None
+    measurement: Measurement | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Quote(InputRow):
@@ -172,8 +265,13 @@ class ImportDataset(StrictModel):
                     raise ValueError("Platform accounts must be unique")
             elif isinstance(row, Content) and row.published_at > row.observed_at:
                 raise ValueError("Content publication must precede observation")
-            elif isinstance(row, Performance) and row.window_end > row.observed_at:
-                raise ValueError("An observation must follow its measurement window")
+            elif isinstance(row, Performance):
+                if row.window_end > row.observed_at:
+                    raise ValueError(
+                        "An observation must follow its measurement window"
+                    )
+                if row.measurement and row.measurement.window_start >= row.window_end:
+                    raise ValueError("Measurement start must precede its end")
             elif isinstance(row, Quote) and row.valid_until <= row.observed_at:
                 raise ValueError(
                     "Quote validity must extend beyond the issue timestamp"

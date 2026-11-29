@@ -19,7 +19,7 @@ from .research_preparation import (
     validate_confirmation,
 )
 from .research_preparation_contracts import ConfirmedCriteriaSnapshot, ConfirmedResearch
-from .store import IntelligenceStore
+from .store import IntelligenceStore, Scope
 
 
 LOGGER = logging.getLogger(__name__)
@@ -51,11 +51,14 @@ def receipt(row):
         "sources": row.sources,
         "error": row.error,
         "last_review": row.review,
+        **({"decision_policy": row.decision_policy} if row.decision_policy else {}),
         **snapshot_metadata(read_snapshot(row)),
     }
 
 
-def start(session, company_id, body: NewResearch | ConfirmedResearch):
+def start(
+    session, company_id, body: NewResearch | ConfirmedResearch, *, decision_policy=None
+):
     session.get(CompanyRow, company_id, with_for_update=True)
     if (
         body.campaign_id is not None
@@ -123,6 +126,7 @@ def start(session, company_id, body: NewResearch | ConfirmedResearch):
         brief=request,
         criteria_version=snapshot.confirmation.version if snapshot else None,
         confirmed_criteria=snapshot.model_dump(mode="json") if snapshot else None,
+        decision_policy=decision_policy,
         state="queued",
         created_at=now,
         updated_at=now,
@@ -135,7 +139,16 @@ def start(session, company_id, body: NewResearch | ConfirmedResearch):
     return receipt(row)
 
 
-def change(session, company_id, run_id, action):
+def require_current_policy(row, decision_policy):
+    if row.decision_policy != decision_policy:
+        raise MarketingError(
+            409,
+            "research_policy_changed",
+            "The company's decision policy changed. Submit a new research run.",
+        )
+
+
+def change(session, company_id, run_id, action, *, decision_policy=None):
     session.get(CompanyRow, company_id, with_for_update=True)
     row = owned(session, company_id, run_id, lock=True)
     if action == "cancel":
@@ -143,6 +156,7 @@ def change(session, company_id, run_id, action):
             row.state, row.claim, row.error = "cancelled", None, None
             row.updated_at = database_now(session)
         return receipt(row)
+    require_current_policy(row, decision_policy)
     if row.state in ACTIVE:
         return receipt(row)
     count = session.scalar(
@@ -242,6 +256,9 @@ class ResearchRuns(IntelligenceStore):
         error, revision, sources, delay = None, None, None, timedelta()
         review = None
         try:
+            require_current_policy(
+                row, self.config.policy(Scope("partner", company_id))
+            )
             snapshot = read_snapshot(row)
             brief = (
                 snapshot.proposal.effective_brief
@@ -319,6 +336,7 @@ class ResearchRuns(IntelligenceStore):
             raise MarketingError(
                 409, "research_pending", "This research run has no finished report yet"
             )
+        require_current_policy(row, self.config.policy(Scope("partner", company_id)))
         snapshot = read_snapshot(row)
         brief = (
             snapshot.proposal.effective_brief

@@ -2,6 +2,7 @@ import csv
 import io
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from test_intelligence import (
@@ -17,6 +18,8 @@ from backend.api.app import create_app
 from backend.intelligence.indexing import Indexing
 from backend.intelligence.store import Config
 from backend.marketing.company_models import MemberRow
+
+pytestmark = pytest.mark.usefixtures("legacy_partner_fixtures")
 
 BASE = "/api/v1/marketing/companies"
 DATA = "/api/v1/marketing/intelligence"

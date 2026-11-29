@@ -9,12 +9,13 @@ from math import log1p
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .analytics import Historical, Measure, calculated
+from .analytics import Historical, Measure, calculated, history
 from .catalog import Catalog, Creator, EligibleContent, Evidence, Observed, PostDetail
 from .contracts import Audience, Campaign, Mode, Quote
 from .optimizer import Item, Plan, optimize
+from .qualification import DecisionPolicy, POLICIES, Pilot, qualifying_posts
 from .retrieval import (
     TOPICS,
     evidence_match,
@@ -91,6 +92,18 @@ class CampaignResult(BaseModel):
     unavailable_shortlist_ids: list[str]
     plan: Plan
     campaign: Campaign
+    decision_policy: DecisionPolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    decision_blockers: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    comparison_eligible_creators: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    comparison_required_creators: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True)
@@ -98,6 +111,7 @@ class Candidate:
     creator: Creator
     posts: list[EligibleContent]
     historical: Historical
+    blockers: tuple[str, ...] = ()
 
 
 def _categories(campaign: Campaign) -> Categories:
@@ -129,6 +143,7 @@ def _assess(
     floor: float,
     scale: float,
     supported: list[EligibleContent],
+    pilot: Pilot | None,
 ) -> Recommendation:
     creator, posts, historical = (
         candidate.creator,
@@ -151,6 +166,7 @@ def _assess(
             item
             for item in creator.active_quotes()
             if item.data.platform == campaign.platform
+            and (pilot is None or item.evidence.reviewed)
             and item.data.currency == campaign.currency
             and item.data.deliverable == campaign.deliverable
         ),
@@ -163,6 +179,7 @@ def _assess(
             for item in creator.audiences
             if item.data.platform == campaign.platform
             and item.data.market == campaign.market
+            and (pilot is None or item.evidence.reviewed)
         ),
         None,
     )
@@ -187,7 +204,7 @@ def _assess(
     }
     if language and campaign.require_language:
         proof[f"language:{campaign.language}"] = language
-    limitations = []
+    limitations = list(candidate.blockers)
     if relevance is None:
         limitations.append("insufficient_relevant_content")
     if fee is None:
@@ -208,6 +225,30 @@ def _assess(
         f"required_fact_unverified:{fact}"
         for fact in sorted(set(campaign.required_facts) - facts.keys())
     )
+    if pilot is not None:
+        measure = (
+            historical.median_views
+            if campaign.objective == "awareness"
+            else historical.interaction_rate
+        )
+        if measure.value is None:
+            limitations.append("comparable_organic_performance_required")
+        else:
+            for post in posts:
+                observation = post.organic_performance
+                if observation and (
+                    observation.data.views is not None
+                    if campaign.objective == "awareness"
+                    else observation.data.views
+                    and observation.data.likes is not None
+                    and observation.data.comments is not None
+                ):
+                    proof["organic_performance"] = observation.evidence
+                    if post not in strongest:
+                        strongest = [*strongest, post]
+                    break
+        if share is None:
+            limitations.append("observed_market_survey_required")
     eligible = not limitations
     if fee is not None and fee == 0:
         cost_fit = 1.0
@@ -281,6 +322,7 @@ def _assess(
                 content=post.record,
                 performance=post.performance,
                 other_window=post.other_window,
+                non_comparable=post.non_comparable or None,
                 similarity=scores[post.key],
             )
             for post in strongest
@@ -291,8 +333,15 @@ def _assess(
 
 
 def recommend(
-    catalog: Catalog, campaign: Campaign, mode: Mode, model_dir: Path | None
+    catalog: Catalog,
+    campaign: Campaign,
+    mode: Mode,
+    model_dir: Path | None,
+    *,
+    expected_cap: int | None = None,
 ) -> CampaignResult:
+    decision_policy = catalog.snapshot.decision_policy
+    pilot = POLICIES[decision_policy] if decision_policy else None
     shortlist = set(campaign.shortlist or [])
     candidates = [
         Candidate(
@@ -314,9 +363,48 @@ def recommend(
     method, scores = content_scores(
         campaign.description,
         [post for candidate in candidates for post in candidate.posts],
-        model_dir,
+        model_dir if pilot is None else None,
     )
     floor = 0.20 if method == "granite_int8" else 0.04
+    labels = query_topics(campaign.description)
+    words = required_words(campaign.description)
+    semantic = semantic_support(method, scores) if not labels else set()
+    supports = {
+        item.creator.id: [
+            post
+            for post in item.posts
+            if post.key in semantic
+            or evidence_match(post, labels, words, all_terms=False)
+        ]
+        for item in candidates
+    }
+    if pilot is not None:
+        qualified = []
+        for item in candidates:
+            posts, blockers = qualifying_posts(
+                item.creator,
+                supports[item.creator.id],
+                campaign,
+                pilot,
+                catalog.snapshot.as_of,
+            )
+            qualified.append(
+                Candidate(
+                    item.creator,
+                    posts,
+                    history(
+                        [
+                            post.organic_performance.data
+                            for post in posts
+                            if post.organic_performance
+                        ]
+                    ),
+                    tuple(blockers),
+                )
+            )
+            if posts:
+                supports[item.creator.id] = posts
+        candidates = qualified
     awareness = campaign.objective == "awareness"
     scale = log1p(
         max(
@@ -332,21 +420,29 @@ def recommend(
             default=0,
         )
     )
-    labels = query_topics(campaign.description)
-    words = required_words(campaign.description)
-    semantic = semantic_support(method, scores) if not labels else set()
-    results = []
-    for item in candidates:
-        supported = [
-            post
-            for post in item.posts
-            if post.key in semantic
-            or evidence_match(post, labels, words, all_terms=False)
-        ]
-        results.append(_assess(item, campaign, scores, floor, scale, supported))
+    results = [
+        _assess(item, campaign, scores, floor, scale, supports[item.creator.id], pilot)
+        for item in candidates
+    ]
     results.sort(
         key=lambda item: (item.utility is None, -(item.utility or 0), item.creator_id)
     )
+    decision_blockers = pilot.blockers(campaign) if pilot else []
+    if expected_cap is not None and campaign.budget_minor != expected_cap:
+        decision_blockers.append("campaign_cap_outside_bound_policy")
+    comparison_count = None
+    if pilot and pilot.comparison_creators is not None:
+        comparison_count = sum(
+            row.eligible
+            or (
+                row.quote is not None
+                and row.quote.data.amount_minor <= pilot.full_cap
+                and set(row.limitations) == {"quote_exceeds_budget"}
+            )
+            for row in results
+        )
+        if comparison_count < pilot.comparison_creators:
+            decision_blockers.append("eligible_comparison_creators_required")
     items = [
         Item(
             item.creator_id,
@@ -354,7 +450,7 @@ def recommend(
             round(item.utility * 1_000_000),
         )
         for item in results
-        if item.eligible
+        if item.eligible and not decision_blockers
     ]
     plan = optimize(
         items,
@@ -369,14 +465,14 @@ def recommend(
             break
         visible.add(item.creator_id)
     states = {dataset.state for dataset in catalog.snapshot.datasets}
-    if model_dir is None or "fallback" in states:
+    if pilot or model_dir is None or "fallback" in states:
         indexing = "fallback"
     elif states & {"lexical", "running"}:
         indexing = "preparing"
     else:
         indexing = "ready"
     export_receipt = None
-    if mode == "partner" and candidates:
+    if mode == "partner" and candidates and (pilot is None or plan.status == "optimal"):
         evaluated = {item.creator.id for item in candidates}
         grants = [
             dataset.body.grant
@@ -397,6 +493,8 @@ def recommend(
                     plan.model_dump_json(),
                 )
             )
+            if decision_policy:
+                reviewed += f"\n{decision_policy}"
             export_receipt = sha256(reviewed.encode()).hexdigest()
     return CampaignResult(
         allocation_export_receipt=export_receipt,
@@ -424,4 +522,8 @@ def recommend(
         unavailable_shortlist_ids=sorted(shortlist - catalog.creators.keys()),
         plan=plan,
         campaign=campaign,
+        decision_policy=decision_policy,
+        decision_blockers=decision_blockers if pilot else None,
+        comparison_eligible_creators=comparison_count,
+        comparison_required_creators=pilot.comparison_creators if pilot else None,
     )
