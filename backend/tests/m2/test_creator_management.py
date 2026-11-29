@@ -332,15 +332,15 @@ def test_reviewed_dataset_versions_are_required_by_direct_operator_routes(pilot)
     assert client.get(path, headers=OP, params=destination).json() == accepted
 
     # A stale deployment cannot replace data or bypass the durable withdrawal guard.
-    store.config = Config(workspace=WORKSPACE)
+    active = client.app.state.intelligence
+    original_config = active.config
+    active.config = Config(workspace=WORKSPACE)
     policy_mismatch = put("Correction C", expected_imported_at=accepted["imported_at"])
     assert policy_mismatch.status_code == 409
     assert policy_mismatch.json()["error"]["code"] == "commercial_policy_unavailable"
     assert withdraw().status_code == 409
     assert withdraw(expected_imported_at=accepted["imported_at"]).status_code == 204
-    store.config = Config(
-        workspace=WORKSPACE, commercial_policies=((WORKSPACE, "dining-v1"),)
-    )
+    active.config = original_config
     retired = put(names[winner])
     assert retired.status_code == 409
     assert retired.json()["error"]["code"] == "dataset_withdrawn"
@@ -353,6 +353,7 @@ def test_discovery_performance_labels_use_the_selected_measurement_basis(pilot, 
         assert assign_policy(client).is_success
     else:
         store.config = Config(workspace=WORKSPACE, controlled_fixtures=True)
+        client.app.state.intelligence.config = store.config
 
     for key in ("a", "missing", "unavailable", "paid", "combined", "different"):
         bundle = evidence_bundle(key)
@@ -364,7 +365,7 @@ def test_discovery_performance_labels_use_the_selected_measurement_basis(pilot, 
         elif key in ("paid", "combined"):
             performance["measurement"]["scope"] = key
         elif key == "different":
-            performance["measurement"]["definition"] = "different-definition"
+            performance["measurement"]["definition"] = "youtube-engaged-views-v1"
         if not strict and key in ("a", "unavailable"):
             performance.pop("measurement")
         for row in bundle.values():
