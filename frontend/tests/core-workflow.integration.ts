@@ -276,7 +276,7 @@ for (const adapter of ['web', 'csv'] as const) {
     const web = adapter === 'web';
     if (web && captureDirectory) {
       await page.goto(jobs);
-      await expect(page.getByRole('table', { name: /Collection jobs/ })).toBeVisible();
+      await expect(page.getByRole('list', { name: 'Jobs on this page' }).getByRole('listitem').first()).toBeVisible();
       await scan(page, 'jobs');
       await page.goto('/sources');
       await expect(page.getByRole('heading', { name: 'Sources', exact: true })).toBeVisible();
