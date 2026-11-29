@@ -53,7 +53,7 @@ function CompareRecords({ mode, ids, initialPlatform, close }: { mode: DataMode;
     {request.result.state === 'error' && <IntelligenceError error={request.result.error} retry={request.retry} />}
     {result && <>
       {result.unavailable_ids.length > 0 && <div className="hl-source-post">
-        <p role="status">{result.unavailable_ids.length} selected creators are unavailable in this workspace.</p>
+        <p role="status">{result.unavailable_ids.length} selected {result.unavailable_ids.length === 1 ? 'creator is' : 'creators are'} unavailable in this workspace.</p>
         {result.unavailable_ids.some(id => draft.shortlist.includes(id)) && <button type="button" onClick={() => setDraft(previous => ({
           ...previous, shortlist: previous.shortlist.filter(id => !result.unavailable_ids.includes(id)),
         }))}>Remove unavailable entries from shortlist</button>}

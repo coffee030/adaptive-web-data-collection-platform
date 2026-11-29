@@ -166,6 +166,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.keyboard.press('ArrowRight');
     await expect.poll(() => table.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
     await table.evaluate(node => { node.scrollLeft = 0; });
+    await comparison.evaluate(node => { node.scrollTop = 0; });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({animations: 'disabled', path: join(evidenceDir, '06-mobile-comparison.png')});
     await page.keyboard.press('Escape');
@@ -198,7 +199,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await expect(page.getByRole('region', {name: 'Dataset status'})).toContainText(/withdrawn/i);
     await page.goto(directory);
     await page.getByRole('button', { name: 'Compare shortlist' }).click();
-    await expect(page.getByRole('dialog').getByText('1 selected creators are unavailable in this workspace.')).toBeVisible();
+    await expect(page.getByRole('dialog').getByText('1 selected creator is unavailable in this workspace.')).toBeVisible();
     await expect(page.getByRole('dialog')).not.toContainText(names.bowl);
     expect((await page.request.get(customer + '/bowl')).status()).toBe(404);
     await expect(page.getByText('Saving company campaign…')).toHaveCount(0);

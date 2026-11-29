@@ -1044,7 +1044,10 @@
 
 .hl-profile-account-list { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
 .hl-profile-account-list li + li { margin-top: .35rem; }
-.hl-record-filters { margin-block: .8rem; }
+.hl-connected-filters.hl-record-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  margin-block: .8rem;
+}
 .hl-pagination { margin-block: 1rem; }
 .hl-compare-tools { align-items: end; margin-block-end: 1rem; }
 .hl-intelligence-compare :is(th, td) { vertical-align: top; overflow-wrap: anywhere; }
