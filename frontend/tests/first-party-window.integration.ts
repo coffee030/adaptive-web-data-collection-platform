@@ -160,7 +160,7 @@ test('the operator preserves fractional source times and confirms the seven-day 
     const profile = page.getByRole('region', { name: 'Creator profile' });
     await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
     await expect(profile.getByText('Non-comparable measurement')).toBeVisible();
-    await expect(profile.getByText('Paid traffic 繚 Window end differs from the seven-day cutoff')).toBeVisible();
+    await expect(profile.getByText('Paid traffic · Window end differs from the seven-day cutoff')).toBeVisible();
   });
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/advisor');
@@ -173,10 +173,10 @@ test('the operator preserves fractional source times and confirms the seven-day 
   await page.getByLabel('Campaign language').selectOption('yue');
   await page.getByRole('button', { name: 'Save brief', exact: true }).click();
   await page.getByRole('button', { name: 'Run Campaign Advisor' }).click();
-  await expect(page.getByText('Research leads 繚 1')).toBeVisible();
-  await expect(page.getByText('Observed market survey required 繚 1 creator')).toBeVisible();
+  await expect(page.getByText('Research leads · 1')).toBeVisible();
+  await expect(page.getByText('Observed market survey required · 1 creator')).toBeVisible();
   await page.getByRole('link', { name: 'Inspect plan' }).click();
-  await expect(page.getByText('Observed market survey required 繚 1 creator')).toBeVisible();
+  await expect(page.getByText('Observed market survey required · 1 creator')).toBeVisible();
   const run = await page.request.post(base + '/companies/research-runs', {
     data: {
       request_key: randomUUID(),
