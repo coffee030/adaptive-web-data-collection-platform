@@ -173,12 +173,14 @@ def test_commercial_evidence_cohorts(policy, fields, test_cap):
     from backend.intelligence.semantic import character_grams, content_key
 
     rows = []
-    for creator in ("a", "b", "no-metrics", "no-survey", "unverified"):
+    for creator in ("a", "b", "no-metrics", "partial", "no-survey", "unverified"):
         if creator == "b" and policy == "skincare-v1":
             continue
         bundle = evidence_bundle(creator, fields)
         if creator == "no-metrics":
             bundle["performance"]["views"] = None
+        if creator == "partial":
+            bundle["performance"]["likes"] = None
         if creator == "no-survey":
             del bundle["audience"]
         if creator == "unverified":
@@ -266,11 +268,15 @@ def test_commercial_evidence_cohorts(policy, fields, test_cap):
         )
         assert "observed_market_survey_required" in candidates["no-survey"].limitations
         assert (
+            "comparable_organic_performance_required"
+            in candidates["partial"].limitations
+        )
+        assert (
             "verified_creator_account_required" in candidates["unverified"].limitations
         )
         assert not any(
             candidates[key].eligible
-            for key in ("no-metrics", "no-survey", "unverified")
+            for key in ("no-metrics", "partial", "no-survey", "unverified")
         )
         assert result.comparison_required_creators == (
             2 if policy == "dining-v1" else None

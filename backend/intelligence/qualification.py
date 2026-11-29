@@ -17,6 +17,7 @@ class Pilot:
     full_cap: int | None = None
     test_cap: int | None = None
     comparison_creators: int | None = None
+    requires_complete_counts: bool = False
 
     def blockers(self, campaign: Campaign) -> list[str]:
         if not self.platform:
@@ -43,6 +44,7 @@ POLICIES: dict[DecisionPolicy, Pilot] = {
         2_000_000,
         1_200_000,
         2,
+        requires_complete_counts=True,
     ),
     "skincare-v1": Pilot(
         "instagram",
@@ -50,6 +52,7 @@ POLICIES: dict[DecisionPolicy, Pilot] = {
         "skincare_sunscreen_review",
         5_000_000,
         3_000_000,
+        requires_complete_counts=True,
     ),
 }
 

@@ -11,7 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .analytics import Historical, Measure, calculated, history
+from .analytics import Historical, Measure, calculated, history, interactions
 from .catalog import Catalog, Creator, EligibleContent, Evidence, Observed, PostDetail
 from .contracts import Audience, Campaign, Mode, Quote
 from .optimizer import Item, Plan, optimize
@@ -150,6 +150,7 @@ def _assess(
         candidate.posts,
         candidate.historical,
     )
+    awareness = campaign.objective == "awareness"
     strongest = _strongest(supported, scores, floor)
     weights = TOP_WEIGHTS[: len(strongest)]
     relevance = (
@@ -226,27 +227,26 @@ def _assess(
         for fact in sorted(set(campaign.required_facts) - facts.keys())
     )
     if pilot is not None:
-        measure = (
-            historical.median_views
-            if campaign.objective == "awareness"
-            else historical.interaction_rate
+        basis = next(
+            (
+                post
+                for post in posts
+                if (measurement := post.organic_performance) is not None
+                and measurement.data.views is not None
+                and (awareness or measurement.data.views > 0)
+                and (
+                    (awareness and not pilot.requires_complete_counts)
+                    or interactions(measurement.data) is not None
+                )
+            ),
+            None,
         )
-        if measure.value is None:
+        if basis is None:
             limitations.append("comparable_organic_performance_required")
         else:
-            for post in posts:
-                observation = post.organic_performance
-                if observation and (
-                    observation.data.views is not None
-                    if campaign.objective == "awareness"
-                    else observation.data.views
-                    and observation.data.likes is not None
-                    and observation.data.comments is not None
-                ):
-                    proof["organic_performance"] = observation.evidence
-                    if post not in strongest:
-                        strongest = [*strongest, post]
-                    break
+            proof["organic_performance"] = basis.organic_performance.evidence
+            if basis not in strongest:
+                strongest = [*strongest, basis]
         if share is None:
             limitations.append("observed_market_survey_required")
     eligible = not limitations
@@ -256,7 +256,6 @@ def _assess(
         cost_fit = max(0.0, 1 - fee / campaign.budget_minor)
     else:
         cost_fit = None
-    awareness = campaign.objective == "awareness"
     performance = (
         historical.median_views.value
         if awareness
