@@ -1,0 +1,147 @@
+[
+  {
+    "grant": {
+      "origin": "creator_profile",
+      "owner_ref": null,
+      "authorization_ref": null,
+      "attribution": null,
+      "expires_at": null,
+      "pilot_analytics": false,
+      "commercial_display": false,
+      "company_plan_export": false
+    },
+    "records": [
+      {
+        "kind": "profile",
+        "id": null,
+        "creator_id": null,
+        "evidence_ref": null,
+        "observed_at": null,
+        "source_url": null,
+        "name": null,
+        "description": null,
+        "accounts": [
+          {
+            "platform": null,
+            "account_id": null
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "grant": {
+      "origin": "creator_authored",
+      "owner_ref": null,
+      "authorization_ref": null,
+      "attribution": null,
+      "expires_at": null,
+      "pilot_analytics": false,
+      "commercial_display": false,
+      "company_plan_export": false
+    },
+    "records": [
+      {
+        "kind": "content",
+        "id": null,
+        "creator_id": null,
+        "evidence_ref": null,
+        "observed_at": null,
+        "source_url": null,
+        "platform": null,
+        "account_id": null,
+        "published_at": null,
+        "text": null,
+        "languages": [],
+        "reviewed_facts": []
+      }
+    ]
+  },
+  {
+    "grant": {
+      "origin": "creator_first_party_performance",
+      "owner_ref": null,
+      "authorization_ref": null,
+      "attribution": null,
+      "expires_at": null,
+      "pilot_analytics": false,
+      "commercial_display": false,
+      "company_plan_export": false
+    },
+    "records": [
+      {
+        "kind": "performance",
+        "id": null,
+        "creator_id": null,
+        "evidence_ref": null,
+        "observed_at": null,
+        "source_url": null,
+        "platform": null,
+        "post_id": null,
+        "window_end": null,
+        "views": null,
+        "likes": null,
+        "comments": null
+      }
+    ]
+  },
+  {
+    "grant": {
+      "origin": "creator_opt_in_survey",
+      "owner_ref": null,
+      "authorization_ref": null,
+      "attribution": null,
+      "expires_at": null,
+      "pilot_analytics": false,
+      "commercial_display": false,
+      "company_plan_export": false
+    },
+    "records": [
+      {
+        "kind": "audience",
+        "id": null,
+        "creator_id": null,
+        "evidence_ref": null,
+        "observed_at": null,
+        "source_url": null,
+        "platform": null,
+        "period_start": null,
+        "period_end": null,
+        "market": null,
+        "denominator": null,
+        "share": null,
+        "data_status": null,
+        "basis": "opt_in_survey_respondents"
+      }
+    ]
+  },
+  {
+    "grant": {
+      "origin": "creator_quote",
+      "owner_ref": null,
+      "authorization_ref": null,
+      "attribution": null,
+      "expires_at": null,
+      "pilot_analytics": false,
+      "commercial_display": false,
+      "company_plan_export": false
+    },
+    "records": [
+      {
+        "kind": "quote",
+        "id": null,
+        "creator_id": null,
+        "evidence_ref": null,
+        "observed_at": null,
+        "source_url": null,
+        "platform": null,
+        "deliverable": null,
+        "currency": null,
+        "amount_minor": null,
+        "quote_type": null,
+        "valid_until": null,
+        "terms": null
+      }
+    ]
+  }
+]
