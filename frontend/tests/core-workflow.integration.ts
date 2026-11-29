@@ -13,7 +13,7 @@ import { durableJobFields } from './job-readback';
 
 const api = '/api/v1';
 const jobs = '/collection-jobs';
-const origin = 'http://collection-fixture:8001';
+const origin = process.env.M4_FIXTURE_ORIGIN ?? 'http://collection-fixture:8001';
 const fixture = new URL('../../backend/tests/fixtures/', import.meta.url);
 const project = process.env.M4E_COMPOSE_PROJECT;
 const captureDirectory = process.env.M4E_CAPTURE_DIR;

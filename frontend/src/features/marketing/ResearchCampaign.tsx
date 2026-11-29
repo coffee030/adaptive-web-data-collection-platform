@@ -230,7 +230,9 @@ function RunDetail({
             <button className="studio-secondary" onClick={() => onAdjust({ ...brief, previous: run })}>
               Adjust brief
             </button>
-            {run.campaign_id && <Link to={path('campaigns')}>Company campaigns</Link>}
+            {run.campaign_id && (
+              <Link to={path('campaigns') + '/' + run.campaign_id}>Open saved campaign</Link>
+            )}
           </div>
         </>
       ) : (

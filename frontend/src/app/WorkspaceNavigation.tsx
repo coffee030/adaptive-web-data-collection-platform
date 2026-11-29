@@ -11,8 +11,14 @@ export function WorkspaceNavigation() {
   const [openFor,setOpenFor] = useState<string>();
   const open = openFor === key;
   const inSection = (path: string) => pathname === path || pathname.startsWith(path + '/');
-  const operationsCurrent = [sourcesPath,topicsPath,jobsPath,researchPath,datasetsPath,directoryPath,marketSourcesPath,'/operations/companies'].some(inSection);
   const resultsContext = [articlesPath,evidencePath].some(inSection);
+  const operationsCurrent = [
+    sourcesPath, topicsPath, jobsPath, researchPath, datasetsPath, directoryPath, marketSourcesPath,
+    '/operations/companies', worldwideTrendsPath, recordsPath,
+  ].some(inSection) || resultsContext || (inSection(requestsPath) && pathname !== newRequestPath);
+  const resultsLink = (className?: string) => resultsContext
+    ? <Link className={className} aria-current="location" to={recordsPath}>Data Explorer</Link>
+    : <NavLink className={className} to={recordsPath}>Data Explorer</NavLink>;
   return <nav className="ops-navigation" aria-label="Main navigation">
     <div className="ops-links-section"><p>Collection workspace</p>
       <div className="ops-nav-links">
@@ -20,7 +26,7 @@ export function WorkspaceNavigation() {
         <NavLink to={newRequestPath} end>New Collection</NavLink>
         <NavLink className="ops-wide-link" to={requestsPath} end={pathname === newRequestPath}>Collection requests</NavLink>
         <NavLink className="ops-wide-link" to={worldwideTrendsPath}>Worldwide trends</NavLink>
-        {resultsContext ? <Link className="ops-wide-link" aria-current="location" to={recordsPath}>Data Explorer</Link> : <NavLink className="ops-wide-link" to={recordsPath}>Data Explorer</NavLink>}
+        {resultsLink('ops-wide-link')}
       </div>
     </div>
     <div className="ops-admin" data-open={open} onKeyDown={event => {
@@ -36,7 +42,7 @@ export function WorkspaceNavigation() {
         </div></div>
         <div className="ops-narrow-links"><NavLink to={requestsPath} end={pathname === newRequestPath}>Collection requests</NavLink>
           <NavLink to={worldwideTrendsPath}>Worldwide trends</NavLink>
-          <NavLink to={recordsPath}>Data Explorer</NavLink></div>
+          {resultsLink()}</div>
         <div className="ops-links-section"><p>Marketing publication</p><div className="ops-nav-links">
           <NavLink to={marketSourcesPath}>Market sources</NavLink><NavLink to={directoryPath}>Public research sources</NavLink>
           <NavLink to={researchPath}>Creator research</NavLink><NavLink to={datasetsPath}>Intelligence datasets</NavLink>

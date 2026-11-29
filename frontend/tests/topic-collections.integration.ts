@@ -9,7 +9,7 @@ import type { Source } from '../src/features/sources/api';
 import type { ArticleSummary, CollectionRequest, Observation, VersionInfo } from '../src/features/topic-collections/api';
 
 const root = '/api/v1';
-const origin = 'http://collection-fixture:8001';
+const origin = process.env.M4_FIXTURE_ORIGIN ?? 'http://collection-fixture:8001';
 
 async function operatorCapture(page: Page, name: string, landmark?: string) {
   if (process.env.M14_CAPTURE_OPERATOR !== '1') return;

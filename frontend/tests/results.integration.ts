@@ -11,7 +11,7 @@ import type { EvidenceMetadata, GenericRecord, QuarantineEntry } from '../src/fe
 import { durableJobFields } from './job-readback';
 
 const api = '/api/v1';
-const origin = 'http://collection-fixture:8001';
+const origin = process.env.M4_FIXTURE_ORIGIN ?? 'http://collection-fixture:8001';
 const fixtures = new URL('../../backend/tests/fixtures/', import.meta.url);
 const sourcePrefix = api + '/sources';
 const jobPrefix = api + '/collection-jobs';
