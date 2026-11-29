@@ -95,7 +95,6 @@ def checked_url(source: Source, url: str) -> tuple[str, str]:
             raise InputError(
                 "destination_denied", "URL path is outside the Source allowlist"
             )
-    # Reject ambiguous segments before robots sees a different path from the fetcher.
     for segment in parts.path.split("/"):
         decoded = unquote(segment)
         if decoded in {".", ".."} or "/" in decoded or "\\" in decoded:
@@ -487,7 +486,6 @@ def _get(
         body.extend(chunk)
         return len(chunk)
 
-    # Scrapling can log the full request or redirect URL. Keep that data in Evidence.
     token = set_logger(PRIVATE_FETCH_LOG)
     try:
         if addresses:
@@ -521,6 +519,7 @@ def _get(
         http_status=status,
         content_type=response.headers.get("content-type"),
         retry_after_seconds=_retry_after(response.headers.get("retry-after")),
+        publisher_csp=response.headers.get("content-security-policy"),
     )
     challenge = response.headers.get("cf-mitigated", "").strip().lower() == "challenge"
     return document, response.headers.get("location"), challenge
@@ -560,7 +559,11 @@ def _decode_html(document: CapturedInput) -> str:
 def html_candidates(
     document: CapturedInput, config: ExtractionConfiguration
 ) -> list[CandidateRecord]:
-    html = _decode_html(document)
+    html = (
+        _decode_html(document)
+        if document.rendered_body is None
+        else document.rendered_body.decode("utf-8")
+    )
     rules = {
         field.name: Field(
             Query(field.selector_type or config.selector_type, field.selector),

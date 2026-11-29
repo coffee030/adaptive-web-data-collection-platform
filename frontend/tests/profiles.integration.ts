@@ -4,7 +4,7 @@ import { expect, test } from '@playwright/test';
 import type { Configuration, Profile, Report } from '../src/features/profiles/api';
 
 const prefix = '/api/v1/sources';
-const fixtureOrigin = 'http://collection-fixture:8001';
+const fixtureOrigin = process.env.M4_FIXTURE_ORIGIN ?? 'http://collection-fixture:8001';
 const csvSample = 'Name,Count\nRiver Walk,2\nLake View,3\n';
 
 for (const adapter of ['web', 'csv'] as const) {

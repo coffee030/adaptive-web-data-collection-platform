@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -38,6 +39,40 @@ def expire(sessions, job_id, field):
 def make_retry_due(sessions, job_id):
     expire(sessions, job_id, JobRow.next_attempt_at)
     expire(sessions, job_id, JobRow.dispatch_due_at)
+
+
+@pytest.mark.parametrize("elapsed", [1, 8])
+def test_recovery_cooldown_is_measured_from_the_lease_deadline(
+    sessions, execution, elapsed
+):
+    executor, job_id = execution
+    executor.jobs.claim(job_id, worker_instance_id=uuid4())
+    with sessions.begin() as session:
+        deadline = session.scalar(
+            update(JobRow)
+            .where(JobRow.id == job_id)
+            .values(
+                lease_expires_at=func.clock_timestamp() - timedelta(seconds=elapsed)
+            )
+            .returning(JobRow.lease_expires_at)
+        )
+    delivered = []
+    dispatcher = Dispatcher(sessions, delivered.append)
+    assert dispatcher.recover_one()
+    recovered = executor.jobs.get(job_id)
+    assert (
+        recovered.next_attempt_at
+        == recovered.dispatch_due_at
+        == deadline + timedelta(seconds=5)
+    )
+    assert dispatcher.dispatch_one() is (elapsed > 5)
+    assert delivered == ([job_id] if elapsed > 5 else [])
+    if elapsed < 5:
+        with pytest.raises(ProfileError, match="not due"):
+            executor.jobs.claim(job_id)
+    else:
+        claimed, _ = executor.jobs.claim(job_id, worker_instance_id=uuid4())
+        assert claimed.execution_attempt == 2
 
 
 def test_failed_dispatch_remains_durable_and_can_be_republished(sessions, execution):
@@ -103,8 +138,13 @@ def test_expired_attempt_cannot_publish_or_fail_a_new_claim(
     executor, job_id = execution
     worker_a, worker_b = uuid4(), uuid4()
     old, entry = executor.jobs.claim(job_id, worker_instance_id=worker_a)
+    assert (old.lease_expires_at - old.started_at).total_seconds() == 30
+    assert executor.jobs.renew(job_id, old.execution_attempt)
+    renewed = executor.jobs.get(job_id).lease_expires_at
+    assert renewed > old.lease_expires_at
     stale_result = executor._run(old, entry)
     expire(sessions, job_id, JobRow.lease_expires_at)
+    assert not executor.jobs.renew(job_id, old.execution_attempt)
     with caplog.at_level("INFO"):
         assert executor._publish(old, stale_result).status == "running"
         assert Dispatcher(sessions).recover_one()
@@ -112,6 +152,8 @@ def test_expired_attempt_cannot_publish_or_fail_a_new_claim(
             executor.jobs.claim(job_id)
         make_retry_due(sessions, job_id)
         current, entry = executor.jobs.claim(job_id, worker_instance_id=worker_b)
+        assert not executor.jobs.renew(job_id, old.execution_attempt)
+        assert executor.jobs.get(job_id).lease_expires_at == current.lease_expires_at
         assert current.execution_attempt == 2
         assert executor._publish(old, stale_result) == current
         assert (
@@ -141,6 +183,8 @@ def test_expired_attempt_cannot_publish_or_fail_a_new_claim(
     assert detail.json() == final.model_dump(mode="json") | {
         "latest_claim_worker_instance_id": str(worker_b),
         "latest_claim_execution_origin": "worker",
+        "latest_worker_heartbeat_at": None,
+        "latest_worker_offline_detected_at": None,
     }
     assert [
         (

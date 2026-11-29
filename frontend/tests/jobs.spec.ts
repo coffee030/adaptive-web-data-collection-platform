@@ -147,7 +147,7 @@ test('shell, persisted fields, and keyboard navigation', async ({ page }) => {
   await page.route(api + '/sources/' + sourceId + '/versions/' + profileId, route => route.fulfill({ json: { version: 4 } }));
   await page.goto('/operations');
   await expect(page).toHaveURL('/operations');
-  await expect(page.getByRole('banner').getByRole('link', { name: 'Data Operations', exact: true })).toBeVisible();
+  await expect(page.getByRole('banner').getByRole('link', { name: 'Harbourline Scraping Operations', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Data Collection Overview' })).toBeVisible();
   await page.getByRole('navigation', { name: 'Main navigation' })
     .getByRole('link', { name: 'Collection Jobs' }).click();
@@ -415,7 +415,7 @@ test('invalid list parameters fall back to the first oldest page and preserve th
     queries.push(new URL(route.request().url()).searchParams);
     return route.fulfill({ json: [] });
   });
-  await page.goto(jobsUrl + '?status=cancelled&order=other&offset=1e4');
+  await page.goto(jobsUrl + '?status=unknown&order=other&offset=1e4');
   await expect(page.getByText('No collection jobs yet')).toBeVisible();
   expect(queries.at(-1)?.toString()).toBe('limit=21&offset=0&order=oldest');
   await page.goto(jobsUrl + '?status=failed&offset=2147483647');
@@ -468,6 +468,137 @@ test('retry and dispatch fields stay distinct and events keep their persisted se
   await expect(page.getByRole('region', { name: 'Recorded error' })).toContainText('Rate limiting');
 });
 
+test('live updates keep the current queue and focused job visible through a failed poll', async ({ page }) => {
+  await page.clock.install();
+  let reads = 0;
+  let sourceReads = 0;
+  await page.route(api + '/sources/' + sourceId + '/versions/' + profileId, route => route.fulfill({ json: { version: 2 } }));
+  await page.route(api + '/sources/' + sourceId, route => {
+    sourceReads++;
+    return route.fulfill({ json: { source_name: 'Observed source' } });
+  });
+  await page.route(url => url.pathname === api + jobsUrl, route => {
+    reads++;
+    if (reads === 2) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: [{ ...partialJob, status: reads < 3 ? 'running' : 'succeeded' }] });
+  });
+
+  await page.goto(jobsUrl + '?order=newest');
+  const row = ledger(page).getByRole('listitem');
+  await expect(row).toContainText('Running');
+  await expect(row).toContainText('Observed source');
+  await page.clock.runFor(3000);
+  expect(reads).toBe(1);
+
+  const live = page.getByRole('checkbox', { name: 'Live updates' });
+  await live.click();
+  await expect(live).toBeChecked();
+  await expect(page).toHaveURL(jobsUrl + '?order=newest&live=1');
+  await inspect(page).focus();
+  await page.clock.runFor(1050);
+  await expect(page.getByText('Job list refresh failed.', { exact: false })).toBeVisible();
+  await expect(row).toContainText('Running');
+  await page.clock.runFor(1150);
+  await expect(row).toContainText('Succeeded');
+  await expect(inspect(page)).toBeFocused();
+  await expect(page.getByText('Job list refresh failed.', { exact: false })).toHaveCount(0);
+  expect(sourceReads).toBe(1);
+
+  await live.click();
+  await expect(live).not.toBeChecked();
+  await expect(page).toHaveURL(jobsUrl + '?order=newest');
+  const lastRead = reads;
+  await page.clock.runFor(3000);
+  expect(reads).toBe(lastRead);
+});
+
+test('job control pauses and resumes a saved job and confirms cancellation explicitly', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let current: JobDetailResponse = { ...partialJob, status: 'pending', finished_at: null, valid_count: 0 };
+  let timeline: ExecutionEvent[] = [events[0]!];
+  const called: string[] = [];
+  await mockDetail(page);
+  await page.route(api + '/sources/' + sourceId, route => route.fulfill({ json: { source_name: 'Fixture source' } }));
+  await page.route(api + '/sources/' + sourceId + '/versions/' + profileId,
+    route => route.fulfill({ json: { version: 2 } }));
+  await page.route(api + jobUrl, route => route.fulfill({ json: current }));
+  await page.route(api + jobUrl + '/events', route => route.fulfill({ json: timeline }));
+  await page.route(api + jobUrl + '/control', route => {
+    const { action } = route.request().postDataJSON() as { action: 'pause' | 'resume' | 'cancel' };
+    called.push(action);
+    const status = { pause: 'paused', resume: 'pending', cancel: 'cancelled' }[action] as JobDetailResponse['status'];
+    current = { ...current, status };
+    timeline = [...timeline, { ...events[0]!, event_id: 'control-' + action, status,
+      kind: { pause: 'PAUSED', resume: 'RESUMED', cancel: 'CANCELLED' }[action] }];
+    return route.fulfill({ json: current });
+  });
+
+  await page.goto(jobUrl);
+  const overview = page.getByRole('region', { name: 'Run overview' });
+  const controls = page.getByRole('region', { name: 'Job controls' });
+  await controls.getByRole('button', { name: 'Pause job' }).click();
+  await expect(overview).toContainText('Collection is paused');
+  await expect(page.getByRole('region', { name: 'Related records' })).toContainText('Resume this job');
+  await expect(page.getByRole('heading', { name: 'Job controls' })).toBeFocused();
+  await controls.getByRole('button', { name: 'Resume job' }).click();
+  await expect(overview).toContainText('Waiting for execution');
+
+  const trigger = controls.getByRole('button', { name: 'Cancel job', exact: true });
+  await trigger.click();
+  const confirmation = page.getByRole('group', { name: 'Confirm cancellation' });
+  const keep = confirmation.getByRole('button', { name: 'Keep job' });
+  await expect(keep).toBeFocused();
+  await keep.press('Enter');
+  await expect(confirmation).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  expect(called).toEqual(['pause', 'resume']);
+
+  await trigger.press('Enter');
+  await confirmation.getByRole('button', { name: 'Confirm cancellation' }).click();
+  await expect(overview).toContainText('Collection stopped');
+  await expect(controls.getByRole('status')).toContainText('Cancellation confirmed');
+  await expect(page.getByRole('region', { name: 'Execution events' })).toContainText('Collection cancelled');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(called).toEqual(['pause', 'resume', 'cancel']);
+
+  await page.reload();
+  await expect(overview).toContainText('Cancelled');
+  await expect(controls).toHaveCount(0);
+});
+
+
+test('worker liveness preserves its recorded times independently of the job status', async ({ page }) => {
+  const worker = 'abd42ca0-8850-43bb-b50c-008a46cb76c4';
+  const heartbeat = '2026-11-27T02:00:00Z';
+  const offline = '2026-11-27T02:00:17Z';
+  const running: JobDetailResponse = { ...partialJob, status: 'running', finished_at: null,
+    latest_claim_worker_instance_id: worker, latest_claim_execution_origin: 'worker' };
+  await page.route(api + '/sources/' + sourceId, route => route.fulfill({ json: { source_name: 'Fixture source' } }));
+  await page.route(api + '/sources/' + sourceId + '/versions/' + profileId,
+    route => route.fulfill({ json: { version: 2 } }));
+  await mockDetail(page, running);
+  await page.goto(jobUrl);
+  const diagnostics = page.getByRole('region', { name: 'Execution and dispatch' });
+  await expect(diagnostics).toContainText(worker);
+  await expect(diagnostics).toContainText('No heartbeat recorded');
+  await expect(diagnostics.getByText('Worker marked offline (UTC)')).toHaveCount(0);
+  await expect(page.getByRole('list', { name: 'Execution events in API order' })).toBeVisible();
+
+  await mockDetail(page, { ...running, latest_worker_heartbeat_at: heartbeat, latest_worker_offline_detected_at: offline });
+  await page.getByRole('button', { name: 'Refresh job' }).click();
+  await expect(diagnostics.getByText('Last worker heartbeat (UTC)').locator('..').locator('time')).toHaveAttribute('datetime', heartbeat);
+  await expect(diagnostics.getByText('Worker marked offline (UTC)').locator('..').locator('time')).toHaveAttribute('datetime', offline);
+  await expect(page.getByRole('region', { name: 'Run overview' })).toContainText('Running');
+
+  await mockDetail(page, { ...running, latest_claim_worker_instance_id: null, latest_claim_execution_origin: 'direct' });
+  await expect(page.getByRole('button', { name: 'Refresh job' })).toHaveAttribute('aria-disabled', 'false');
+  await page.getByRole('button', { name: 'Refresh job' }).click();
+  await expect(diagnostics).toContainText('Direct execution');
+  await expect(diagnostics.getByText('Last worker heartbeat (UTC)')).toHaveCount(0);
+  await expect(diagnostics.getByText('Worker marked offline (UTC)')).toHaveCount(0);
+});
+
+
 test('hidden pages suspend polling and failed refresh preserves the visible Job until recovery', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
@@ -490,10 +621,10 @@ test('hidden pages suspend polling and failed refresh preserves the visible Job 
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.clock.runFor(3100);
+  await page.clock.runFor(50);
   await expect(page.getByText('Job refresh failed.', { exact: false })).toBeVisible();
   await expect(page.getByRole('region', { name: 'Run overview' })).toContainText('Running');
-  await page.clock.runFor(3100);
+  await page.clock.runFor(1150);
   await expect(page.getByRole('region', { name: 'Run overview' })).toContainText('Failed');
   await page.clock.runFor(10_000);
   expect(reads).toBe(3);
@@ -602,7 +733,6 @@ test('a narrow touch viewport opens the Job and its related Record without horiz
 test('Chrome native 200 percent zoom keeps Jobs and diagnostics usable', async ({ baseURL, browserName }) => {
   test.skip(browserName !== 'chromium', 'Uses the native Chromium Appearance settings.');
   const context = await chromium.launchPersistentContext('', {
-    // The Chromium Headless Shell does not include chrome://settings.
     channel: process.env.PLAYWRIGHT_CHANNEL || 'chromium', baseURL, viewport: { width: 1440, height: 900 },
   });
   try {

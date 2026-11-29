@@ -1,9 +1,12 @@
-import { OperationsTasks } from '../operator/OperationsTasks';
+import { marketSourcesPath, OperationsTasks } from '../operator/OperationsTasks';
+import { Observability } from '../operator/Observability';
+import { PageHeader } from '../../components/studio/Workspace';
+import '../operator/Observability.css';
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Status, Timestamp } from '../../components/feedback';
 import { useResource } from '../../lib/useResource';
-import { jobPath, jobsPath, listJobs, type JobStatus } from '../collection-jobs/api';
+import { jobInProgress, jobPath, jobsPath, listJobs, type JobStatus } from '../collection-jobs/api';
 import { listRecords, recordPath, recordsForRequest, recordsPath } from '../results/api';
 import { clip, recordTitleFields } from '../results/presentation';
 import { listSources, sourcesPath } from '../sources/api';
@@ -96,11 +99,13 @@ const jobCountLabel = (count: number) => `${count} ${count === 1 ? 'job' : 'jobs
 function RequestRow({ request }: { request: CollectionRequest }) {
   const failed = request.jobs.filter(({ job }) => job.status === 'failed').length;
   const partial = request.jobs.filter(({ job }) => job.status === 'partial').length;
-  const active = request.jobs.filter(({ job }) => job.status === 'pending' || job.status === 'running').length;
+  const active = request.jobs.filter(({ job }) => jobInProgress(job.status)).length;
+  const paused = request.jobs.filter(({ job }) => job.status === 'paused').length;
   const accepted = request.jobs.reduce((total, { job }) => total + job.valid_count, 0);
   const jobLabel = [
     jobCountLabel(request.jobs.length),
     active ? `${active} active` : '',
+    paused ? `${paused} paused` : '',
     partial ? `${partial} partial` : '',
     failed ? `${failed} failed` : '',
   ].filter(Boolean).join(' · ');
@@ -138,10 +143,9 @@ export function Overview() {
     : []);
 
   return <div className="collection-overview">
-    <header className="overview-title">
-      <h1>Data Collection Overview</h1>
-    </header>
-    <OperationsTasks />
+    <PageHeader title="Data Collection Overview" description="Monitor collection runs, investigate failures and publish source-backed records."
+      actions={<><Link className="studio-secondary" to={marketSourcesPath}>Market sources</Link><Link className="studio-primary" to={newRequestPath}>Start collection</Link></>}/>
+    <Observability />
     <TopicDirectory />
     <section className="collection-activity" aria-labelledby="request-ledger-title">
       <div className="overview-section-heading">
@@ -222,5 +226,6 @@ export function Overview() {
         ) : <p className="overview-empty">No validated records yet</p>}</OverviewResource>
       </section>
     </div>
+    <OperationsTasks />
   </div>;
 }

@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from time import monotonic, sleep
 from uuid import UUID
@@ -14,9 +15,11 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.application.jobs import Jobs, database_now
+from backend.application.jobs import ACTIVE_ATTEMPT, Jobs, database_now
 from backend.core.contracts import CollectionError
 from backend.intelligence.indexing import INDEX_CLAIM_WINDOW, Indexing
+from backend.intelligence.market_poll import MarketPoll
+from backend.intelligence.research_runs import LEASE as RESEARCH_LEASE, ResearchRuns
 from backend.intelligence import commons_works, public_directory, public_feed
 from backend.intelligence.refresh import refresh_partner_files
 from backend.intelligence.store import Config as IntelligenceConfig
@@ -25,8 +28,11 @@ from backend.marketing.pipeline import Pipeline
 from backend.marketing.store import ResearchSettings
 from backend.persistence.database import database_url, make_engine, session_factory
 from backend.persistence.models import JobRow
+from backend.trends.rss_schedule import poll as poll_google_rss
+from backend.trends.service import poll as poll_wikimedia
 
-from .celery_app import INTELLIGENCE_TASK, MARKETING_TASK, TASK, app
+from .celery_app import INTELLIGENCE_TASK, MARKETING_TASK, RESEARCH_TASK, TASK, app
+from .presence import WATCHDOG_SECONDS, detect_offline
 
 LOGGER = logging.getLogger(__name__)
 POLL_SECONDS = 1
@@ -52,6 +58,15 @@ def publish_marketing(run_id: UUID) -> None:
     )
 
 
+def publish_research(run_id: UUID, claim: UUID) -> None:
+    app.send_task(
+        RESEARCH_TASK,
+        args=[str(run_id), str(claim)],
+        retry=False,
+        expires=RESEARCH_LEASE.total_seconds(),
+    )
+
+
 def publish_intelligence(dataset_id: UUID, claim: UUID) -> None:
     app.send_task(
         INTELLIGENCE_TASK,
@@ -66,13 +81,14 @@ class Dispatcher:
         self.jobs = Jobs(sessions)
         self.publish = publish
         self.broker_resume_at = 0.0
+        self.next_presence_check = 0.0
 
     def recover_one(self) -> bool:
         with self.jobs.sessions.begin() as session:
             row = session.scalar(
                 select(JobRow)
                 .where(
-                    JobRow.status == "running",
+                    JobRow.status.in_(ACTIVE_ATTEMPT),
                     JobRow.lease_expires_at <= func.now(),
                 )
                 .order_by(JobRow.lease_expires_at, JobRow.id)
@@ -86,7 +102,12 @@ class Dispatcher:
             )
             self.jobs._add_event(session, row, "WORKER_LOST", error=error)
             self.jobs.retry(
-                session, row, error, timedelta(seconds=5), kind="RECOVERY_REQUESTED"
+                session,
+                row,
+                error,
+                timedelta(seconds=5),
+                kind="RECOVERY_REQUESTED",
+                delay_from=row.lease_expires_at,
             )
             return True
 
@@ -128,6 +149,9 @@ class Dispatcher:
             return True
 
     def poll(self) -> None:
+        if monotonic() >= self.next_presence_check:
+            self.next_presence_check = monotonic() + WATCHDOG_SECONDS
+            detect_offline(self.jobs.sessions)
         for _ in range(BATCH_SIZE):
             if not self.recover_one():
                 break
@@ -150,10 +174,25 @@ def main() -> None:
     dispatcher = Dispatcher(sessions)
     marketing = Pipeline(sessions, ResearchSettings.load())
     intelligence = Indexing(sessions, IntelligenceConfig.load())
+    research = ResearchRuns(sessions, intelligence.config)
     partner_directory = os.getenv("MARKETING_PARTNER_REFRESH_DIR")
+    market = (
+        MarketPoll(sessions)
+        if intelligence.config.workspace or intelligence.config.public_demo_directory
+        else None
+    )
+    trend_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="trends")
+    trend_due = 0.0
+    trend_polls = {"Wikimedia": poll_wikimedia, "Google RSS": poll_google_rss}
+    trend_runs = {}
     try:
         if args.once:
+            if market:
+                market.poll()
+            for poll in trend_polls.values():
+                poll(sessions)
             dispatcher.poll()
+            research.dispatch(publish_research)
             marketing.maintain()
             marketing.dispatch(publish_marketing)
             if partner_directory:
@@ -173,8 +212,24 @@ def main() -> None:
         indexing_due = 0.0
         indexing_cleanup_due = 0.0
         while True:
+            if market:
+                market.poll()
+            if monotonic() >= trend_due:
+                for name, poll in trend_polls.items():
+                    run = trend_runs.get(name)
+                    if run and not run.done():
+                        continue
+                    if run and run.exception():
+                        LOGGER.error(
+                            "%s trend poll failed (%s)",
+                            name,
+                            type(run.exception()).__name__,
+                        )
+                    trend_runs[name] = trend_pool.submit(poll, sessions)
+                trend_due = monotonic() + 5
             try:
                 dispatcher.poll()
+                research.dispatch(publish_research)
             except SQLAlchemyError as error:
                 LOGGER.warning(
                     "Dispatcher database operation failed (%s)", type(error).__name__
@@ -227,6 +282,9 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if market:
+            market.close()
+        trend_pool.shutdown(wait=True)
         engine.dispose()
 
 

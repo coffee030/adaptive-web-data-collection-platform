@@ -75,7 +75,6 @@ def publish_results(
 
 def _quarantine_id(job_id: UUID, page_number: int, position: SourcePosition) -> UUID:
     key = f"{position.kind}:{position.index}"
-    # Keep the historical IDs for the first page and CSV rows.
     return uuid5(job_id, key if page_number == 1 else f"{page_number}:{key}")
 
 
@@ -110,6 +109,9 @@ def _evidence_row(
         run_id=UUID(evidence.run_id),
         page_number=page_number,
         capture_kind=evidence.capture_kind,
+        rendered_dom=evidence.rendered_dom.model_dump(mode="json")
+        if evidence.rendered_dom
+        else None,
         storage_reference=f"{evidence_id.hex}/input.bin",
         captured_at=evidence.captured_at,
         content_type=evidence.content_type,

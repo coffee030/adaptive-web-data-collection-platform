@@ -10,8 +10,6 @@ export POSTGRES_PASSWORD="$(python -c 'from secrets import token_hex; print(toke
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     printf '::add-mask::%s\n' "$POSTGRES_PASSWORD"
 fi
-# Existing recovery tests restart or recreate containers and retain the same URLs.
-# Reserve distinct loopback ports together so Docker can rebind them on restart.
 ports="$(python - <<'PY'
 import socket
 
@@ -59,7 +57,7 @@ cleanup() {
     normal down --volumes --timeout 75 || rc=1
     ref down --volumes --timeout 75 || rc=1
     dc down --volumes --timeout 75 || rc=1
-    rm -f "$output/stats.jsonl" "$output/m20.yaml"
+    rm -f "$output/stats.jsonl" "$output/m20.yaml" "$output/company-playwright.json"
     rmdir "$output"
     exit "$rc"
 }
@@ -192,6 +190,32 @@ check "Empty Normal workspace" \
     env M4_FRONTEND_PORT="$normal_web" M14_EMPTY_NORMAL=1 M15_EMPTY_NORMAL=1 M12_EMPTY_NORMAL=1 \
     npm --prefix frontend test -- jobs.integration.ts operator.integration.ts topic-collections.integration.ts \
     -g 'fresh Normal database|isolated empty Normal' --workers=1
+company_check() (
+    export HARBOURLINE_SELF_REGISTRATION=1 MARKETING_PARTNER_WORKSPACE=release-company
+    MARKETING_PILOT_PASSWORD="$(openssl rand -hex 32)"
+    MARKETING_CUSTOMER_TOKEN="$(openssl rand -hex 32)"
+    MARKETING_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+    export MARKETING_PILOT_PASSWORD MARKETING_CUSTOMER_TOKEN MARKETING_OPERATOR_TOKEN
+    normal build --build-arg HARBOURLINE_INSTALLATION=pilot frontend || return 1
+    normal up -d --no-build --wait --wait-timeout 90 api dispatcher worker frontend || return 1
+    curl --fail --silent --max-time 10 "$normal_url/harbourline-installation.json" | grep -q '"workspace":"pilot"' || return 1
+    normal exec -T frontend sh -ec 'test -z "$(find /usr/share/nginx/html/assets -name "*-portrait-*.webp" -o -name "*-post-*.webp")"' || return 1
+    M4_FRONTEND_PORT="$normal_web" HARBOURLINE_RESEARCH_TEST_PILOT=1 \
+        PLAYWRIGHT_JSON_OUTPUT_FILE="$output/company-playwright.json" \
+        npm --prefix frontend test -- campaign-research.integration.ts research-preparation.integration.ts \
+        first-party-window.integration.ts market-sources.integration.ts --workers=1 --reporter=line,json || return 1
+    node - "$output/company-playwright.json" <<'JS'
+const { readFileSync } = require('node:fs');
+const { stats, suites } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const prepared = suites.find(({ file }) => file === 'research-preparation.integration.ts');
+if (!stats.expected || stats.skipped || !prepared?.specs.some(({ tests }) =>
+    tests.some(({ status }) => status === 'expected'))) {
+  console.error('Company pilot requires passing research preparation tests and zero skips.', stats);
+  process.exitCode = 1;
+}
+JS
+)
+check "Company discovery, research, evidence intake and publisher navigation" company_check
 if (( ${#failures[@]} )); then
     printf 'FAIL %s\n' "${failures[@]}"
     exit 1
