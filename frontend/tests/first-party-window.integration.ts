@@ -6,6 +6,7 @@ test.use({ trace: 'off' });
 test('the operator preserves fractional source times and confirms the seven-day cutoff', async ({
   page,
 }) => {
+  test.setTimeout(90_000);
   test.skip(
     process.env.HARBOURLINE_RESEARCH_TEST_PILOT !== '1',
     'Requires an isolated company pilot.',
@@ -138,18 +139,17 @@ test('the operator preserves fractional source times and confirms the seven-day 
     observations: 1,
   });
   expect(Number(detail.historical_by_platform.instagram.interaction_rate.value)).toBe(0.04);
-  const report = await page.request.post(base + '/intelligence/partner/campaign-briefs', {
-    data: {
-      description: 'Skincare and sunscreen short video review', objective: 'awareness',
-      platform: 'instagram', deliverable: 'short_video', market: 'HK', language: 'yue',
-      require_language: true, currency: 'HKD', budget_minor: 3000000,
-    },
-  });
+  const campaign = {
+    description: 'Skincare and sunscreen short video review', objective: 'awareness',
+    platform: 'instagram', deliverable: 'short_video', market: 'HK', language: 'yue',
+    require_language: true, currency: 'HKD', budget_minor: 3000000,
+  };
+  const report = await page.request.post(base + '/intelligence/partner/campaign-briefs', { data: campaign });
   expect(report.ok()).toBe(true);
   const evaluation = await report.json();
   expect(evaluation.plan.selected).toEqual([]);
   expect(evaluation.recommendations[0].limitations).toContain('observed_market_survey_required');
-  await page.goto('/creators?platform=instagram&creator=' + creator);
+  await page.goto('/creators/company?platform=instagram&creator=' + creator);
   const profile = page.getByRole('region', { name: 'Creator profile' });
   await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
   await expect(profile.getByText('Non-comparable measurement')).toBeVisible();
@@ -168,4 +168,21 @@ test('the operator preserves fractional source times and confirms the seven-day 
   await expect(page.getByText('Observed market survey required · 1 creator')).toBeVisible();
   await page.getByRole('link', { name: 'Inspect plan' }).click();
   await expect(page.getByText('Observed market survey required · 1 creator')).toBeVisible();
+  const run = await page.request.post(base + '/companies/research-runs', {
+    data: {
+      request_key: randomUUID(),
+      brief: { campaign, product: 'Skincare and sunscreen', audience: 'Hong Kong viewers', max_evidence_age_days: 90 },
+    },
+  });
+  expect(run.ok()).toBe(true);
+  const { id } = await run.json();
+  await page.goto('/research?run=' + id);
+  const strategies = page.getByRole('button', { name: 'Compare strategies and evidence gaps' });
+  await expect(strategies).toBeVisible({ timeout: 45_000 });
+  await strategies.click();
+  const lead = page.locator('details.rc-candidate').filter({ hasText: 'Controlled publication' });
+  await expect(lead.getByText('Research lead', { exact: true })).toBeVisible();
+  await lead.locator('summary').click();
+  await expect(lead.getByText('Comparable organic measurement')).toBeVisible();
+  await expect(lead.getByText('Non-comparable measurement')).toBeVisible();
 });

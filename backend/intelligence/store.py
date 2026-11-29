@@ -446,7 +446,12 @@ class IntelligenceStore:
             now = database_now(session)
             datasets = []
             revisions = []
-            for row, grant in self.authorized_rows(session, scope, now):
+            for row in session.scalars(
+                active(scope, now).order_by(DatasetRow.dataset_id)
+            ):
+                grant = Grant.model_validate(row.payload["grant"])
+                if not self.config.allows(scope, grant):
+                    continue
                 body = ImportDataset.model_validate(row.payload)
                 vectors = (
                     row.vectors
@@ -467,15 +472,24 @@ class IntelligenceStore:
                 self.config.policy(scope),
             )
 
-    def authorized_rows(self, session, scope: Scope, now: datetime):
-        for row in session.scalars(active(scope, now).order_by(DatasetRow.dataset_id)):
-            grant = Grant.model_validate(row.payload["grant"])
+    def authorized_revisions(self, session, scope: Scope, now: datetime):
+        query = active(scope, now).with_only_columns(
+            DatasetRow.dataset_id,
+            DatasetRow.digest,
+            DatasetRow.state,
+            DatasetRow.model_version,
+            DatasetRow.payload["grant"].label("grant"),
+        )
+        for row in session.execute(query.order_by(DatasetRow.dataset_id)):
+            grant = Grant.model_validate(row.grant)
             if self.config.allows(scope, grant):
                 yield row, grant
 
     def processing_status(self, scope: Scope) -> tuple[str, set[str], int, int]:
         with self.sessions() as session:
-            rows = list(self.authorized_rows(session, scope, database_now(session)))
+            rows = list(
+                self.authorized_revisions(session, scope, database_now(session))
+            )
             signature = "\n".join(f"{row.dataset_id}:{row.digest}" for row, _ in rows)
             return (
                 sha256(signature.encode()).hexdigest(),
@@ -494,7 +508,7 @@ class IntelligenceStore:
             now = database_now(session)
             current = "\n".join(
                 f"{row.dataset_id}:{row.digest}"
-                for row, _ in self.authorized_rows(session, scope, now)
+                for row, _ in self.authorized_revisions(session, scope, now)
             )
             if sha256(current.encode()).hexdigest() != revision:
                 raise MarketingError(
