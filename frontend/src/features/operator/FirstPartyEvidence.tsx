@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type FormEventHandler } from 'react';
 import { ApiError, apiLocal, getOperatorCredential } from '../../lib/api';
-import { platformOptions, type ContentEvidence, type PlatformAccount } from '../marketing/intelligence';
+import { platformOptions, type ContentEvidence, type Observed, type PlatformAccount, type Quote } from '../marketing/intelligence';
 
 const origins = {
   profile: 'creator_profile',
@@ -30,7 +30,8 @@ interface IntakeCreator {
   description: string;
   accounts: PlatformAccount[];
   publications: ContentEvidence['content'][];
-  publication_versions: Record<string, string>;
+  quotes: Observed<Quote>[];
+  evidence_versions: Record<string, string>;
 }
 interface Replacement { dataset: string; version: string; account?: PlatformAccount }
 const timestampPattern = String.raw`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+\-]\d{2}:\d{2})?`;
@@ -164,11 +165,22 @@ export function FirstPartyEvidence({ company }: { company: string }) {
       setLinked(null);
       return;
     }
-    setReplacement({dataset: row.evidence.dataset_id, version: creator.publication_versions[row.evidence.dataset_id]!});
+    setReplacement({dataset: row.evidence.dataset_id, version: creator.evidence_versions[row.evidence.dataset_id]!});
     applyFields({
       record: id, account: row.data.account_id ?? '', published: row.data.published_at,
       text: row.data.text, language: row.data.languages[0] ?? '', format_review: row.data.format_review ?? '',
       facts: row.data.reviewed_facts.join(', '), url: row.evidence.source_url ?? '',
+    });
+  }
+  function chooseQuote(key: string) {
+    const quote = creator?.quotes.find(item => item.evidence.dataset_id + '/' + item.evidence.row_id === key);
+    if (!quote || !creator) return;
+    setReplacement({dataset: quote.evidence.dataset_id, version: creator.evidence_versions[quote.evidence.dataset_id]!});
+    applyFields({
+      record: quote.evidence.row_id, platform: quote.data.platform, deliverable: quote.data.deliverable,
+      currency: quote.data.currency, fee: quote.data.amount_minor === null ? '' : String(quote.data.amount_minor / 100),
+      quote_type: quote.data.quote_type ?? 'firm', terms: quote.data.terms, valid: quote.data.valid_until,
+      url: quote.evidence.source_url ?? '',
     });
   }
   async function checkContent() {
@@ -247,7 +259,7 @@ export function FirstPartyEvidence({ company }: { company: string }) {
         ...(get('canonical') ? {canonical_url: get('canonical')} : {}),
         ...(fields.has('identity_review') ? {
           identity_review: 'verified-v1',
-          reviewed_at: get('review_date') ? time('review_date') : time('observed'),
+          ...(get('review_date') ? {reviewed_at: time('review_date')} : {}),
           review_ref: get('account_proof') || get('evidence'),
         } : {}),
       };
@@ -283,7 +295,7 @@ export function FirstPartyEvidence({ company }: { company: string }) {
     if (kind === 'audience')
       Object.assign(record, {
         platform,
-        market: 'HK',
+        market: get('survey_market').toUpperCase(),
         period_start: time('start'),
         period_end: time('end'),
         data_status: 'observed',
@@ -474,6 +486,12 @@ export function FirstPartyEvidence({ company }: { company: string }) {
                 <option key={item.data.id} value={item.data.id}>{item.data.id} · {item.data.published_at.slice(0, 10)} · {item.data.text.slice(0, 80)}</option>)}
             </select>
           </label>}
+          {creator && kind === 'quote' && <label>Existing quote
+            <select value="" onChange={event => {if (event.target.value) chooseQuote(event.target.value);}}>
+              <option value="">Choose a quote to review</option>
+              {creator.quotes.map(item => <option key={item.evidence.dataset_id + '/' + item.evidence.row_id} value={item.evidence.dataset_id + '/' + item.evidence.row_id}>
+                {platformOptions[item.data.platform]} · {item.data.deliverable.replaceAll('_', ' ')} · {item.data.currency} · {item.evidence.row_id}</option>)}
+            </select></label>}
           <div className="form-pair" key={kind}>
             {(kind === 'profile' || kind === 'content' || kind === 'performance') && (
               <Reference name="account" label="Platform account identifier" list={creator && !replacement?.account ? 'evidence-account-options' : undefined} />
@@ -652,7 +670,8 @@ export function FirstPartyEvidence({ company }: { company: string }) {
                   Opt-in respondents
                   <input name="denominator" type="number" min={30} max={1000000000000} required />
                 </label>
-                <Numeric name="share" label="Hong Kong share (%)" max={100} step={0.01} required />
+                <label>Survey market code<input name="survey_market" defaultValue="HK" required pattern="[A-Z]{2}" maxLength={2} /></label>
+                <Numeric name="share" label="Market share (%)" max={100} step={0.01} required />
               </>
             )}
           </div>

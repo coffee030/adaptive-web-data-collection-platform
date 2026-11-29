@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
-test.use({ trace: 'off', viewport: { width: 1440, height: 960 } });
+test.use({ trace: 'off', actionTimeout: 12_000, viewport: { width: 1440, height: 960 } });
 
 test('synthetic company creator journey, guided intake and current-rights withdrawal', async ({ page }) => {
   test.setTimeout(120_000);
@@ -73,8 +73,8 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.getByRole('textbox', { name: 'Creator name or content topic' }).fill(query);
     await page.getByRole('button', { name: 'Search', exact: true }).click();
     await page.getByText('Filters and sort', { exact: true }).click();
-    await page.getByLabel('Platform', { exact: true }).selectOption('youtube');
-    await page.getByLabel('Language', { exact: true }).selectOption('yue');
+    await page.getByRole('combobox', { name: 'Platform', exact: true }).selectOption('youtube');
+    await page.getByRole('combobox', { name: 'Language', exact: true }).selectOption('yue');
     await page.getByLabel('Reviewed topic').selectOption(topic);
     await page.getByLabel('Publication recency').selectOption('90');
     await expect(page.getByRole('button', { name: names.bowl, exact: true })).toBeVisible();
@@ -97,7 +97,8 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.screenshot({path: join(evidenceDir, '03-desktop-comparison.png')});
     await comparison.getByRole('link', { name: 'Continue to Campaign Advisor' }).click();
     await expect(page).toHaveURL(/\/advisor$/);
-    await expect(page.getByRole('heading', { name: 'Campaign Advisor' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Start a campaign' })).toBeVisible();
+    await expect(page.getByRole('link', { name: '2 shortlisted creators' })).toBeVisible();
     await expect.poll(async () => {
       const response = await page.request.get(base + '/companies/campaigns');
       return (await response.json()).some((item: {draft: {shortlist: string[]}}) => item.draft.shortlist.join() === 'bowl,cafe');
@@ -116,7 +117,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await expect(page.getByText(/Selected creator.*Synthetic.*Guide/)).toBeVisible();
     const form = page.locator('.first-party-entry form');
     await form.getByLabel('Evidence type').selectOption('content');
-    await form.getByLabel('Platform', { exact: true }).selectOption('youtube');
+    await form.getByRole('combobox', { name: 'Platform', exact: true }).selectOption('youtube');
     await form.getByLabel('Record identifier', { exact: true }).fill('cafe-followup');
     await form.getByLabel('Evidence reference', { exact: true }).fill('fixture-followup-proof');
     await form.getByLabel('Observed or received at').fill(observed);

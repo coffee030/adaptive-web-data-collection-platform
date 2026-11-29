@@ -318,7 +318,25 @@ def check_stable_links(previous, body):
     if not previous:
         return
     known = {row["id"]: row for row in previous["records"]}
+    account_owners = {
+        (account["platform"], account["account_id"]): row["creator_id"]
+        for row in previous["records"]
+        if row["kind"] == "profile"
+        for account in row["accounts"]
+    }
     for record in body.records:
+        if isinstance(record, Profile) and any(
+            account_owners.get(
+                (account.platform, account.account_id), record.creator_id
+            )
+            != record.creator_id
+            for account in record.accounts
+        ):
+            raise MarketingError(
+                409,
+                "account_identity_conflict",
+                "A replacement cannot reassign an existing account",
+            )
         old = known.get(record.id)
         if not old:
             continue

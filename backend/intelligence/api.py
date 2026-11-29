@@ -40,6 +40,7 @@ from .contracts import (
     PlatformAccount,
     Mode,
     Ref,
+    Quote,
     Scenario,
 )
 from .recommend import CampaignResult, recommend
@@ -461,7 +462,8 @@ class IntakeRecord(BaseModel):
     description: str
     accounts: list[PlatformAccount]
     publications: list[Observed[Content]]
-    publication_versions: dict[str, datetime | None]
+    quotes: list[Observed[Quote]]
+    evidence_versions: dict[str, datetime | None]
 
 
 @router.get("/operator/partner/creator-lookup", dependencies=[Depends(operator_store)])
@@ -499,11 +501,13 @@ def intake_lookup(
             publications=[post.record for post in creator.posts[:30]]
             if creator_id
             else [],
-            publication_versions={
-                post.record.evidence.dataset_id: versions[
-                    post.record.evidence.dataset_id
+            quotes=creator.quote_history[:30] if creator_id else [],
+            evidence_versions={
+                item.evidence.dataset_id: versions[item.evidence.dataset_id]
+                for item in [
+                    *(post.record for post in creator.posts[:30]),
+                    *creator.quote_history[:30],
                 ]
-                for post in creator.posts[:30]
             }
             if creator_id
             else {},
@@ -607,7 +611,7 @@ def ingest(
         dataset_id,
         body,
         replacement_version=expected_imported_at,
-        require_version=guarded,
+        require_version=guarded or body.grant.reviewed_purposes is not None,
     )
 
 
