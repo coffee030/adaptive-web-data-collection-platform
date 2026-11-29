@@ -18,6 +18,7 @@ export interface EvidenceRef {
   source_url?: string | null;
   observed_at: string;
   expires_at: string;
+  reviewed?: true;
 }
 export interface Observed<T> { data: T; evidence: EvidenceRef }
 export interface Measure {
@@ -30,6 +31,8 @@ export interface History {
   median_views: Measure;
   median_interactions: Measure;
   interaction_rate: Measure;
+  views_consistency?: Measure;
+  interaction_consistency?: Measure;
 }
 export interface Quote {
   platform: Platform;
@@ -38,6 +41,8 @@ export interface Quote {
   amount_minor: number | null;
   valid_until: string;
   terms: string;
+  quote_type?: 'firm' | 'indicative';
+  observed_at?: string;
 }
 export interface Survey {
   platform: Platform;
@@ -48,6 +53,15 @@ export interface Survey {
   period_start: string;
   period_end: string;
 }
+export interface PlatformAccount {
+  platform: Platform;
+  account_id: string;
+  handle?: string;
+  canonical_url?: string;
+  identity_review?: 'verified-v1';
+  reviewed_at?: string;
+  review_ref?: string;
+}
 interface Post {
   id: string;
   platform: Platform;
@@ -55,26 +69,54 @@ interface Post {
   text: string;
   languages: Language[];
   reviewed_facts: string[];
+  account_id?: string;
+  format_review?: string;
 }
 export interface ContentEvidence {
   content: Observed<Post>;
-  performance: Observed<{ views: number | null; likes: number | null; comments: number | null; window_end: string }> | null;
+  performance: Observed<{
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    window_end: string;
+    measurement?: {
+      scope: 'organic' | 'paid' | 'combined' | 'unknown';
+      definition: string | null;
+      window_start: string;
+    };
+  }> | null;
   other_window?: ContentEvidence['performance'];
+  non_comparable?: { observation: NonNullable<ContentEvidence['performance']>; reasons: string[] }[];
 }
 export type MatchBasis = 'name' | 'description' | 'post_text' | 'reviewed_topic' | 'related_content';
+export type PerformanceAvailability = 'verified_organic' | 'legacy_unverified' | 'non_comparable' | 'unavailable';
 export interface CreatorSummary {
   match_basis?: MatchBasis | null;
-  profile: Observed<{ creator_id: string; name: string; description: string; accounts: { platform: Platform; account_id: string }[] }>;
+  profile: Observed<{ creator_id: string; name: string; description: string; accounts: PlatformAccount[] }>;
   post_count: number;
   pricing: 'available' | 'unknown';
   audience: 'available' | 'unknown';
+  comparable_posts?: number;
+  performance_availability?: PerformanceAvailability;
+  verified_accounts?: number;
+  latest_publication?: string | null;
 }
 export interface CreatorDetail extends CreatorSummary {
+  comparison_basis?: 'verified-organic-v1';
   posts: ContentEvidence[];
   historical: History | null;
   historical_by_platform: Partial<Record<Platform, History>>;
   quotes: Observed<Quote>[];
   audiences: Observed<Survey>[];
+  performance_basis?: Partial<Record<Platform, {
+    scope: 'organic' | 'legacy_unverified'; definition: string | null; observations: number;
+    availability?: PerformanceAvailability;
+    first_publication: string | null; last_publication: string | null; last_observation: string | null;
+  }>>;
+  commercial_quotes?: Observed<Quote>[];
+  commercial_quote_count?: number;
+  past_audiences?: { platform: Platform; market: string; period_end: string; evidence: EvidenceRef }[];
+  as_of?: string;
 }
 export interface CampaignRequest {
   description: string;
@@ -108,7 +150,45 @@ export interface Recommendation {
   eligible: boolean;
   limitations: string[];
 }
-export interface CampaignResult {
+export interface DecisionStatus {
+  decision_policy?: string;
+  decision_blockers?: string[];
+  comparison_eligible_creators?: number;
+  comparison_required_creators?: number;
+}
+
+export function decisionReason(code: string) {
+  const labels: Record<string, string> = {
+    campaign_market_required: 'Specify the campaign market',
+    campaign_outside_bound_policy: 'Campaign criteria fall outside the company decision policy',
+    campaign_cap_outside_bound_policy: 'Budget differs from the bound campaign cap',
+    eligible_comparison_creators_required: 'More eligible creators are required for comparison',
+    verified_creator_account_required: 'Verified creator account required',
+    reviewed_relevant_recent_content_required: 'Reviewed relevant recent content required',
+    linked_reviewed_content_format_required: 'Linked and reviewed content format required',
+    comparable_organic_performance_required: 'Comparable organic performance required',
+    observed_market_survey_required: 'Observed market survey required',
+    measurement_scope_paid: 'Paid traffic',
+    measurement_scope_combined: 'Combined traffic',
+    measurement_scope_unknown: 'Unknown traffic scope',
+    measurement_purpose_review_required: 'Current purpose review required',
+    legacy_measurement_basis: 'Legacy measurement basis',
+    measurement_basis_unverified: 'Measurement basis unverified',
+    incompatible_metric_definition: 'Incompatible metric definition',
+    measurement_account_mismatch: 'Account does not match the publication',
+    measurement_window_start_mismatch: 'Window start differs from publication',
+    measurement_window_end_mismatch: 'Window end differs from the seven-day cutoff',
+    measurement_counts_unavailable: 'Counts unavailable',
+    confirmed_quote_unavailable: 'A current firm quote is required for this deliverable and currency',
+    quote_exceeds_budget: 'The firm fee exceeds the confirmed budget cap',
+    outside_confirmed_shortlist: 'Outside the confirmed candidate selection',
+    campaign_platform_unavailable: 'Creator account unavailable for the confirmed platform',
+    linked_content_purpose_review_required: 'Linked content requires current purpose review',
+  };
+  return labels[code] ?? code.replaceAll('_', ' ');
+}
+
+export interface CampaignResult extends DecisionStatus {
   allocation_export_receipt?: string | null;
   reviewed_count?: number;
   exclusions?: Record<string,number>;
@@ -125,7 +205,7 @@ export interface CampaignResult {
   campaign: CampaignRequest;
 }
 interface ScopeResult { mode: DataMode }
-interface CatalogResult extends ScopeResult { retrieval?: 'browse'|'granite_int8'|'character_tfidf'; activity?: { start: string; posts: number }[]; state: 'available' | 'empty'; creators: (CreatorSummary & { preview?: Observed<Post> | null })[] }
+interface CatalogResult extends ScopeResult { page_revision?: string; total?: number; next_offset?: number; retrieval?: 'browse'|'granite_int8'|'character_tfidf'; activity?: { start: string; posts: number }[]; state: 'available' | 'empty'; creators: (CreatorSummary & { preview?: Observed<Post> | null })[] }
 export interface ComparisonResult extends ScopeResult { state: 'available' | 'empty' | 'incomplete'; creators: CreatorDetail[]; unavailable_ids: string[] }
 interface ProcessingResult extends ScopeResult { revision: string; state: 'empty' | 'preparing' | 'ready' | 'fallback'; eligible_datasets: number; indexed_datasets: number }
 export interface ScenarioRequest {
@@ -154,14 +234,27 @@ export const briefOptions = async (mode: DataMode, platform: Platform | '', sign
   scoped(await apiGet<BriefOptions>(prefix(mode) + '/brief-options' + (platform ? '?platform='+encodeURIComponent(platform) : ''), signal), mode);
 export const creatorDetail = (mode: DataMode, id: string, signal: AbortSignal) =>
   apiGet<CreatorDetail>(prefix(mode) + '/creators/' + encodeURIComponent(id), signal);
-export const compareCreators = async (mode: DataMode, ids: string[], signal: AbortSignal) =>
-  scoped(await apiPost<ComparisonResult>(prefix(mode) + '/creators/compare', { creator_ids: ids }, signal), mode);
+export const compareCreators = async (mode: DataMode, ids: string[], signal: AbortSignal, platform?: Platform) =>
+  scoped(await apiPost<ComparisonResult>(prefix(mode) + '/creators/compare', { creator_ids: ids, platform }, signal), mode);
+interface ContentPage {
+  posts: ContentEvidence[]; total: number; page_revision: string; next_offset: number | null;
+}
+export const creatorContent = (mode: DataMode, id: string, query: URLSearchParams, signal: AbortSignal) =>
+  apiGet<ContentPage>(prefix(mode) + '/creators/' + encodeURIComponent(id) + '/content?' + query, signal);
+interface ReadinessResult {
+  as_of: string; decision_policy: string | null; platform: Platform; deliverable: Deliverable;
+  market: string | null; budget_minor: number; currency: string; decision_blockers: string[];
+  creators: { creator_id: string; state: 'eligible' | 'blocked' | 'unavailable' | 'outside_campaign'; limitations: string[] }[];
+}
+export const creatorReadiness = (id: string, ids: string[], signal: AbortSignal) =>
+  apiPost<ReadinessResult>('/marketing/companies/research-runs/' + encodeURIComponent(id) + '/creator-readiness', { creator_ids: ids }, signal);
 export async function runCampaign(mode: DataMode, input: CampaignRequest, signal: AbortSignal) {
   const report = scoped(await apiPost<CampaignResult>(prefix(mode) + '/campaign-briefs', input, signal, 30_000), mode);
   const visible = report.recommendations.every(candidate => visibleFor(mode, candidate.profile_evidence)
     && candidate.evidence.every(post => visibleFor(mode, post.content.evidence)
       && (!post.performance || visibleFor(mode, post.performance.evidence))
-      && (!post.other_window || visibleFor(mode, post.other_window.evidence)))
+      && (!post.other_window || visibleFor(mode, post.other_window.evidence))
+      && (post.non_comparable ?? []).every(item => visibleFor(mode, item.observation.evidence)))
     && Object.values(candidate.requirement_evidence).every(item => visibleFor(mode, item))
     && (!candidate.market_evidence || visibleFor(mode, candidate.market_evidence.evidence))
     && (!candidate.quote || (visibleFor(mode, candidate.quote.evidence) && isFresh(candidate.quote.data.valid_until))));
@@ -227,7 +320,10 @@ export const visibleFor = (mode: DataMode, evidence: EvidenceRef) =>
 export function campaignExpiry(report: CampaignResult) {
   const times = report.recommendations.flatMap(candidate => [
     candidate.profile_evidence.expires_at,
-    ...candidate.evidence.flatMap(post => [post.content.evidence.expires_at, post.performance?.evidence.expires_at, post.other_window?.evidence.expires_at]),
+    ...candidate.evidence.flatMap(post => [
+      post.content.evidence.expires_at, post.performance?.evidence.expires_at, post.other_window?.evidence.expires_at,
+      ...(post.non_comparable ?? []).map(item => item.observation.evidence.expires_at),
+    ]),
     ...Object.values(candidate.requirement_evidence).map(evidence => evidence.expires_at),
     candidate.market_evidence?.evidence.expires_at, candidate.quote?.evidence.expires_at, candidate.quote?.data.valid_until,
   ]).map(value => Date.parse(value ?? '')).filter(Number.isFinite);

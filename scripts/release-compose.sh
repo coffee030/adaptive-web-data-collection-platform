@@ -192,6 +192,7 @@ check "Empty Normal workspace" \
     -g 'fresh Normal database|isolated empty Normal' --workers=1
 company_check() (
     export HARBOURLINE_SELF_REGISTRATION=1 MARKETING_PARTNER_WORKSPACE=release-company
+    export MARKETING_COMMERCIAL_POLICIES=release-company=commercial-v1
     MARKETING_PILOT_PASSWORD="$(openssl rand -hex 32)"
     MARKETING_CUSTOMER_TOKEN="$(openssl rand -hex 32)"
     MARKETING_OPERATOR_TOKEN="$(openssl rand -hex 32)"

@@ -73,14 +73,14 @@ export function ConnectedReport({ mode }: { mode: DataMode }) {
       <EvaluationScope result={current}/>
       {current.categories.labels.length > 0 && <p className="hl-category"><strong>{current.categories.source === 'suggested' ? 'Suggested categories' : 'Your category labels'}</strong> · {current.categories.labels.join(', ')}</p>}
       {current.unavailable_shortlist_ids.length > 0 && <p className="hl-note">{current.unavailable_shortlist_ids.length} shortlisted creators are unavailable.</p>}
-      {current.plan.total_minor !== null && <div className="hl-decision"><strong>{amount(current.plan.total_minor)}</strong> · {current.plan.selected.length} {current.plan.selected.length === 1 ? 'quoted allocation' : 'quoted allocations'}
+      {current.plan.total_minor !== null && <div className="hl-decision"><strong>{amount(current.plan.total_minor, current.campaign.currency)}</strong> · {current.plan.selected.length} {current.plan.selected.length === 1 ? 'quoted allocation' : 'quoted allocations'}
         <p>{candidates.filter(candidate => current.plan.selected.includes(candidate.creator_id)).map(candidate => candidate.name).join(' + ')}</p></div>}
       {candidates.length === 0 ? <p>No eligible catalog records were returned for this brief.</p> : <>
-        <section className="hl-candidate-strip" aria-label="Eligible candidates"><h3>Eligible candidates</h3>
+        <section className="hl-candidate-strip" aria-label="Eligible candidates"><h3>{current.decision_policy ? 'Eligible paid candidates' : 'Eligible candidates'}</h3>
           {eligible.length ? eligible.map(candidateRow) : <p>No candidates meet the checked requirements and budget.</p>}
         </section>
         {excluded.length > 0 && <details className="hl-candidate-editor">
-          <summary>Excluded candidates · {excluded.length}</summary>
+          <summary>{current.decision_policy ? 'Research leads' : 'Excluded candidates'} · {excluded.length}</summary>
           <div className="hl-candidate-strip">{excluded.map(candidateRow)}</div>
         </details>}
       </>}

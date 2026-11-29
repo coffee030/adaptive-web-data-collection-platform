@@ -1,7 +1,9 @@
 """Partner grants and campaign inputs used by the intelligence API."""
 
 from decimal import Decimal
+from re import sub
 from typing import Annotated, Literal
+from urllib.parse import parse_qsl
 
 from pydantic import (
     AwareDatetime,
@@ -11,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    TypeAdapter,
     model_validator,
 )
 
@@ -43,6 +46,27 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ReviewedPurposes(StrictModel):
+    version: Literal["commercial-lexical-v1"]
+    company_id: Ref
+    lexical_index_and_retrieval: bool
+    local_analytics: bool
+    commercial_recommendation: bool
+    customer_display: bool
+    authenticated_mcp_disclosure: bool
+    local_embeddings: bool
+
+    def supported(self) -> bool:
+        return (
+            self.lexical_index_and_retrieval
+            and self.local_analytics
+            and self.commercial_recommendation
+            and self.customer_display
+            and self.authenticated_mcp_disclosure
+            and not self.local_embeddings
+        )
+
+
 class Grant(StrictModel):
     owner_ref: Ref
     authorization_ref: Ref
@@ -53,15 +77,59 @@ class Grant(StrictModel):
     pilot_analytics: bool = False
     commercial_display: bool = False
     company_plan_export: bool = False
+    reviewed_purposes: ReviewedPurposes | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
-    def allows(self, mode: Mode) -> bool:
+    def allows(self, mode: Mode, *, fixture: bool = False) -> bool:
         if mode == "demo":
-            return self.origin == "synthetic" and self.academic_demo
+            return (
+                self.origin == "synthetic"
+                and self.academic_demo
+                and self.reviewed_purposes is None
+            )
         return (
-            self.origin != "synthetic"
+            (
+                self.origin != "synthetic"
+                or (fixture and self.reviewed_purposes is not None)
+            )
             and self.pilot_analytics
             and self.commercial_display
+            and (self.reviewed_purposes is None or self.reviewed_purposes.supported())
         )
+
+
+def private_source_link(value: HttpUrl | None) -> bool:
+    if not value:
+        return False
+    if value.username or value.password:
+        return True
+    sensitive = {
+        "key",
+        "apikey",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "auth",
+        "authorization",
+        "signature",
+        "sig",
+        "credential",
+        "password",
+        "code",
+        "secret",
+        "clientsecret",
+        "session",
+        "sessionid",
+        "jwt",
+    }
+    return any(
+        (name := sub(r"[^a-z0-9]", "", key.lower())) in sensitive
+        or name.startswith(("xamz", "xgoog", "xms"))
+        for part in (value.query, value.fragment)
+        for key, _ in parse_qsl(part or "", keep_blank_values=True)
+    )
 
 
 class InputRow(StrictModel):
@@ -84,6 +152,33 @@ class InputRow(StrictModel):
 class PlatformAccount(StrictModel):
     platform: Platform
     account_id: Ref
+    identity_review: Literal["verified-v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    handle: Label | None = Field(default=None, exclude_if=lambda value: value is None)
+    canonical_url: HttpUrl | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reviewed_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    review_ref: Ref | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("canonical_url")
+    @classmethod
+    def public_account_url(cls, value):
+        if value and (
+            value.username
+            or value.password
+            or value.query
+            or value.fragment
+            or private_source_link(value)
+        ):
+            raise ValueError(
+                "Use a public canonical account URL without query parameters"
+            )
+        return value
 
 
 class Profile(InputRow):
@@ -103,6 +198,26 @@ class Content(InputRow):
     ]
     languages: list[Language] = Field(default_factory=list, max_length=4)
     reviewed_facts: list[Ref] = Field(default_factory=list, max_length=10)
+    format_review: (
+        Literal["standard-video-v1", "short-video-v1", "social-post-v1"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class Measurement(StrictModel):
+    scope: Literal["organic", "paid", "combined", "unknown"]
+    definition: (
+        Literal[
+            "youtube-video-views-v1",
+            "youtube-engaged-views-v1",
+            "instagram-reel-views-v1",
+            "tiktok-video-views-v1",
+            "facebook-video-views-v1",
+        ]
+        | None
+    ) = None
+    review: Literal["independent-v1"] | None = None
+    account_id: Ref
+    window_start: AwareDatetime
 
 
 class Performance(InputRow):
@@ -113,6 +228,9 @@ class Performance(InputRow):
     views: Count | None = None
     likes: Count | None = None
     comments: Count | None = None
+    measurement: Measurement | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Quote(InputRow):
@@ -168,12 +286,28 @@ class ImportDataset(StrictModel):
                 )
             if isinstance(row, Profile):
                 accounts = {(item.platform, item.account_id) for item in row.accounts}
+                for account in row.accounts:
+                    if (
+                        account.reviewed_at or account.review_ref
+                    ) and not account.identity_review:
+                        raise ValueError(
+                            "Account review details require a verification decision"
+                        )
+                    if account.reviewed_at and account.reviewed_at > row.observed_at:
+                        raise ValueError(
+                            "Account review must precede or coincide with observation"
+                        )
                 if len(accounts) != len(row.accounts):
                     raise ValueError("Platform accounts must be unique")
             elif isinstance(row, Content) and row.published_at > row.observed_at:
                 raise ValueError("Content publication must precede observation")
-            elif isinstance(row, Performance) and row.window_end > row.observed_at:
-                raise ValueError("An observation must follow its measurement window")
+            elif isinstance(row, Performance):
+                if row.window_end > row.observed_at:
+                    raise ValueError(
+                        "An observation must follow its measurement window"
+                    )
+                if row.measurement and row.measurement.window_start >= row.window_end:
+                    raise ValueError("Measurement start must precede its end")
             elif isinstance(row, Quote) and row.valid_until <= row.observed_at:
                 raise ValueError(
                     "Quote validity must extend beyond the issue timestamp"
@@ -212,8 +346,50 @@ class CreatorFilter(StrictModel):
     market: Market | None = None
 
 
+class ExplorerFilter(CreatorFilter):
+    topic: Ref | None = None
+    recent_days: int | None = Field(default=None, ge=1, le=365)
+    verified: bool | None = None
+    comparable: bool = False
+    audience: bool = False
+    firm_quote: bool = False
+    shortlist: str | None = Field(default=None, max_length=16500)
+    sort: Literal["relevance", "name", "recent", "posts", "views", "quote"] = (
+        "relevance"
+    )
+
+    @field_validator("shortlist")
+    @classmethod
+    def valid_shortlist(cls, value):
+        if value:
+            ids = value.split(",")
+            if len(ids) > 250:
+                raise ValueError("Shortlist supports up to 250 creator identifiers")
+            TypeAdapter(list[Ref]).validate_python(ids)
+        return value
+
+    @model_validator(mode="after")
+    def validate_sort(self):
+        if self.sort == "views" and not self.platform:
+            raise ValueError("Choose a single platform for performance sorting")
+        return self
+
+
+class DiscoveryFilter(ExplorerFilter):
+    limit: int | None = Field(default=None, ge=1, le=50)
+    offset: int = Field(default=0, ge=0, le=2147483647)
+    page_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_paging(self):
+        if (self.offset or self.page_revision) and not self.limit:
+            raise ValueError("A page size is required for paginated discovery")
+        return self
+
+
 class CompareRequest(StrictModel):
     creator_ids: list[Ref] = Field(min_length=1, max_length=12)
+    platform: Platform | None = None
 
 
 class Campaign(StrictModel):

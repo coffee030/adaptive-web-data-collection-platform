@@ -1041,3 +1041,26 @@
     font-size: 1.04rem;
   }
 }
+
+.hl-profile-account-list { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
+.hl-profile-account-list li + li { margin-top: .35rem; }
+.hl-connected-filters.hl-record-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  margin-block: .8rem;
+}
+.hl-pagination { margin-block: 1rem; }
+.hl-compare-tools { align-items: end; margin-block-end: 1rem; }
+.hl-intelligence-compare :is(th, td) { vertical-align: top; overflow-wrap: anywhere; }
+.hl-intelligence-compare td { min-width: 12rem; max-width: 24rem; }
+.hl-api-inspector { overflow-wrap: anywhere; }
+
+.hl-evidence-filters { gap: .4rem 1rem; }
+
+.hl-intelligence-compare tr > :first-child {
+  min-width: 7.25rem;
+  overflow-wrap: normal;
+  position: sticky;
+  left: 0;
+  background: var(--hl-paper);
+}
+.hl-intelligence-compare thead th:not(:first-child) { min-width: 12rem; }

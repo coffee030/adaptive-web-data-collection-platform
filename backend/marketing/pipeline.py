@@ -18,6 +18,7 @@ from .models import AccountRow, LeadRow, PostRow, ProviderRow, RunRow
 from .store import (
     ACTIVE,
     ResearchStore,
+    acquisition_blocker,
     clear_account,
     current_posts,
     lock_provider,
@@ -81,10 +82,8 @@ class Pipeline(ResearchStore):
             if purge:
                 self._purge(session, now)
             for row in session.scalars(select(RunRow).where(RunRow.status.in_(ACTIVE))):
-                if not self.config.enabled or (
-                    row.kind == "discovery" and not self.config.discovery
-                ):
-                    _mark_terminal(row, now, "failed", "research_disabled")
+                if reason := acquisition_blocker(self.config, row.kind):
+                    _mark_terminal(row, now, "failed", reason)
                 elif (
                     row.kind == "discovery"
                     and row.created_at <= now - DISCOVERY_RETENTION
@@ -95,7 +94,7 @@ class Pipeline(ResearchStore):
                         _reschedule(row, now, "worker_lost")
                     else:
                         self._finish_run(session, row, now, error="worker_lost")
-            if self.config.enabled and not state.blocked:
+            if not acquisition_blocker(self.config, "refresh") and not state.blocked:
                 self._schedule(session, now)
 
     def _purge(self, session: Session, now: datetime) -> None:
@@ -144,7 +143,12 @@ class Pipeline(ResearchStore):
             session.add(new_run(now, channel_id=account.channel_id))
 
     def dispatch(self, publish: Callable[[UUID], None]) -> bool:
-        if not self.config.enabled:
+        approved = [
+            operation
+            for operation in ("discovery", "refresh")
+            if acquisition_blocker(self.config, operation) is None
+        ]
+        if not approved:
             return False
         with self.sessions.begin() as session:
             state = lock_provider(session)
@@ -165,10 +169,10 @@ class Pipeline(ResearchStore):
             ):
                 return False
             due = select(RunRow).where(
-                RunRow.status == "queued", RunRow.dispatch_at <= now
+                RunRow.status == "queued",
+                RunRow.dispatch_at <= now,
+                RunRow.kind.in_(approved),
             )
-            if not self.config.discovery:
-                due = due.where(RunRow.kind == "refresh")
             row = session.scalar(
                 due.order_by(RunRow.dispatch_at, RunRow.created_at, RunRow.id).limit(1)
             )
@@ -190,10 +194,8 @@ class Pipeline(ResearchStore):
             row = session.get(RunRow, run_id)
             if row is None or row.status != "queued" or row.available_after > now:
                 return None
-            if not self.config.enabled or (
-                row.kind == "discovery" and not self.config.discovery
-            ):
-                _mark_terminal(row, now, "failed", "research_disabled")
+            if reason := acquisition_blocker(self.config, row.kind):
+                _mark_terminal(row, now, "failed", reason)
                 return None
             if row.kind == "discovery" and row.created_at <= now - DISCOVERY_RETENTION:
                 _mark_terminal(row, now, "failed", "discovery_request_expired")
@@ -240,6 +242,8 @@ class Pipeline(ResearchStore):
             row = self._owned_run(session, claim, now)
             if row is None:
                 raise ProviderError("claim_lost")
+            if reason := acquisition_blocker(self.config, row.kind):
+                raise ProviderError(reason)
             bucket = self._quota_bucket(session, state, endpoint)
             limit = SEARCH_LIMIT if endpoint == "search" else STANDARD_LIMIT
             if getattr(state, bucket) >= limit:

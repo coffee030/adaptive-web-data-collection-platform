@@ -9,9 +9,11 @@ from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
+from backend.intelligence.contracts import Ref
 from backend.intelligence.store import partner_token
 from backend.persistence.database import settings
 
+from .acquisition import Operation, readiness
 from .contracts import Account, Capability, ChannelId, DiscoveryResult, Purpose, Run
 from .store import MarketingError, ResearchStore
 
@@ -81,6 +83,20 @@ def capabilities(request: Request) -> Capability:
         ),
         customer_intelligence="available" if partner_token(config) else "unavailable",
         demo_intelligence="available" if config.demo_enabled else "unavailable",
+    )
+
+
+@router.get("/operator/acquisition-readiness", dependencies=[Depends(operator_store)])
+def acquisition_readiness(
+    request: Request,
+    operation: Operation,
+    company: Ref | None = None,
+    source: UUID | None = None,
+    profile: UUID | None = None,
+    provider_access_reviewed: bool = False,
+):
+    return readiness(
+        request, operation, company, source, profile, provider_access_reviewed
     )
 
 

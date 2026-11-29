@@ -10,11 +10,12 @@ from sqlalchemy import func, select, tuple_
 
 from backend.application.jobs import database_now
 from backend.marketing.company_models import CompanyRow
+from backend.marketing.store import MarketingError
 
-from .contracts import Content, ImportDataset
+from .contracts import Content, Grant, ImportDataset
 from .models import DatasetRow
 from .semantic import INDEX_VERSION, content_key, embed
-from .store import DEMO, IntelligenceStore, drop_payload, valid_workspace
+from .store import DEMO, IntelligenceStore, Scope, drop_payload, valid_workspace
 
 INDEX_CLAIM_WINDOW = timedelta(seconds=120)
 RETRY_DELAY = timedelta(minutes=15)
@@ -35,11 +36,27 @@ class Indexing(IntelligenceStore):
     def enabled_scopes(self, session) -> list[tuple[str, str]]:
         scopes = [(DEMO.mode, DEMO.workspace)] if self.config.demo_enabled else []
         if valid_workspace(self.config):
-            scopes.append(("partner", self.config.workspace))
+            shared = Scope("partner", self.config.workspace)
+            if self._legacy_index_scope(session, shared, lock=False):
+                scopes.append(("partner", shared.workspace))
+            companies = session.scalars(
+                select(CompanyRow.id).where(
+                    CompanyRow.commercial_policy.is_(None),
+                    CompanyRow.id != shared.workspace,
+                )
+            )
             scopes.extend(
-                ("partner", key) for key in session.scalars(select(CompanyRow.id))
+                ("partner", key)
+                for key in companies
+                if self.config.policy_is_legacy_candidate(key)
             )
         return scopes
+
+    def _legacy_index_scope(self, session, scope, *, lock=True) -> bool:
+        try:
+            return self.config.policy(session, scope, lock=lock) is None
+        except MarketingError:
+            return False
 
     def maintain(self, *, purge: bool = True) -> None:
         with self.sessions.begin() as session:
@@ -79,9 +96,10 @@ class Indexing(IntelligenceStore):
             enabled = tuple_(DatasetRow.mode, DatasetRow.workspace).in_(
                 self.enabled_scopes(session)
             )
+            vector_grant = ~DatasetRow.payload["grant"].has_key("reviewed_purposes")
             busy = (
                 select(DatasetRow.id)
-                .where(enabled, DatasetRow.expires_at > now)
+                .where(enabled, vector_grant, DatasetRow.expires_at > now)
                 .where(
                     (DatasetRow.state == "running")
                     | (DatasetRow.claim.is_not(None) & (DatasetRow.due_at > now))
@@ -94,6 +112,7 @@ class Indexing(IntelligenceStore):
                 select(DatasetRow)
                 .where(
                     enabled,
+                    vector_grant,
                     DatasetRow.state.in_(READY_TO_INDEX),
                     DatasetRow.expires_at > now,
                     DatasetRow.due_at <= now,
@@ -103,6 +122,13 @@ class Indexing(IntelligenceStore):
                 .with_for_update(skip_locked=True)
             )
             if row is None:
+                return False
+            scope = Scope(row.mode, row.workspace)
+            if not self._legacy_index_scope(
+                session, scope
+            ) or not self.config.allows_vectors(
+                scope, Grant.model_validate(row.payload["grant"]), None
+            ):
                 return False
             token = uuid4()
             try:
@@ -130,8 +156,10 @@ class Indexing(IntelligenceStore):
             ):
                 return
             body = ImportDataset.model_validate(row.payload)
-            if not body.grant.allows(row.mode):
-                drop_payload(row, "withdrawn")
+            scope = Scope(row.mode, row.workspace)
+            if not self._legacy_index_scope(
+                session, scope
+            ) or not self.config.allows_vectors(scope, body.grant, None):
                 return
             previous = row.vectors if row.model_version == INDEX_VERSION else {}
             docs = {
@@ -152,6 +180,13 @@ class Indexing(IntelligenceStore):
                 or row.state != "running"
                 or row.expires_at <= now
                 or row.lease_until <= now
+                or (row.mode, row.workspace) not in self.enabled_scopes(session)
+                or not self._legacy_index_scope(session, Scope(row.mode, row.workspace))
+                or not self.config.allows_vectors(
+                    Scope(row.mode, row.workspace),
+                    Grant.model_validate(row.payload["grant"]),
+                    None,
+                )
             ):
                 return
             if output is None:

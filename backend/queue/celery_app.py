@@ -5,7 +5,9 @@ from threading import Event, Thread
 from uuid import UUID, uuid4
 
 from celery import Celery, signals
+from celery.worker.control import inspect_command
 
+from backend.marketing.store import ResearchSettings, acquisition_blocker
 from backend.persistence.database import settings
 
 from .presence import heartbeat_loop
@@ -84,3 +86,14 @@ def _stop_heartbeat(sender, **kwargs) -> None:
     if getattr(sender, "app", None) is app and _heartbeat_stop is not None:
         _heartbeat_stop.set()
         _heartbeat_stop = None
+
+
+@inspect_command()
+def acquisition_status(state):
+    """Return only the worker's local operation switches and credential presence."""
+    config = ResearchSettings.load()
+    return {
+        "credential_present": bool((settings().get("YOUTUBE_API_KEY") or "").strip()),
+        "discovery": acquisition_blocker(config, "discovery"),
+        "refresh": acquisition_blocker(config, "refresh"),
+    }

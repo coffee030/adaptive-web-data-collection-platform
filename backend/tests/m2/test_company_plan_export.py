@@ -1,5 +1,6 @@
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from test_company_workspaces import BASE, DATA, DRAFT
 from test_intelligence import (
@@ -17,9 +18,12 @@ from backend.api.app import create_app
 from backend.intelligence.contracts import ORIGINS
 
 
+@pytest.mark.usefixtures("legacy_partner_fixtures")
+@pytest.mark.parametrize("currency", ["HKD", "USD"])
 def test_saved_allocation_requires_current_source_permissions(
-    pg_engine, monkeypatch, tmp_path
+    pg_engine, monkeypatch, tmp_path, currency
 ):
+    evaluation = {**BRIEF, "currency": currency}
     monkeypatch.setenv("MARKETING_PILOT_PASSWORD", "controlled-local-workspace")
     monkeypatch.setenv("MARKETING_PARTNER_WORKSPACE", WORKSPACE)
     monkeypatch.setenv("MARKETING_CUSTOMER_TOKEN", CUSTOMER_TOKEN)
@@ -42,6 +46,8 @@ def test_saved_allocation_requires_current_source_permissions(
         for record in demo_body()["records"]:
             if record["creator_id"] not in ("a", "b") or record["id"] == "a-post-copy":
                 continue
+            if record["kind"] == "quote":
+                record["currency"] = currency
             permission = grant(
                 ORIGINS[record["kind"]],
                 end,
@@ -60,17 +66,27 @@ def test_saved_allocation_requires_current_source_permissions(
         uri = BASE + "/campaigns/" + str(uuid4())
         assert (
             client.put(
-                uri, json={"version": 0, "draft": {**DRAFT, "evaluation": BRIEF}}
+                uri, json={"version": 0, "draft": {**DRAFT, "evaluation": evaluation}}
             ).status_code
             == 200
         )
-        report = client.post(DATA + "/partner/campaign-briefs", json=BRIEF).json()
+        report = client.post(DATA + "/partner/campaign-briefs", json=evaluation).json()
         assert report["plan"]["selected"] == ["a", "b"]
         receipt = report["allocation_export_receipt"]
         url = uri + "/export"
         approved = client.get(url, params={"version": 1, "allocation": receipt})
         assert approved.status_code == 200
         assert "receipt-a-quote" in approved.text and "receipt-b-post" in approved.text
+        assert (
+            f'"Confirmed creator spend ({currency})","{report["plan"]["total_minor"] / 100}"'
+            in approved.text
+        )
+        for candidate in report["recommendations"]:
+            if candidate["creator_id"] in report["plan"]["selected"]:
+                fee = candidate["quote"]["data"]["amount_minor"] / 100
+                assert f'"Quoted fee ({currency})","{fee}"' in approved.text
+        if currency != "HKD":
+            assert "(HKD)" not in approved.text
         assert "Selected creator" not in client.get(url, params={"version": 1}).text
         assert (
             client.get(url, params={"version": 1, "allocation": "0" * 64}).status_code
@@ -100,7 +116,7 @@ def test_saved_allocation_requires_current_source_permissions(
         )
         assert limited.status_code == 200
         assert (
-            client.post(DATA + "/partner/campaign-briefs", json=BRIEF).json()[
+            client.post(DATA + "/partner/campaign-briefs", json=evaluation).json()[
                 "allocation_export_receipt"
             ]
             is None

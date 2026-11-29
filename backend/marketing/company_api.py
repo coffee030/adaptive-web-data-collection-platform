@@ -16,6 +16,7 @@ from backend.application.jobs import database_now
 from backend.core.csv_export import protect_csv_text
 from backend.intelligence.contracts import Campaign, Ref, Scenario, StrictModel
 from backend.intelligence.plan_export import allocation_rows
+from backend.intelligence.qualification import DecisionPolicy
 from backend.persistence.database import settings
 from .api import NonCacheableRoute, operator_store
 from .company_models import CompanyCampaignRow, CompanyRow, CompanySessionRow, MemberRow
@@ -55,6 +56,11 @@ class Registration(Credentials):
 
 class NewCompany(Registration):
     claim_existing_pilot: bool = False
+
+
+class PolicyAssignment(StrictModel):
+    expected: DecisionPolicy | Literal["review-required"] | None
+    policy: DecisionPolicy
 
 
 class CompanyInfo(BaseModel):
@@ -190,6 +196,36 @@ def create_company(
                 409, "pilot_claimed", "The earlier pilot has already been assigned"
             )
     return initialize_company(session, key, body)
+
+
+@router.get(
+    "/registry/{company_id}/commercial-policy", dependencies=[Depends(operator_store)]
+)
+def read_commercial_policy(company_id: Ref, session: Database) -> dict[str, str | None]:
+    row = session.get(CompanyRow, company_id)
+    if row is None:
+        raise MarketingError(404, "company_unavailable", "Company unavailable")
+    return {"policy": row.commercial_policy}
+
+
+@router.put(
+    "/registry/{company_id}/commercial-policy", dependencies=[Depends(operator_store)]
+)
+def assign_commercial_policy(
+    company_id: Ref, body: PolicyAssignment, session: Database
+) -> dict[str, str]:
+    row = session.get(CompanyRow, company_id, with_for_update=True)
+    if row is None:
+        raise MarketingError(404, "company_unavailable", "Company unavailable")
+    if row.commercial_policy != body.policy:
+        if row.commercial_policy != body.expected:
+            raise MarketingError(
+                409,
+                "policy_assignment_conflict",
+                "Review the current company policy before changing it",
+            )
+        row.commercial_policy = body.policy
+    return {"policy": body.policy}
 
 
 def initialize_company(session: Session, key: str, body: Registration) -> CompanyInfo:

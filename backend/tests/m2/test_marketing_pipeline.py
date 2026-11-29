@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from test_process_restart import child_environment, server
 
 from backend.api.app import create_app
 from backend.application.jobs import database_now
+from backend.marketing import acquisition
 from backend.marketing.models import AccountRow, LeadRow, PostRow, ProviderRow, RunRow
 from backend.marketing.pipeline import STANDARD_LIMIT, Pipeline, _provider_day
 from backend.marketing.store import MarketingError, ResearchSettings
@@ -21,10 +23,13 @@ from backend.tests.marketing_fixture import (
     FIRST,
     OTHER_CHANNEL,
     results,
+    video,
     standard_response,
 )
 
-CONFIG = ResearchSettings(enabled=True, discovery=True)
+CONFIG = ResearchSettings(
+    enabled=True, discovery=True, approved=frozenset({"discovery", "refresh"})
+)
 TOKEN = "fixture-operator-token-for-milestone"
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 ROOT = "/api/v1/marketing"
@@ -54,6 +59,7 @@ def test_migrated_research_api_enforces_permissions_and_expires_payloads(
     monkeypatch.setenv("MARKETING_OPERATOR_TOKEN", TOKEN)
     monkeypatch.setenv("MARKETING_YOUTUBE_RESEARCH", "1")
     monkeypatch.setenv("MARKETING_YOUTUBE_DISCOVERY", "1")
+    monkeypatch.setenv("MARKETING_YOUTUBE_APPROVED_OPERATIONS", "discovery,refresh")
     pipeline = Pipeline(sessions, CONFIG)
     account = f"{ROOT}/research/accounts/{CHANNEL}"
     with TestClient(
@@ -310,6 +316,7 @@ def test_real_dispatcher_celery_and_api_restart(
         "CELERY_BROKER_URL": broker_url,
         "MARKETING_YOUTUBE_RESEARCH": "1",
         "MARKETING_YOUTUBE_DISCOVERY": "1",
+        "MARKETING_YOUTUBE_APPROVED_OPERATIONS": "discovery,refresh",
         "MARKETING_OPERATOR_TOKEN": TOKEN,
         "YOUTUBE_API_KEY": "synthetic-fixture",
     }
@@ -334,6 +341,15 @@ def test_real_dispatcher_celery_and_api_restart(
             "Scheduled research did not publish and process",
             tmp_path / "worker.log",
         )
+        check = client.get(
+            f"{ROOT}/operator/acquisition-readiness",
+            headers=HEADERS,
+            params={"operation": "m1-refresh", "provider_access_reviewed": True},
+            timeout=8,
+        )
+        assert check.json()["status"] == "ready", check.text
+        assert check.json()["checks"]["credential"] == "present"
+        assert "synthetic-fixture" not in check.text
         assert data["creator_id"] == created["creator_id"]
         assert data["posts"][0]["video_id"] == FIRST
         run_id = data["last_run"]["id"]
@@ -361,3 +377,161 @@ def test_real_dispatcher_celery_and_api_restart(
         assert read["last_run"]["attempts"] == 1
         assert read["last_run"]["standard_units"] == 3
         assert len(read["posts"]) == 1
+
+
+def test_readiness_discloses_presence_and_probes_no_provider(
+    pg_engine, sessions, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MARKETING_OPERATOR_TOKEN", TOKEN)
+    monkeypatch.setenv("MARKETING_YOUTUBE_RESEARCH", "1")
+    monkeypatch.setenv("MARKETING_YOUTUBE_DISCOVERY", "1")
+    monkeypatch.setenv("MARKETING_YOUTUBE_APPROVED_OPERATIONS", "discovery")
+    worker = {"credential_present": False, "discovery": None}
+    dispatcher = {"discovery": None}
+
+    def local_transport(checks, **options):
+        assert options == {"needs_dispatcher": True, "needs_worker": True}
+        checks.update(queue="available", dispatcher="available", worker="available")
+        return dispatcher, [worker]
+
+    monkeypatch.setattr(acquisition, "_transport", local_transport)
+    with TestClient(
+        create_app(engine=pg_engine, evidence_root=tmp_path),
+        base_url="http://localhost",
+    ) as client:
+        uri = ROOT + "/operator/acquisition-readiness"
+        params = {"operation": "m1-discovery"}
+        assert client.get(uri, params=params).status_code == 403
+        result = client.get(uri, params=params, headers=HEADERS)
+        assert result.headers["cache-control"] == "no-store"
+        assert set(result.json()["blockers"]) == {
+            "credentials_missing",
+            "provider_access_unverified",
+        }
+        assert result.json()["checks"]["credential"] == "credentials_missing"
+
+        worker["credential_present"] = True
+        assert client.get(uri, params=params, headers=HEADERS).json()["blockers"] == [
+            "provider_access_unverified"
+        ]
+        approved = {**params, "provider_access_reviewed": True}
+        assert (
+            client.get(uri, params=approved, headers=HEADERS).json()["status"]
+            == "ready"
+        )
+        assert (
+            "source_approval_missing"
+            in client.get(
+                uri, params={"operation": "m1-refresh"}, headers=HEADERS
+            ).json()["blockers"]
+        )
+
+        with sessions.begin() as session:
+            state = session.get(ProviderRow, 1)
+            state.quota_day = _provider_day(session)
+            state.search_calls = 10
+        assert client.get(uri, params=approved, headers=HEADERS).json()["blockers"] == [
+            "quota_limited"
+        ]
+        with sessions.begin() as session:
+            state = session.get(ProviderRow, 1)
+            state.resume_at = database_now(session) + timedelta(seconds=30)
+        assert client.get(uri, params=approved, headers=HEADERS).json()["blockers"] == [
+            "provider_cooldown"
+        ]
+        with sessions.begin() as session:
+            session.get(ProviderRow, 1).blocked = True
+        result = client.get(uri, params=approved, headers=HEADERS).json()
+        assert result["blockers"] == ["provider_access_blocked"]
+        assert result["checks"]["credential"] == "present"
+
+
+def test_missing_source_approval_blocks_api_dispatch_and_worker(
+    pg_engine, sessions, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MARKETING_OPERATOR_TOKEN", TOKEN)
+    monkeypatch.setenv("MARKETING_YOUTUBE_RESEARCH", "1")
+    monkeypatch.setenv("MARKETING_YOUTUBE_DISCOVERY", "1")
+    monkeypatch.delenv("MARKETING_YOUTUBE_APPROVED_OPERATIONS", raising=False)
+    pipeline = Pipeline(sessions, CONFIG)
+    pending = pipeline.discover("Controlled discovery")
+    pipeline.watch(CHANNEL, 24)
+    revoked = Pipeline(sessions, replace(CONFIG, approved=frozenset()))
+    with TestClient(
+        create_app(engine=pg_engine, evidence_root=tmp_path),
+        base_url="http://localhost",
+    ) as client:
+        response = client.post(
+            ROOT + "/research/discoveries",
+            headers=HEADERS,
+            json={"query": "Controlled discovery"},
+        )
+        assert response.json()["error"]["code"] == "source_approval_missing"
+        response = client.put(
+            f"{ROOT}/research/accounts/{CHANNEL}", headers=HEADERS, json={}
+        )
+        assert response.json()["error"]["code"] == "source_approval_missing"
+    assert not revoked.dispatch(lambda _: pytest.fail("Unapproved dispatch"))
+    run_with(revoked, pending.id, lambda _: pytest.fail("Unapproved provider request"))
+    revoked.maintain()
+    failed = pipeline.read_run(pending.id)
+    assert failed.error_code == "source_approval_missing"
+    assert failed.standard_units == failed.search_calls == failed.attempts == 0
+    assert counts(sessions) == (0, 0, 1)
+
+
+def test_scheduled_refresh_preserves_identity_and_current_data_during_transient_failure(
+    sessions,
+):
+    pipeline = Pipeline(sessions, CONFIG)
+    seeded = pipeline.watch(CHANNEL, 24)
+    pipeline.maintain()
+
+    def next_scheduled():
+        messages = []
+        assert pipeline.dispatch(messages.append)
+        return messages[0]
+
+    def make_due():
+        with sessions.begin() as session:
+            past = database_now(session) - timedelta(seconds=1)
+            session.get(AccountRow, CHANNEL).next_refresh_at = past
+        pipeline.maintain()
+
+    first = next_scheduled()
+    run_with(pipeline, first)
+    before = pipeline.read_account(CHANNEL, "research")
+    make_due()
+    repeated = next_scheduled()
+    assert repeated != first
+    run_with(pipeline, repeated)
+    read = pipeline.read_account(CHANNEL, "research")
+    assert read.creator_id == seeded.creator_id
+    assert [post.video_id for post in read.posts] == [FIRST]
+    assert (
+        read.posts[0].provenance.observed_at >= before.posts[0].provenance.observed_at
+    )
+
+    make_due()
+    updated = next_scheduled()
+
+    def changed(request):
+        if request.url.path.endswith("/videos"):
+            posted = video(FIRST)
+            posted["statistics"]["viewCount"] = "4"
+            return results(posted)
+        return standard_response(request)
+
+    run_with(pipeline, updated, changed)
+    latest = pipeline.read_account(CHANNEL, "research")
+    assert latest.posts[0].views.value == 4
+    assert len(latest.posts) == 1
+
+    make_due()
+    transient = next_scheduled()
+    run_with(pipeline, transient, lambda _: httpx2.Response(503))
+    failed = pipeline.read_run(transient)
+    assert failed.status == "queued"
+    assert failed.available_after is not None
+    assert pipeline.read_account(CHANNEL, "research").posts == latest.posts
+    assert not pipeline.dispatch(lambda _: pytest.fail("Early provider retry"))

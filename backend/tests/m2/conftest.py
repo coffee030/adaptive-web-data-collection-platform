@@ -2,6 +2,7 @@
 
 import os
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -15,10 +16,20 @@ from backend.application.jobs import Jobs
 from backend.application.profiles import Profiles
 from backend.core.contracts import CsvMappingConfiguration, Source
 from backend.core.evidence import LocalEvidenceStore
+from backend.intelligence.store import Config as IntelligenceConfig
 from backend.persistence.database import make_engine, session_factory
 from backend.persistence.models import EventRow
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture
+def legacy_partner_fixtures(monkeypatch):
+    """Allow the maintained historical fixtures to be seeded through their old API."""
+    load = IntelligenceConfig.load
+    monkeypatch.setattr(
+        IntelligenceConfig, "load", lambda: replace(load(), controlled_fixtures=True)
+    )
 
 
 @pytest.fixture

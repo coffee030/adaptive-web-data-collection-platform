@@ -1,4 +1,4 @@
-import { languageOptions, platformOptions, type CampaignResult } from './intelligence';
+import { decisionReason, languageOptions, platformOptions, type CampaignResult } from './intelligence';
 
 export const readable = (value: string) => {
   if (value.startsWith('required_fact_unverified:')) {
@@ -23,7 +23,7 @@ export const readable = (value: string) => {
     market: 'Audience fit',
     language: 'Language evidence',
     preferences: 'Reviewed preferences',
-  }[value] ?? value.replaceAll('_', ' '));
+  }[value] ?? decisionReason(value));
 };
 
 export function EvaluationScope({ result }: { result: CampaignResult }) {
@@ -40,8 +40,12 @@ export function EvaluationScope({ result }: { result: CampaignResult }) {
   }
   const leading = [...reasons].sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0])).slice(0,3);
   return <div className="hl-evaluated-scope"><p><strong>Evaluated scope</strong> · {scope ? 'Selected pool (' + scope.length + ')' : 'All creators'} · {reviewed} reviewed</p>
+    {result.comparison_required_creators != null &&
+      <p>{result.comparison_eligible_creators} of {result.comparison_required_creators} creators required for the evidence comparison.</p>}
+    {Boolean(result.decision_blockers?.length) &&
+      <ul>{result.decision_blockers?.map(reason => <li key={reason}>{readable(reason)}</li>)}</ul>}
     {result.plan.status === 'infeasible' && (leading.length
       ? <><strong>Leading exclusions</strong><ul>{leading.map(([reason,count])=><li key={reason}>{readable(reason)} · {count} {count===1?'creator':'creators'}</li>)}</ul></>
-      : <p>{result.recommendations.length ? 'The available quotes and eligible creator count cannot meet this budget and required team size.' : 'This pool has no approved creator profile on '+platformOptions[result.campaign.platform]+'. Select a covered platform or request a profile, relevant historical content and a current quote.'}</p>)}
+      : !result.decision_blockers?.length && <p>{result.recommendations.length ? 'The available quotes and eligible creator count cannot meet this budget and required team size.' : 'This pool has no approved creator profile on '+platformOptions[result.campaign.platform]+'. Select a covered platform or request a profile, relevant historical content and a current quote.'}</p>)}
   </div>;
 }

@@ -18,6 +18,7 @@ class CompanyRow(Base):
     __tablename__ = "marketing_companies"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
+    commercial_policy: Mapped[str | None] = mapped_column(String(32))
 
 
 class MemberRow(Base):

@@ -321,6 +321,42 @@ async def exercise():
         await denied(member, "list_saved_campaigns", "401")
         print("Revoked member session: subsequent list rejected.")
 
+    if strict_session := os.environ.get("MCP_TEST_STRICT_SESSION"):
+        async with connection(
+            base,
+            "company",
+            HARBOURLINE_MCP_COMPANY_ID=os.environ["MCP_TEST_STRICT_COMPANY"],
+            HARBOURLINE_MCP_SESSION=strict_session,
+        ) as strict:
+            brief = {
+                "description": "Affordable neighbourhood restaurant dining reviews",
+                "objective": "awareness",
+                "platform": "youtube",
+                "market": "HK",
+                "deliverable": "dedicated_video",
+                "budget_minor": 1_200_000,
+                "currency": "HKD",
+                "language": "yue",
+            }
+            decision = await read(strict, "evaluate_campaign", brief=brief)
+            assert decision["decision_policy"] == "dining-v1"
+            assert decision["comparison_eligible_creators"] == 2
+            assert decision["plan"]["selected"] == ["b"]
+            leads = decision["candidates"]["items"]
+            lead = next(item for item in leads if item["creator_id"] == "lead")
+            assert lead["quote"] and not lead["eligible"]
+            assert "observed_market_survey_required" in lead["limitations"]
+            rejected = await read(
+                strict, "evaluate_campaign", brief={**brief, "shortlist": ["b"]}
+            )
+            assert rejected["plan"]["selected"] == []
+            assert (
+                "eligible_comparison_creators_required" in rejected["decision_blockers"]
+            )
+            print(
+                "Strict company MCP used the bound policy, kept a research lead, and enforced the separate comparison."
+            )
+
 
 if __name__ == "__main__":
     asyncio.run(exercise())
