@@ -172,10 +172,12 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.setViewportSize({ width: 1440, height: 960 });
     const planInput = {
       description: query, objective: 'awareness', budget_minor: 2000000, currency: 'HKD',
-      platform: 'youtube', deliverable: 'dedicated_video', market: 'HK', language: 'yue',
+      platform: 'youtube', deliverable: 'dedicated_video', market: 'HK', language: 'yue', shortlist: ['bowl'],
     };
     const plan = await page.request.post(base + '/intelligence/partner/campaign-briefs', { data: planInput });
-    const receipt = (await plan.json()).allocation_export_receipt;
+    const result = await plan.json();
+    expect(result.plan.selected).toEqual(['bowl']);
+    const receipt = result.allocation_export_receipt;
     expect(receipt).toMatch(/^[0-9a-f]{64}$/);
     await page.goto('/operations/intelligence-datasets');
     const lock = page.getByRole('button', { name: 'Unlock Data Operations' });

@@ -611,7 +611,7 @@ def ingest(
         dataset_id,
         body,
         replacement_version=expected_imported_at,
-        require_version=guarded or body.grant.reviewed_purposes is not None,
+        require_version=guarded,
     )
 
 

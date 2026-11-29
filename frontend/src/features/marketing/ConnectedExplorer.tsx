@@ -34,7 +34,7 @@ function RecordInspector({ mode, id, platform, close }: { mode: DataMode; id: st
 }
 
 function CompareRecords({ mode, ids, initialPlatform, close }: { mode: DataMode; ids: string[]; initialPlatform: Platform | ''; close: () => void }) {
-  const { company, path, toggleShortlist } = useMarketing();
+  const { company, draft, path, setDraft } = useMarketing();
   const [platform, setPlatform] = useState(initialPlatform);
   const load = useCallback((signal: AbortSignal) => compareCreators(mode, ids, signal, platform || undefined), [mode, ids, platform]);
   const request = useResource(load, useCatalogRevision());
@@ -54,7 +54,9 @@ function CompareRecords({ mode, ids, initialPlatform, close }: { mode: DataMode;
     {result && <>
       {result.unavailable_ids.length > 0 && <div className="hl-source-post">
         <p role="status">{result.unavailable_ids.length} selected creators are unavailable in this workspace.</p>
-        <button type="button" onClick={() => result.unavailable_ids.forEach(toggleShortlist)}>Remove unavailable entries from shortlist</button>
+        {result.unavailable_ids.some(id => draft.shortlist.includes(id)) && <button type="button" onClick={() => setDraft(previous => ({
+          ...previous, shortlist: previous.shortlist.filter(id => !result.unavailable_ids.includes(id)),
+        }))}>Remove unavailable entries from shortlist</button>}
       </div>}
       {creators.length === 0 ? <p>No current comparison records are available.</p> :
         <TableRegion label="Creator comparison"><table className="hl-comparison hl-intelligence-compare">

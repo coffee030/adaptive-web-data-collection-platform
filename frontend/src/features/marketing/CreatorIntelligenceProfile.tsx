@@ -23,12 +23,12 @@ export function PerformanceContext({ creator, platform }: { creator: CreatorDeta
 }
 
 export function CampaignReadiness({ ids }: { ids: string[] }) {
-  const { campaignReceipt, path } = useMarketing();
+  const { campaignReceipt } = useMarketing();
   const campaign = campaignReceipt && campaignReceipt.version > 0 ? campaignReceipt.id : '';
   return <section className="hl-source-post" aria-label="Campaign readiness">
     <h3>Campaign readiness</h3>
     {campaign ? <ConfirmedReadiness key={campaign} campaign={campaign} creatorKeys={ids.join(',')} />
-      : <p>Save and confirm a brief in <Link to={path('advisor')}>Campaign Advisor</Link> to check campaign eligibility.</p>}
+      : <p>Save and confirm a brief in <Link to="/research">Campaign Advisor</Link> to check campaign eligibility.</p>}
   </section>;
 }
 
@@ -43,7 +43,7 @@ function ConfirmedReadiness({ campaign, creatorKeys }: { campaign: string; creat
   if (runs.result.state === 'loading') return <Pending>Loading confirmed research…</Pending>;
   if (runs.result.state === 'error') return <IntelligenceError error={runs.result.error} retry={runs.retry} />;
   const choices = runs.result.data.filter(item => item.confirmed_criteria);
-  if (!choices.length) return <p>Confirm this campaign’s research criteria in Campaign Advisor to check eligibility.</p>;
+  if (!choices.length) return <p><Link to={'/research?campaign=' + encodeURIComponent(campaign)}>Confirm this campaign’s research criteria</Link> to check eligibility.</p>;
   const current = readiness.result.state === 'ready' ? readiness.result.data : undefined;
   return <>
     <label>Confirmed campaign research<select value={run} onChange={event => setRun(event.target.value)}>
