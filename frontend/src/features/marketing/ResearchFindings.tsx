@@ -98,7 +98,7 @@ function ReportedMeasurement({
   return (
     <div className="rc-measurement">
       <strong>{exclusion ? 'Non-comparable measurement' : comparable
-        ? data.measurement ? 'Comparable organic measurement' : 'Seven-day post measurement'
+        ? data.measurement ? 'Comparable verified organic measurement' : 'Legacy seven-day measurement · traffic scope unverified'
         : 'Latest other reported window'}</strong>
       {data.measurement && <p>Scope: {data.measurement.scope} · {data.measurement.definition ?? 'Definition unavailable'}</p>}
       <p>
