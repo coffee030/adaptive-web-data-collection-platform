@@ -454,8 +454,14 @@ def test_strict_api_research_export_withdrawal_and_company_boundary(pilot, sessi
             .values(expires_at=NOW - timedelta(days=1))
         )
     assert client.post(direct, json=DINING).json()["plan"]["selected"] == []
+    current = store.status(scope, "a-organic")
     assert (
-        client.delete(sources + "a-organic", params=destination, headers=OP).status_code
+        client.delete(
+            sources + "a-organic",
+            params=destination
+            | {"expected_imported_at": current.imported_at.isoformat()},
+            headers=OP,
+        ).status_code
         == 204
     )
     assert client.get(result_url).json()["error"]["code"] == "research_evidence_changed"
@@ -527,7 +533,10 @@ def test_intake_refresh_and_index_permissions(pilot, sessions, monkeypatch):
     with pytest.raises(MarketingError, match="opaque reference"):
         store.ingest(scope, "content", dataset(unsafe))
     new = store.ingest(
-        scope, "legacy-content", dataset(evidence_bundle("legacy")["content"])
+        scope,
+        "legacy-content",
+        dataset(evidence_bundle("legacy")["content"]),
+        replacement_version=old.imported_at,
     )
     assert new.state == "ready"
     with pytest.raises(MarketingError, match="review"):
@@ -590,13 +599,15 @@ def test_running_legacy_embedding_cannot_commit_after_reauthorization(
         ),
     )
     content = evidence_bundle("a")["content"]
-    legacy.ingest(scope, "content", dataset(content, purposes=None))
+    original = legacy.ingest(scope, "content", dataset(content, purposes=None))
     tickets = []
     assert legacy.dispatch(lambda *args: tickets.append(args))
 
     def replace_during_inference(_, texts):
         assert assign_policy(client).status_code == 200
-        reviewed.ingest(scope, "content", dataset(content))
+        reviewed.ingest(
+            scope, "content", dataset(content), replacement_version=original.imported_at
+        )
         assert texts == [content["text"]]
         return [[1.0]]
 
@@ -873,7 +884,14 @@ def test_reviewed_atomic_inbox_updates_only_current_authorized_receipt(
         "Changed controlled profile"
         in client.get(DATA + "/partner/creators/refresh").text
     )
-    assert client.delete(base + dataset_id, params=query, headers=OP).status_code == 204
+    assert (
+        client.delete(
+            base + dataset_id,
+            params=query | {"expected_imported_at": updated["imported_at"]},
+            headers=OP,
+        ).status_code
+        == 204
+    )
     assert (
         client.get(base + dataset_id, params=query, headers=OP).json()["record_counts"]
         == {}

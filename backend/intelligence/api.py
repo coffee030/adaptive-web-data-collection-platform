@@ -22,7 +22,9 @@ from .catalog import (
     CreatorDetail,
     CreatorSummary,
     MeasurementWindow,
+    PerformanceAvailability,
     PostDetail,
+    performance_availability,
     post_detail,
     Observed,
     detail,
@@ -118,6 +120,7 @@ class DiscoveryItem(CreatorSummary):
     match_basis: MatchBasis | None
     verified_accounts: int
     comparable_posts: int
+    performance_availability: PerformanceAvailability
     latest_publication: datetime | None
 
 
@@ -199,6 +202,9 @@ def discover_creators(
                 ),
                 comparable_posts=sum(
                     post.performance is not None for post in match.creator.posts
+                ),
+                performance_availability=performance_availability(
+                    match.creator.posts, match.creator.strict_organic
                 ),
                 latest_publication=(
                     match.creator.posts[0].record.data.published_at

@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from secrets import compare_digest
@@ -100,14 +100,7 @@ class Config:
     ) -> DecisionPolicy | None:
         if scope.mode != "partner":
             return None
-        # Policy assignment takes FOR UPDATE. KEY SHARE allows research request
-        # serialization (NO KEY UPDATE) without blocking its separate catalog reads.
-        query = select(CompanyRow.commercial_policy).where(
-            CompanyRow.id == scope.workspace
-        )
-        bound = session.scalar(
-            query.with_for_update(read=True, key_share=True) if lock else query
-        )
+        bound = bound_company_policy(session, scope, lock=lock)
         configured = self.configured_policy(scope)
         if (
             scope.workspace in self.invalid_policy_companies
@@ -144,6 +137,17 @@ def valid_workspace(config: Config) -> bool:
         return True
     except ValidationError:
         return False
+
+
+def bound_company_policy(session, scope: Scope, *, lock: bool = True) -> str | None:
+    if scope.mode != "partner":
+        return None
+    # Policy assignment takes FOR UPDATE. KEY SHARE allows research request
+    # serialization (NO KEY UPDATE) without blocking its separate catalog reads.
+    query = select(CompanyRow.commercial_policy).where(CompanyRow.id == scope.workspace)
+    return session.scalar(
+        query.with_for_update(read=True, key_share=True) if lock else query
+    )
 
 
 def partner_token(config: Config) -> str:
@@ -516,11 +520,16 @@ class IntelligenceStore:
                 if not preview:
                     row.refresh_error = None
                 return dataset_view(row, now)
-            if require_version and row and replacement_version is None:
+            if (
+                row
+                and (require_version or policy is not None)
+                and replacement_version is None
+                and expected_imported_at is None
+            ):
                 raise MarketingError(
                     409,
                     "replacement_version_required",
-                    "Inspect the dataset and use its current import timestamp",
+                    "Review the dataset and use its current import timestamp",
                 )
             if guided and row and row.payload and len(row.payload["records"]) != 1:
                 raise MarketingError(
@@ -593,7 +602,11 @@ class IntelligenceStore:
             row.vectors = {key: previous[key] for key in docs if key in previous}
             row.model_version = INDEX_VERSION if row.vectors else None
             row.expires_at = body.grant.expires_at
-            row.imported_at = now
+            row.imported_at = (
+                max(now, row.imported_at + timedelta(microseconds=1))
+                if row.imported_at is not None
+                else now
+            )
             row.claim = row.lease_until = None
             row.state = (
                 "ready"
@@ -631,9 +644,25 @@ class IntelligenceStore:
     ) -> None:
         with self.sessions.begin() as session:
             lock_scope(session, scope)
+            # Rights can be revoked during a policy configuration mismatch.
+            # The durable binding still determines whether a version is required.
+            bound = bound_company_policy(session, scope)
             row = self._row(session, scope, dataset_id)
             if row is None:
                 raise MarketingError(404, "dataset_not_found", "Dataset does not exist")
+            if (
+                row.state != "withdrawn"
+                and expected_imported_at is None
+                and (
+                    bound is not None
+                    or (row.payload and row.payload["grant"].get("reviewed_purposes"))
+                )
+            ):
+                raise MarketingError(
+                    409,
+                    "withdrawal_version_required",
+                    "Review the dataset and use its current import timestamp",
+                )
             if (
                 expected_imported_at is not None
                 and row.imported_at != expected_imported_at

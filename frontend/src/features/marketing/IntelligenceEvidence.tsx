@@ -58,7 +58,7 @@ export function SourcePost({ post, mode }: { post: ContentEvidence; mode: DataMo
     <blockquote lang={originalLanguage === 'mix' ? undefined : originalLanguage}>{data.text}</blockquote>
     {data.reviewed_facts.length > 0 && <p>Reviewed facts · {data.reviewed_facts.map(fact => fact.replaceAll('_', ' ')).join(', ')}</p>}
     <SourceRef evidence={evidence} />
-    {performance && <PostMeasurement observation={performance} title={performance.data.measurement ? 'Comparable organic measurement' : 'Legacy seven-day measurement'} />}
+    {performance && <PostMeasurement observation={performance} title={performance.data.measurement ? 'Comparable verified organic measurement' : 'Legacy seven-day measurement · traffic scope unverified'} />}
     {post.other_window && visibleFor(mode, post.other_window.evidence) && <PostMeasurement observation={post.other_window} title="Other reported window" />}
     {post.non_comparable?.filter(item => visibleFor(mode, item.observation.evidence)).map(({ observation, reasons }) =>
       <PostMeasurement key={observation.evidence.dataset_id + '/' + observation.evidence.row_id} observation={observation} title="Non-comparable measurement" reasons={reasons} />)}

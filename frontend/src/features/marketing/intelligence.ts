@@ -89,6 +89,7 @@ export interface ContentEvidence {
   non_comparable?: { observation: NonNullable<ContentEvidence['performance']>; reasons: string[] }[];
 }
 export type MatchBasis = 'name' | 'description' | 'post_text' | 'reviewed_topic' | 'related_content';
+export type PerformanceAvailability = 'verified_organic' | 'legacy_unverified' | 'non_comparable' | 'unavailable';
 export interface CreatorSummary {
   match_basis?: MatchBasis | null;
   profile: Observed<{ creator_id: string; name: string; description: string; accounts: PlatformAccount[] }>;
@@ -96,6 +97,7 @@ export interface CreatorSummary {
   pricing: 'available' | 'unknown';
   audience: 'available' | 'unknown';
   comparable_posts?: number;
+  performance_availability?: PerformanceAvailability;
   verified_accounts?: number;
   latest_publication?: string | null;
 }
@@ -108,6 +110,7 @@ export interface CreatorDetail extends CreatorSummary {
   audiences: Observed<Survey>[];
   performance_basis?: Partial<Record<Platform, {
     scope: 'organic' | 'legacy_unverified'; definition: string | null; observations: number;
+    availability?: PerformanceAvailability;
     first_publication: string | null; last_publication: string | null; last_observation: string | null;
   }>>;
   commercial_quotes?: Observed<Quote>[];

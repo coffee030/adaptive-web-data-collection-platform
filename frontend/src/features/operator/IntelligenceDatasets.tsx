@@ -109,6 +109,7 @@ export function IntelligenceDatasets() {
         duplicate_creator_identity: 'Inspect the existing creator profile and its dataset before correcting it.',
         duplicate_post_identity: 'Inspect the original publication dataset before correcting it.',
         replacement_conflict: 'The dataset changed or is inactive. Inspect the current version and review authorization.',
+        withdrawal_version_required: 'Inspect the current dataset version before withdrawing it.',
         replacement_version_required: 'Inspect the existing dataset before submitting a replacement.',
       };
       setError(reason[problem.code ?? ''] ?? (problem.status === 403 ? 'The operator token, workspace permission or grant was rejected.' : problem.status === 422

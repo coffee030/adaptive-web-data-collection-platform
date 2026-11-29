@@ -7,12 +7,19 @@ import { Overlay } from './components';
 import { IntelligenceError, Pending, QuoteEvidence, RefreshOnFocus, SurveyEvidence } from './IntelligenceEvidence';
 import { CampaignReadiness, CreatorRecord, PerformanceContext } from './CreatorIntelligenceProfile';
 import { catalog, compareCreators, creatorDetail, visibleFor, isFresh, date, languageOptions, platformOptions, type CreatorDetail,
-  type CreatorSummary, type DataMode, type MatchBasis, type Platform } from './intelligence';
+  type CreatorSummary, type DataMode, type MatchBasis, type PerformanceAvailability, type Platform } from './intelligence';
 import { useMarketing } from './workspace';
 
 const matchLabels: Record<MatchBasis, string> = {
   name: 'Creator name', description: 'Profile description', post_text: 'Historical post text',
   reviewed_topic: 'Reviewed topic evidence', related_content: 'Related historical content',
+};
+
+const performanceLabels: Record<PerformanceAvailability, string> = {
+  verified_organic: 'Comparable verified organic performance',
+  legacy_unverified: 'Legacy comparison · traffic scope unverified',
+  non_comparable: 'Non-comparable measurements only',
+  unavailable: 'Performance unavailable',
 };
 
 function Coverage({ creator }: { creator: CreatorSummary }) {
@@ -180,10 +187,10 @@ export function ConnectedExplorer({ mode }: { mode: DataMode }) {
         <option value="">Any date</option><option value="30">Past 30 days</option><option value="90">Past 90 days</option><option value="365">Past year</option></select></label>
       <label>Account review<select value={params.get('verified') ?? ''} onChange={event => change('verified', event.target.value)}>
         <option value="">Any review status</option><option value="true">Verified account</option><option value="false">Verification unavailable</option></select></label>
-      <label>Sort<select value={params.get('sort') ?? ''} onChange={event => change('sort',event.target.value)}><option value="">{query ? 'Best evidence match' : 'Default order'}</option><option value="name">Name</option><option value="recent">Latest matching publication</option><option value="posts">Matching content count</option><option value="quote">Firm quote first</option>{platform && <option value="views">Median comparable views</option>}</select></label>
+      <label>Sort<select value={params.get('sort') ?? ''} onChange={event => change('sort',event.target.value)}><option value="">{query ? 'Best evidence match' : 'Default order'}</option><option value="name">Name</option><option value="recent">Latest matching publication</option><option value="posts">Matching content count</option><option value="quote">Firm quote first</option>{platform && <option value="views">Median views (see evidence basis)</option>}</select></label>
     </div>
     <div className="hl-actions hl-evidence-filters">
-      {([['comparable','Comparable performance'],['audience','Observed audience evidence'],['firm_quote','Current firm quote']] as const).map(([key, label]) =>
+      {([['comparable','Comparable performance (includes unverified legacy measurements)'],['audience','Observed audience evidence'],['firm_quote','Current firm quote']] as const).map(([key, label]) =>
         <label className="hl-check" key={key}><input type="checkbox" checked={params.get(key) === 'true'}
           onChange={event => change(key, event.target.checked ? 'true' : '')} />{label}</label>)}
     </div>
@@ -203,7 +210,7 @@ export function ConnectedExplorer({ mode }: { mode: DataMode }) {
             <tbody>{rows.map(row => <tr key={row.profile.data.creator_id}><th scope="row"><button type="button" className="hl-text-button"
               id={'profile-trigger-' + row.profile.data.creator_id} onClick={() => change('creator',row.profile.data.creator_id)}>{row.profile.data.name}</button>{query && row.match_basis && <small className="hl-result-excerpt">{matchLabels[row.match_basis]}</small>}{row.preview && visibleFor(mode,row.preview.evidence) && <span className="hl-result-excerpt">{platformOptions[row.preview.data.platform]} · {date(row.preview.data.published_at)} · {row.preview.data.text}</span>}</th>
               <td>{row.post_count} matching {row.post_count === 1 ? 'post' : 'posts'}{row.latest_publication && <small className="hl-result-excerpt">Latest {date(row.latest_publication)}</small>}
-              <small className="hl-result-excerpt">{row.verified_accounts ? 'Verified account' : 'Account review unavailable'} · {row.comparable_posts ? 'Comparable performance' : 'Performance unavailable'}</small>
+              <small className="hl-result-excerpt">{row.verified_accounts ? 'Verified account' : 'Account review unavailable'} · {performanceLabels[row.performance_availability ?? 'unavailable']}</small>
               <Coverage creator={row} /></td><td>{save(row)}</td></tr>)}</tbody></table></TableRegion>
           : <div className="hl-gallery hl-text-gallery">{rows.map(row => <article key={row.profile.data.creator_id}>
             <h2>{row.profile.data.name}</h2>{query && row.match_basis && <small>{matchLabels[row.match_basis]}</small>}{row.preview && visibleFor(mode,row.preview.evidence) ? <>

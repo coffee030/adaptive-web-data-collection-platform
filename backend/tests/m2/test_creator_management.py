@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import timedelta
 
+import pytest
 from test_commercial_evidence import (
     DINING,
     assign_policy,
@@ -10,11 +11,12 @@ from test_commercial_evidence import (
     pilot as pilot,
 )
 from test_company_workspaces import BASE, DATA
-from test_intelligence import OP
+from test_intelligence import OP, WORKSPACE
 from sqlalchemy import func, select
 
 from backend.intelligence.research_models import ResearchRunRow
 from backend.intelligence.research_preparation import prepare
+from backend.intelligence.store import Config
 from backend.tests.test_research_preparation import confirmed_request, preparation
 
 
@@ -180,7 +182,12 @@ def test_discovery_page_filters_content_correction_and_current_rights(pilot):
     assert post["performance"] is None
     assert "measurement_window_start_mismatch" in post["non_comparable"][0]["reasons"]
     assert client.get(directory, params=next_page).status_code == 409
-    assert client.delete(path + "b-profile", params=dest, headers=OP).is_success
+    receipt = client.get(path + "b-profile", params=dest, headers=OP).json()
+    assert client.delete(
+        path + "b-profile",
+        params=dest | {"expected_imported_at": receipt["imported_at"]},
+        headers=OP,
+    ).is_success
     assert client.get(directory + "/b").status_code == 404
     assert client.post(comparison, json={"creator_ids": ["a", "b"]}).json()[
         "unavailable_ids"
@@ -264,9 +271,132 @@ def test_quote_and_survey_history_distinguishes_unavailable_from_zero(pilot):
     assert set(terms) == {"a-quote", "usd-zero", "indicative", "expired"}
     assert profile["past_audiences"][0]["market"] == "GB"
     assert "share" not in profile["past_audiences"][0]
-    store.withdraw(scope, "usd-zero")
+    receipt = store.status(scope, "usd-zero")
+    store.withdraw(scope, "usd-zero", receipt.imported_at)
     refreshed = client.get(path).json()
     assert all(
         item["data"]["id"] != "usd-zero" for item in refreshed["commercial_quotes"]
     )
     assert client.get(DATA + "/partner/creators/unknown").status_code == 404
+
+
+def test_reviewed_dataset_versions_are_required_by_direct_operator_routes(pilot):
+    client, store, scope = pilot
+    assert assign_policy(client).is_success
+    path = DATA + "/operator/partner/datasets/a-profile"
+    destination = {"company": scope.workspace}
+    profile = evidence_bundle("a")["profile"]
+
+    def put(name, **params):
+        return client.put(
+            path,
+            headers=OP,
+            params=destination | params,
+            json=dataset(dict(profile, name=name)).model_dump(mode="json"),
+        )
+
+    first = put("Original")
+    assert first.status_code == 200
+    assert put("Original").json() == first.json()
+    version = first.json()["imported_at"]
+    missing = put("Correction", guarded=False)
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "replacement_version_required"
+    assert (
+        put(
+            "Correction", company="wrong-company", expected_imported_at=version
+        ).status_code
+        == 404
+    )
+
+    names = ("Correction A", "Correction B")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(put, name, expected_imported_at=version) for name in names
+        ]
+        results = [future.result() for future in futures]
+    assert sorted(result.status_code for result in results) == [200, 409]
+    winner = next(index for index, result in enumerate(results) if result.is_success)
+    accepted = results[winner].json()
+    assert put(names[winner], expected_imported_at=version).json() == accepted
+    stale = results[1 - winner]
+    assert stale.json()["error"]["code"] == "replacement_conflict"
+
+    def withdraw(**params):
+        return client.delete(path, headers=OP, params=destination | params)
+
+    missing = withdraw()
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "withdrawal_version_required"
+    assert withdraw(expected_imported_at=version).status_code == 409
+    assert client.get(path, headers=OP, params=destination).json() == accepted
+
+    # A stale deployment cannot replace data or bypass the durable withdrawal guard.
+    store.config = Config(workspace=WORKSPACE)
+    policy_mismatch = put("Correction C", expected_imported_at=accepted["imported_at"])
+    assert policy_mismatch.status_code == 409
+    assert policy_mismatch.json()["error"]["code"] == "commercial_policy_unavailable"
+    assert withdraw().status_code == 409
+    assert withdraw(expected_imported_at=accepted["imported_at"]).status_code == 204
+    store.config = Config(
+        workspace=WORKSPACE, commercial_policies=((WORKSPACE, "dining-v1"),)
+    )
+    retired = put(names[winner])
+    assert retired.status_code == 409
+    assert retired.json()["error"]["code"] == "dataset_withdrawn"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_discovery_performance_labels_use_the_selected_measurement_basis(pilot, strict):
+    client, store, scope = pilot
+    if strict:
+        assert assign_policy(client).is_success
+    else:
+        store.config = Config(workspace=WORKSPACE, controlled_fixtures=True)
+
+    for key in ("a", "missing", "unavailable", "paid", "combined", "different"):
+        bundle = evidence_bundle(key)
+        performance = bundle["performance"]
+        if key == "missing":
+            del bundle["performance"]
+        elif key == "unavailable":
+            performance.update(views=None, likes=None, comments=None)
+        elif key in ("paid", "combined"):
+            performance["measurement"]["scope"] = key
+        elif key == "different":
+            performance["measurement"]["definition"] = "different-definition"
+        if not strict and key in ("a", "unavailable"):
+            performance.pop("measurement")
+        for row in bundle.values():
+            body = dataset(row) if strict else dataset(row, purposes=None)
+            store.ingest(scope, row["id"], body)
+
+    uri = DATA + "/partner/creators"
+    response = client.get(uri, params={"platform": "youtube", "sort": "views"})
+    assert response.is_success, response.text
+    rows = response.json()["creators"]
+    assert rows[0]["profile"]["data"]["creator_id"] == "a"
+    observed = "verified_organic" if strict else "legacy_unverified"
+    assert {
+        row["profile"]["data"]["creator_id"]: row["performance_availability"]
+        for row in rows
+    } == {
+        "a": observed,
+        "missing": "unavailable",
+        "unavailable": "non_comparable",
+        "paid": "non_comparable",
+        "combined": "non_comparable",
+        "different": "non_comparable",
+    }
+    comparable = client.get(
+        uri, params={"comparable": True, "platform": "youtube"}
+    ).json()
+    assert [row["performance_availability"] for row in comparable["creators"]] == [
+        observed
+    ]
+    profile = client.get(uri + "/a").json()
+    assert profile["performance_basis"]["youtube"]["availability"] == observed
+    assert profile["historical"]["median_views"]["value"] == "0"
+    excluded = client.get(uri + "/unavailable").json()
+    assert excluded["performance_basis"]["youtube"]["availability"] == "non_comparable"
+    assert excluded["historical"]["median_views"]["value"] is None
