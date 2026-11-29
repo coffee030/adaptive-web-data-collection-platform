@@ -4,7 +4,7 @@ import { jobsPath, newJobPath } from '../features/collection-jobs/api';
 import { articlesPath, newRequestPath, requestsPath, topicsPath } from '../features/topic-collections/api';
 import { evidencePath, recordsPath } from '../features/results/api';
 import { sourcesPath } from '../features/sources/api';
-import { datasetsPath, directoryPath, marketSourcesPath, operationsPath, researchPath } from '../features/operator/OperationsTasks';
+import { datasetsPath, directoryPath, marketSourcesPath, operationsPath, researchPath, worldwideTrendsPath } from '../features/operator/OperationsTasks';
 
 export function WorkspaceNavigation() {
   const { pathname, key } = useLocation();
@@ -19,6 +19,7 @@ export function WorkspaceNavigation() {
         <NavLink to={pathname === '/' && __PLATFORM_SYNTHETIC_DEMO__ ? '/' : operationsPath} end>Overview</NavLink>
         <NavLink to={newRequestPath} end>New Collection</NavLink>
         <NavLink className="ops-wide-link" to={requestsPath} end={pathname === newRequestPath}>Collection requests</NavLink>
+        <NavLink className="ops-wide-link" to={worldwideTrendsPath}>Worldwide trends</NavLink>
         {resultsContext ? <Link className="ops-wide-link" aria-current="location" to={recordsPath}>Data Explorer</Link> : <NavLink className="ops-wide-link" to={recordsPath}>Data Explorer</NavLink>}
       </div>
     </div>
@@ -34,6 +35,7 @@ export function WorkspaceNavigation() {
           <NavLink to={jobsPath} end={pathname === newJobPath}>Collection Jobs</NavLink><NavLink to={newJobPath} end>Single-source &amp; CSV</NavLink>
         </div></div>
         <div className="ops-narrow-links"><NavLink to={requestsPath} end={pathname === newRequestPath}>Collection requests</NavLink>
+          <NavLink to={worldwideTrendsPath}>Worldwide trends</NavLink>
           <NavLink to={recordsPath}>Data Explorer</NavLink></div>
         <div className="ops-links-section"><p>Marketing publication</p><div className="ops-nav-links">
           <NavLink to={marketSourcesPath}>Market sources</NavLink><NavLink to={directoryPath}>Public research sources</NavLink>

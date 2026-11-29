@@ -4,6 +4,7 @@ import logging
 from uuid import UUID
 
 from pydantic import TypeAdapter
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
@@ -12,10 +13,13 @@ from backend.core.contracts import CollectionError, CollectionRunResult
 from backend.core.evidence import EvidenceError, LocalEvidenceStore
 from backend.core.profiles import ProfileError, ProfileRepository
 from backend.core.runner import CollectionRunner
+from backend.persistence.models import JobRow, SourceRow
+from backend.persistence.profiles import source_from_row
 from backend.persistence.results import publish_results
+from backend.persistence.models import ProfileRow, SourceRow
 
 from .inputs import Entry
-from .jobs import Job, Jobs, job_from_row
+from .jobs import ACTIVE_ATTEMPT, Job, Jobs, job_from_row
 from .profiles import Profiles
 from .retry import retry_delay
 
@@ -32,6 +36,12 @@ class JobExecutor:
 
     def execute(self, job_id: UUID, *, worker_instance_id: UUID | None = None) -> Job:
         job, entry = self.jobs.claim(job_id, worker_instance_id=worker_instance_id)
+        if worker_instance_id is not None:
+            with self.jobs.maintain_worker_lease(job):
+                return self._execute_claim(job, entry)
+        return self._execute_claim(job, entry)
+
+    def _execute_claim(self, job: Job, entry: dict) -> Job:
         try:
             result = self._run(job, entry)
         except ProfileError as error:
@@ -39,7 +49,9 @@ class JobExecutor:
         except (DBAPIError, PoolTimeoutError) as error:
             return self._fail(job, self._database_error(error))
         except Exception as error:  # noqa: BLE001 - persist an unexpected runner failure
-            LOGGER.error("Job %s runner failed with %s", job_id, type(error).__name__)
+            LOGGER.error(
+                "Job %s runner failed with %s", job.job_id, type(error).__name__
+            )
             return self._fail(
                 job,
                 CollectionError(
@@ -52,19 +64,40 @@ class JobExecutor:
             return self._fail(job, CollectionError(code=error.code, message=str(error)))
         except SQLAlchemyError as error:
             LOGGER.error(
-                "Job %s could not publish results (%s)", job_id, type(error).__name__
+                "Job %s could not publish results (%s)",
+                job.job_id,
+                type(error).__name__,
             )
             return self._fail(job, self._database_error(error))
 
     def _run(self, job: Job, entry: dict) -> CollectionRunResult:
-        source = self.profiles.get_source(job.source_id)
+        def active_source(source_id: str):
+            with self.sessions() as session:
+                source = session.scalar(
+                    select(SourceRow)
+                    .join(JobRow, JobRow.source_id == SourceRow.id)
+                    .where(
+                        JobRow.id == job.job_id,
+                        JobRow.status.in_(ACTIVE_ATTEMPT),
+                        JobRow.execution_attempt == job.execution_attempt,
+                        JobRow.lease_expires_at > func.clock_timestamp(),
+                        SourceRow.id == UUID(source_id),
+                    )
+                )
+                if source is None:
+                    raise ProfileError(
+                        "job_attempt_ended", "This attempt no longer owns the job"
+                    )
+                return source_from_row(source)
+
+        source = active_source(job.source_id.hex)
         version = self.profiles.get_version(job.source_id, job.profile_version_id)
         if version.config_hash != job.config_hash:
             raise ProfileError(
                 "job_profile_changed", "Job profile hash no longer matches the pin"
             )
         repo = ProfileRepository.from_snapshot(
-            source, version, check_source_access=self.profiles._check_source_access
+            source, version, check_source_access=active_source
         )
         return CollectionRunner(repo, self.evidence, rate=self.profiles.rate).run(
             version.profile_version_id, ENTRY.validate_python(entry).collection_input()
@@ -92,6 +125,20 @@ class JobExecutor:
                     return self.jobs.retry(
                         session, row, result.error, delay, attempt_limit=limit
                     )
+            if any(capture.rendered_dom for capture in result.all_evidence):
+                source = session.get(SourceRow, row.source_id, with_for_update=True)
+                profile = session.get(
+                    ProfileRow, row.profile_version_id, with_for_update=True
+                )
+                if (
+                    source.approval_status != "approved"
+                    or profile.approval_status != "approved"
+                ):
+                    error = CollectionError(
+                        code="render_authorization_changed",
+                        message="Source or profile authorization changed before rendered results could be published",
+                    )
+                    return self.jobs._finish(session, row, "failed", error=error)
             publish_results(session, row, result, self.evidence)
             return self.jobs._finish(
                 session,
