@@ -8,7 +8,17 @@
       "expires_at": null,
       "pilot_analytics": false,
       "commercial_display": false,
-      "company_plan_export": false
+      "company_plan_export": false,
+      "reviewed_purposes": {
+        "version": "commercial-lexical-v1",
+        "company_id": null,
+        "lexical_index_and_retrieval": false,
+        "local_analytics": false,
+        "commercial_recommendation": false,
+        "customer_display": false,
+        "authenticated_mcp_disclosure": false,
+        "local_embeddings": false
+      }
     },
     "records": [
       {
@@ -23,7 +33,8 @@
         "accounts": [
           {
             "platform": null,
-            "account_id": null
+            "account_id": null,
+            "identity_review": null
           }
         ]
       }
@@ -38,7 +49,17 @@
       "expires_at": null,
       "pilot_analytics": false,
       "commercial_display": false,
-      "company_plan_export": false
+      "company_plan_export": false,
+      "reviewed_purposes": {
+        "version": "commercial-lexical-v1",
+        "company_id": null,
+        "lexical_index_and_retrieval": false,
+        "local_analytics": false,
+        "commercial_recommendation": false,
+        "customer_display": false,
+        "authenticated_mcp_disclosure": false,
+        "local_embeddings": false
+      }
     },
     "records": [
       {
@@ -53,7 +74,8 @@
         "published_at": null,
         "text": null,
         "languages": [],
-        "reviewed_facts": []
+        "reviewed_facts": [],
+        "format_review": null
       }
     ]
   },
@@ -66,7 +88,17 @@
       "expires_at": null,
       "pilot_analytics": false,
       "commercial_display": false,
-      "company_plan_export": false
+      "company_plan_export": false,
+      "reviewed_purposes": {
+        "version": "commercial-lexical-v1",
+        "company_id": null,
+        "lexical_index_and_retrieval": false,
+        "local_analytics": false,
+        "commercial_recommendation": false,
+        "customer_display": false,
+        "authenticated_mcp_disclosure": false,
+        "local_embeddings": false
+      }
     },
     "records": [
       {
@@ -81,7 +113,14 @@
         "window_end": null,
         "views": null,
         "likes": null,
-        "comments": null
+        "comments": null,
+        "measurement": {
+          "scope": "unknown",
+          "definition": null,
+          "review": null,
+          "account_id": null,
+          "window_start": null
+        }
       }
     ]
   },
@@ -94,7 +133,17 @@
       "expires_at": null,
       "pilot_analytics": false,
       "commercial_display": false,
-      "company_plan_export": false
+      "company_plan_export": false,
+      "reviewed_purposes": {
+        "version": "commercial-lexical-v1",
+        "company_id": null,
+        "lexical_index_and_retrieval": false,
+        "local_analytics": false,
+        "commercial_recommendation": false,
+        "customer_display": false,
+        "authenticated_mcp_disclosure": false,
+        "local_embeddings": false
+      }
     },
     "records": [
       {
@@ -124,7 +173,17 @@
       "expires_at": null,
       "pilot_analytics": false,
       "commercial_display": false,
-      "company_plan_export": false
+      "company_plan_export": false,
+      "reviewed_purposes": {
+        "version": "commercial-lexical-v1",
+        "company_id": null,
+        "lexical_index_and_retrieval": false,
+        "local_analytics": false,
+        "commercial_recommendation": false,
+        "customer_display": false,
+        "authenticated_mcp_disclosure": false,
+        "local_embeddings": false
+      }
     },
     "records": [
       {
