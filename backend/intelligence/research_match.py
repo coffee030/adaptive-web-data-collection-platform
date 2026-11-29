@@ -200,16 +200,28 @@ def classify(record, intent, as_of, *, historical=False, identity=False):
             or published < (as_of - timedelta(days=intent["days"])).date()
         ):
             reasons.append("Outside the requested publication window")
-    if intent["needs_short"] and not re.search(SHORT_VIDEO, low):
+    reviewed_format = record.get("format_review")
+    if (
+        intent["needs_short"]
+        and reviewed_format != "short-video-v1"
+        and not re.search(SHORT_VIDEO, low)
+    ):
         reasons.append("Short-video format unverified")
     elif (
         intent["needs_video"]
+        and reviewed_format not in {"standard-video-v1", "short-video-v1"}
         and "video" not in low
         and channel not in {"youtube", "tiktok"}
         and "peertube" not in platform
     ):
         reasons.append("Video format unverified")
-    if intent["needs_review"] and not re.search(r"\breviews?\b|評測|評價|食評", low):
+    reviewed_facts = set(record.get("reviewed_facts", []))
+    if (
+        intent["needs_review"]
+        and not reviewed_facts
+        & {"affordable_neighbourhood_restaurant", "skincare_sunscreen_review"}
+        and not re.search(r"\breviews?\b|評測|評價|食評", low)
+    ):
         reasons.append("Review format unverified")
     if (
         intent["needs_cantonese"]

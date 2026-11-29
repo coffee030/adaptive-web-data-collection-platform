@@ -84,7 +84,7 @@ def execute_youtube_run(run_id: str) -> None:
             timeout=httpx2.Timeout(8, connect=4), trust_env=False
         ) as client:
             marketing_pipeline().execute(
-                run_uuid, settings().get("YOUTUBE_API_KEY") or "", client
+                run_uuid, (settings().get("YOUTUBE_API_KEY") or "").strip(), client
             )
     except SQLAlchemyError as error:
         LOGGER.warning(

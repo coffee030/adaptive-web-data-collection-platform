@@ -83,8 +83,9 @@ def post_terms(post: EligibleContent) -> str:
 def scores(query: str, posts: list[EligibleContent], model_dir: Path | None):
     vectors = {post.key: post.vector for post in posts if post.vector is not None}
     if (
-        vectors
-        and len(vectors) == len({post.key for post in posts})
+        model_dir is not None
+        and vectors
+        and all(post.vector is not None for post in posts)
         and (encoded := embed(model_dir, [query]))
     ):
         return "granite_int8", {

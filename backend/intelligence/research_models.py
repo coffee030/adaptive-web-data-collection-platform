@@ -59,3 +59,4 @@ class ResearchRunRow(Base):
     review: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     criteria_version: Mapped[str | None] = mapped_column(String(64))
     confirmed_criteria: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    decision_policy: Mapped[str | None] = mapped_column(String(32))

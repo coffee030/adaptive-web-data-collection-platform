@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
@@ -13,6 +14,8 @@ from test_intelligence import (
     WORKSPACE,
     partner_body,
 )
+
+pytestmark = pytest.mark.usefixtures("legacy_partner_fixtures")
 
 
 def test_reviewed_receipts_cannot_claim_another_company_or_overwrite_evidence(

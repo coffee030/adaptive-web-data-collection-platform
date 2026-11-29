@@ -7,6 +7,7 @@ from backend.application.jobs import database_now
 from backend.marketing.store import MarketingError
 from . import commons_works, market_catalog, public_directory, public_feed, work_search
 from .catalog import Catalog
+from .qualification import DecisionPolicy, POLICIES
 from .analytics import scenario
 from .recommend import recommend
 from .research_contracts import BusinessBrief
@@ -165,8 +166,9 @@ def _evidence_scope(brief, focus, confirmed):
     return confirmed_evidence_intent(brief, focus, confirmed.proposal.finalized)
 
 
-def public_examples(store, brief, as_of, *, confirmed=None):
+def public_examples(store, brief, as_of, *, confirmed=None, lexical_only=False):
     focus, queries = discovery_queries(brief)
+    model_dir = None if lexical_only else store.config.model_dir
     intent = _evidence_scope(brief, focus, confirmed)
     hits = {}
     full_matches = set()
@@ -191,11 +193,7 @@ def public_examples(store, brief, as_of, *, confirmed=None):
         context = " ".join(
             (focus, brief.product, brief.audience, brief.campaign.description)
         )
-        vectors = (
-            embed(store.config.model_dir, [context, *docs])
-            if store.config.model_dir
-            else None
-        )
+        vectors = embed(model_dir, [context, *docs]) if model_dir else None
         if vectors:
             scores = {
                 r["id"]: sum(a * b for a, b in zip(vectors[0], vector, strict=True))
@@ -262,7 +260,7 @@ def public_examples(store, brief, as_of, *, confirmed=None):
                 **decisions[record["id"]],
             }
         )
-    historical = work_search.snapshot(store.sessions, focus, store.config.model_dir)
+    historical = work_search.snapshot(store.sessions, focus, model_dir)
     for contributor in historical.contributors[:6]:
         for work in contributor.matched_works[:2]:
             examples.append(
@@ -292,7 +290,7 @@ def public_examples(store, brief, as_of, *, confirmed=None):
         identity_hits = {}
         for query in queries:
             found = public_directory.search(
-                directory.model_copy(deep=True), query, store.config.model_dir
+                directory.model_copy(deep=True), query, model_dir
             )
             for profile in found.profiles:
                 identity_hits.setdefault(profile.item, profile)
@@ -352,8 +350,10 @@ def public_examples(store, brief, as_of, *, confirmed=None):
     }
 
 
-def strategy(catalog, campaign, model_dir, name):
-    report = recommend(catalog, campaign, "partner", model_dir)
+def strategy(catalog, campaign, model_dir, name, *, expected_cap=None):
+    report = recommend(
+        catalog, campaign, "partner", model_dir, expected_cap=expected_cap
+    )
     selected = set(report.plan.selected)
     rows = sorted(
         report.recommendations,
@@ -362,6 +362,14 @@ def strategy(catalog, campaign, model_dir, name):
     candidates = []
     for row in rows[: max(6, len(selected))]:
         support = row.evidence[0] if row.evidence else None
+        if report.decision_policy and (
+            basis := row.requirement_evidence.get("organic_performance")
+        ):
+            support = next(
+                post
+                for post in row.evidence
+                if post.performance and post.performance.evidence == basis
+            )
         candidate = {
             "id": row.creator_id,
             "name": row.name,
@@ -381,18 +389,40 @@ def strategy(catalog, campaign, model_dir, name):
             candidate["performance"] = support.performance.model_dump(mode="json")
         if support and support.other_window:
             candidate["other_window"] = support.other_window.model_dump(mode="json")
+        if support and support.non_comparable:
+            candidate["non_comparable"] = [
+                item.model_dump(mode="json") for item in support.non_comparable
+            ]
         candidates.append(candidate)
     quoted = any(c.quote for c in report.recommendations)
     state = report.plan.status
     if state == "infeasible" and (
-        not quoted
+        report.decision_blockers
+        or not quoted
+        or (
+            report.decision_policy
+            and not any(
+                c.eligible or set(c.limitations) == {"quote_exceeds_budget"}
+                for c in report.recommendations
+            )
+        )
         or not any(
             c.eligible or "quote_exceeds_budget" in c.limitations
             for c in report.recommendations
         )
     ):
         state = "needs_evidence"
+    decision = report.model_dump(
+        mode="json",
+        include={
+            "decision_policy",
+            "decision_blockers",
+            "comparison_eligible_creators",
+            "comparison_required_creators",
+        },
+    )
     return {
+        **decision,
         "name": name,
         "platform": campaign.platform,
         "budget_minor": campaign.budget_minor,
@@ -440,6 +470,11 @@ def saved_review(result, analyzed_at):
         ],
         "example_count": len(result["research"]["examples"]),
         "objective": result["objective"],
+        **(
+            {"decision_policy": policy}
+            if (policy := result.get("decision_policy"))
+            else {}
+        ),
     }
 
 
@@ -450,6 +485,14 @@ def reviewed_catalog(snapshot, brief, *, confirmed=None):
         supported = []
         for post in creator.posts:
             content = post.record.data
+            review = (
+                {
+                    "format_review": content.format_review,
+                    "reviewed_facts": content.reviewed_facts,
+                }
+                if snapshot.decision_policy and post.record.evidence.reviewed
+                else {}
+            )
             scope = classify(
                 {
                     "platform": content.platform,
@@ -457,6 +500,7 @@ def reviewed_catalog(snapshot, brief, *, confirmed=None):
                     "published_at": content.published_at,
                     "topics": [f.replace("_", " ") for f in content.reviewed_facts],
                     "languages": content.languages,
+                    **review,
                 },
                 intent,
                 snapshot.as_of,
@@ -473,20 +517,43 @@ def analyze(
     brief: BusinessBrief,
     *,
     confirmed: ConfirmedCriteriaSnapshot | None = None,
+    expected_policy: DecisionPolicy | None,
 ):
     scope = Scope("partner", company_id)
     before = publication_version(source_states(store.sessions))
     snapshot = store.snapshot(scope)
+    policy = snapshot.decision_policy
+    if policy != expected_policy:
+        raise MarketingError(
+            409,
+            "research_policy_changed",
+            "The company's decision policy changed. Submit a new research run.",
+        )
     catalog = reviewed_catalog(snapshot, brief, confirmed=confirmed)
-    examples = public_examples(store, brief, snapshot.as_of, confirmed=confirmed)
+    pilot = POLICIES[policy] if policy else None
+    examples = public_examples(
+        store, brief, snapshot.as_of, confirmed=confirmed, lexical_only=bool(policy)
+    )
     campaign = brief.campaign
-    strategies = [strategy(catalog, campaign, store.config.model_dir, "Full budget")]
+    strategies = [
+        strategy(
+            catalog,
+            campaign,
+            store.config.model_dir,
+            "Full budget",
+            expected_cap=pilot.full_cap if pilot else None,
+        )
+    ]
     test = campaign.model_copy(
         update={"budget_minor": campaign.budget_minor * brief.test_share // 100}
     )
     strategies.append(
         strategy(
-            catalog, test, store.config.model_dir, f"{brief.test_share}% test budget"
+            catalog,
+            test,
+            store.config.model_dir,
+            f"{brief.test_share}% test budget",
+            expected_cap=pilot.test_cap if pilot else None,
         )
     )
     for platform in brief.alternative_platforms:
@@ -494,7 +561,7 @@ def analyze(
         strategies.append(
             strategy(catalog, option, store.config.model_dir, "Alternative channel")
         )
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     if before != publication_version(source_states(store.sessions)):
         raise MarketingError(
             409, "catalog_changed", "Research sources changed during analysis"
@@ -532,6 +599,7 @@ def analyze(
             f"Request first-party seven-day {measure} for comparable posts before evaluating expected {campaign.objective}."
         )
     result = {
+        **({"decision_policy": policy} if policy else {}),
         "research": examples,
         "strategies": strategies,
         "next_steps": gaps,
@@ -543,9 +611,12 @@ def analyze(
         else None,
         "outcome_basis": "No campaign outcomes are predicted. Each allocation uses current firm quotes for the stated deliverable.",
     }
-    revision = digest(
+    identity = (
         result
         if confirmed is None
         else {"proposal": confirmed.proposal.fingerprint, "report": result}
     )
+    if policy:
+        identity = {"analysis": identity, "catalog_revision": snapshot.revision}
+    revision = digest(identity)
     return result, revision

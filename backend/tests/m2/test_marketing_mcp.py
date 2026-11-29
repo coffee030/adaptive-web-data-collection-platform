@@ -9,7 +9,8 @@ from uuid import uuid4
 import pytest
 from conftest import ROOT
 from sqlalchemy import select
-from test_company_workspaces import BASE, DATA, DRAFT
+from test_commercial_evidence import dataset, evidence_bundle
+from test_company_workspaces import BASE, DRAFT
 from test_intelligence import (
     BRIEF,
     CUSTOMER_TOKEN,
@@ -25,7 +26,8 @@ from test_process_restart import child_environment, server
 from backend.application.execution import JobExecutor
 from backend.core.evidence import LocalEvidenceStore
 from backend.intelligence import market_collection
-from backend.intelligence.contracts import ORIGINS
+from backend.intelligence.contracts import ORIGINS, ImportDataset
+from backend.intelligence.store import Config, IntelligenceStore, Scope
 from backend.intelligence.market_models import MarketBatch
 from backend.intelligence.market_sources import SOURCES
 
@@ -76,6 +78,7 @@ def test_company_marketing_mcp(sessions, pg_url, pg_schema, tmp_path, monkeypatc
         "MARKETING_PARTNER_WORKSPACE": WORKSPACE,
         "MARKETING_CUSTOMER_TOKEN": CUSTOMER_TOKEN,
         "MARKETING_OPERATOR_TOKEN": OPERATOR_TOKEN,
+        "MARKETING_COMMERCIAL_POLICIES": f"{WORKSPACE}=dining-v1",
     }
     password = "controlled-test-member-password"
     with server(env, tmp_path / "api.log") as (_, http):
@@ -119,13 +122,16 @@ def test_company_marketing_mcp(sessions, pg_url, pg_schema, tmp_path, monkeypatc
                 pilot_analytics=True,
                 commercial_display=True,
             )
-            receipt = http.put(
-                DATA + "/operator/partner/datasets/" + record["id"],
-                params={"company": alpha},
-                headers=OP,
-                json={"grant": permission, "records": [record]},
+            receipt = IntelligenceStore(
+                sessions, Config(controlled_fixtures=True)
+            ).ingest(
+                Scope("partner", alpha),
+                record["id"],
+                ImportDataset.model_validate(
+                    {"grant": permission, "records": [record]}
+                ),
             )
-            assert receipt.status_code == 200, receipt.text
+            assert receipt.record_count == 1
         campaign_id = str(uuid4())
         draft = {
             **DRAFT,
@@ -139,6 +145,36 @@ def test_company_marketing_mcp(sessions, pg_url, pg_schema, tmp_path, monkeypatc
             ).status_code
             == 200
         )
+        strict = http.post(
+            BASE + "/registry",
+            headers=OP,
+            json={
+                "name": "Controlled strict MCP",
+                "username": "strict-planner",
+                "password": password,
+                "claim_existing_pilot": True,
+            },
+        )
+        assert strict.status_code == 201, strict.text
+        bound = http.put(
+            BASE + f"/registry/{WORKSPACE}/commercial-policy",
+            headers=OP,
+            json={"expected": None, "policy": "dining-v1"},
+        )
+        assert bound.status_code == 200, bound.text
+        strict_session = sign("strict-planner")
+        for creator in ("a", "b", "lead"):
+            for kind, row in evidence_bundle(creator).items():
+                if creator == "lead" and kind == "audience":
+                    continue
+                stored = http.put(
+                    "/api/v1/marketing/intelligence/operator/partner/datasets/"
+                    + row["id"],
+                    headers=OP,
+                    params={"company": WORKSPACE},
+                    json=dataset(row).model_dump(mode="json"),
+                )
+                assert stored.status_code == 200, stored.text
         client_env = os.environ.copy()
         command = [python, "-m", "mcp_access.tests.company_client"]
         if os.name == "nt":
@@ -172,6 +208,8 @@ exit $LASTEXITCODE
                 "MCP_TEST_COMPANY": alpha,
                 "MCP_TEST_OTHER": beta,
                 "MCP_TEST_OTHER_SESSION": beta_session,
+                "MCP_TEST_STRICT_COMPANY": WORKSPACE,
+                "MCP_TEST_STRICT_SESSION": strict_session,
             },
             capture_output=True,
             text=True,
