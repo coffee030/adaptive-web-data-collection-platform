@@ -391,10 +391,12 @@ def test_strict_api_research_export_withdrawal_and_company_boundary(pilot, sessi
     assert response.status_code == 403
     for kind, row in evidence_bundle("lead").items():
         if kind != "audience":
+            current = store.status(scope, row["id"])
             assert (
                 client.put(
                     sources + row["id"],
-                    params=destination,
+                    params=destination
+                    | {"expected_imported_at": current.imported_at.isoformat()},
                     headers=OP,
                     json=dataset(row).model_dump(mode="json"),
                 ).status_code
@@ -539,8 +541,13 @@ def test_intake_refresh_and_index_permissions(pilot, sessions, monkeypatch):
         replacement_version=old.imported_at,
     )
     assert new.state == "ready"
-    with pytest.raises(MarketingError, match="review"):
-        store.ingest(scope, "legacy-content", dataset(content, purposes=None))
+    with pytest.raises(MarketingError, match="purpose review"):
+        store.ingest(
+            scope,
+            "legacy-content",
+            dataset(content, purposes=None),
+            replacement_version=new.imported_at,
+        )
     with pytest.raises(MarketingError, match="review"):
         store.ingest(
             scope,
