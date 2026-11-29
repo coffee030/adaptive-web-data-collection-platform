@@ -84,6 +84,18 @@ class Creator:
     quotes: list[Observed[Quote]] = field(default_factory=list)
     audiences: list[Observed[Audience]] = field(default_factory=list)
     strict_organic: bool = False
+    quote_history: list[Observed[Quote]] = field(default_factory=list)
+    past_audiences: list[Observed[Audience]] = field(default_factory=list)
+
+    def verified_accounts(self, platform=None) -> set[tuple[str, str]]:
+        if not self.record.evidence.reviewed:
+            return set()
+        return {
+            (account.platform, account.account_id)
+            for account in self.record.data.accounts
+            if (platform is None or account.platform == platform)
+            and account.identity_review == "verified-v1"
+        }
 
     @property
     def id(self) -> str:
@@ -218,17 +230,17 @@ class Catalog:
                 performance.append(
                     Observed[Performance](data=row, evidence=evidence(dataset, row))
                 )
-            elif isinstance(row, Quote) and row.valid_until > snapshot.as_of:
-                creator.quotes.append(
-                    Observed[Quote](data=row, evidence=evidence(dataset, row))
-                )
-            elif (
-                isinstance(row, Audience)
-                and row.period_end > snapshot.as_of - AUDIENCE_WINDOW
-            ):
-                survey.append(
-                    Observed[Audience](data=row, evidence=evidence(dataset, row))
-                )
+            elif isinstance(row, Quote):
+                item = Observed[Quote](data=row, evidence=evidence(dataset, row))
+                creator.quote_history.append(item)
+                if row.valid_until > snapshot.as_of:
+                    creator.quotes.append(item)
+            elif isinstance(row, Audience):
+                item = Observed[Audience](data=row, evidence=evidence(dataset, row))
+                if row.period_end > snapshot.as_of - AUDIENCE_WINDOW:
+                    survey.append(item)
+                else:
+                    creator.past_audiences.append(item)
         for item in _newest(performance):
             row = item.data
             post = posts.get((row.creator_id, row.platform, row.post_id))
@@ -269,6 +281,8 @@ class Catalog:
                 reverse=True,
             )
             creator.quotes = _newest(creator.quotes)
+            creator.quote_history = _newest(creator.quote_history)
+            creator.past_audiences = _newest(creator.past_audiences)
 
     def measurement_window(
         self,
@@ -313,6 +327,22 @@ class PostDetail(BaseModel):
     )
 
 
+class PerformanceBasis(BaseModel):
+    scope: Literal["organic", "legacy_unverified"]
+    definition: str | None
+    observations: int
+    first_publication: datetime | None
+    last_publication: datetime | None
+    last_observation: datetime | None
+
+
+class PastSurvey(BaseModel):
+    platform: str
+    market: str
+    period_end: datetime
+    evidence: Evidence
+
+
 class CreatorDetail(CreatorSummary):
     posts: list[PostDetail]
     historical: Historical | None
@@ -322,6 +352,18 @@ class CreatorDetail(CreatorSummary):
     comparison_basis: Literal["verified-organic-v1"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    performance_basis: dict[str, PerformanceBasis] = Field(default_factory=dict)
+    commercial_quotes: list[Observed[Quote]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    commercial_quote_count: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    past_audiences: list[PastSurvey] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    as_of: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def summary(creator: Creator) -> CreatorSummary:
@@ -335,23 +377,69 @@ def summary(creator: Creator) -> CreatorSummary:
     )
 
 
-def detail(creator: Creator) -> CreatorDetail:
-    platforms = sorted({account.platform for account in creator.record.data.accounts})
+def post_detail(post: EligibleContent) -> PostDetail:
+    return PostDetail(
+        content=post.record,
+        performance=post.performance,
+        other_window=post.other_window,
+        non_comparable=post.non_comparable or None,
+    )
+
+
+def detail(
+    creator: Creator, platform=None, *, extended=False, as_of=None
+) -> CreatorDetail:
+    platforms = sorted(
+        {
+            account.platform
+            for account in creator.record.data.accounts
+            if platform is None or account.platform == platform
+        }
+    )
     historical = {platform: creator.history(platform) for platform in platforms}
+    posts = [post for post in creator.posts if post.record.data.platform in platforms]
+    basis = {}
+    for key in platforms:
+        measured = [
+            post
+            for post in posts
+            if post.performance and post.record.data.platform == key
+        ]
+        basis[key] = PerformanceBasis(
+            scope="organic" if creator.strict_organic else "legacy_unverified",
+            definition=METRIC_DEFINITIONS.get(key) if creator.strict_organic else None,
+            observations=len(measured),
+            first_publication=measured[-1].record.data.published_at
+            if measured
+            else None,
+            last_publication=measured[0].record.data.published_at if measured else None,
+            last_observation=max(
+                (post.performance.data.observed_at for post in measured), default=None
+            ),
+        )
     return CreatorDetail(
         **summary(creator).model_dump(),
-        posts=[
-            PostDetail(
-                content=post.record,
-                performance=post.performance,
-                other_window=post.other_window,
-                non_comparable=post.non_comparable or None,
-            )
-            for post in creator.posts[:20]
-        ],
+        posts=[post_detail(post) for post in posts[:20]],
         historical=historical[platforms[0]] if len(platforms) == 1 else None,
         historical_by_platform=historical,
-        quotes=creator.active_quotes(),
-        audiences=creator.audiences,
+        quotes=[
+            row for row in creator.active_quotes() if row.data.platform in platforms
+        ],
+        audiences=[row for row in creator.audiences if row.data.platform in platforms],
         comparison_basis="verified-organic-v1" if creator.strict_organic else None,
+        performance_basis=basis,
+        commercial_quotes=creator.quote_history[:50] if extended else None,
+        commercial_quote_count=len(creator.quote_history) if extended else None,
+        past_audiences=[
+            PastSurvey(
+                platform=row.data.platform,
+                market=row.data.market,
+                period_end=row.data.period_end,
+                evidence=row.evidence,
+            )
+            for row in creator.past_audiences[:10]
+        ]
+        if extended
+        else None,
+        as_of=as_of,
     )

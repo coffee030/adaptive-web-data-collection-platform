@@ -1041,3 +1041,12 @@
     font-size: 1.04rem;
   }
 }
+
+.hl-profile-account-list { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
+.hl-profile-account-list li + li { margin-top: .35rem; }
+.hl-record-filters { margin-block: .8rem; }
+.hl-pagination { margin-block: 1rem; }
+.hl-compare-tools { align-items: end; margin-block-end: 1rem; }
+.hl-intelligence-compare :is(th, td) { vertical-align: top; overflow-wrap: anywhere; }
+.hl-intelligence-compare td { min-width: 12rem; max-width: 24rem; }
+.hl-api-inspector { overflow-wrap: anywhere; }

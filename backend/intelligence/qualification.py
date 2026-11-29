@@ -65,16 +65,9 @@ FORMATS = {
 
 
 def qualifying_posts(creator, posts, campaign: Campaign, pilot: Pilot, as_of):
-    verified_accounts = (
-        {
-            account.account_id
-            for account in creator.record.data.accounts
-            if account.platform == campaign.platform
-            and account.identity_review == "verified-v1"
-        }
-        if creator.record.evidence.reviewed
-        else set()
-    )
+    verified_accounts = {
+        account for _, account in creator.verified_accounts(campaign.platform)
+    }
     relevant = [
         post
         for post in posts

@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    TypeAdapter,
     model_validator,
 )
 
@@ -155,6 +156,30 @@ class PlatformAccount(StrictModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    handle: Label | None = Field(default=None, exclude_if=lambda value: value is None)
+    canonical_url: HttpUrl | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reviewed_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    review_ref: Ref | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("canonical_url")
+    @classmethod
+    def public_account_url(cls, value):
+        if value and (
+            value.username
+            or value.password
+            or value.query
+            or value.fragment
+            or private_source_link(value)
+        ):
+            raise ValueError(
+                "Use a public canonical account URL without query parameters"
+            )
+        return value
+
 
 class Profile(InputRow):
     kind: Literal["profile"]
@@ -261,6 +286,17 @@ class ImportDataset(StrictModel):
                 )
             if isinstance(row, Profile):
                 accounts = {(item.platform, item.account_id) for item in row.accounts}
+                for account in row.accounts:
+                    if (
+                        account.reviewed_at or account.review_ref
+                    ) and not account.identity_review:
+                        raise ValueError(
+                            "Account review details require a verification decision"
+                        )
+                    if account.reviewed_at and account.reviewed_at > row.observed_at:
+                        raise ValueError(
+                            "Account review must precede or coincide with observation"
+                        )
                 if len(accounts) != len(row.accounts):
                     raise ValueError("Platform accounts must be unique")
             elif isinstance(row, Content) and row.published_at > row.observed_at:
@@ -310,8 +346,50 @@ class CreatorFilter(StrictModel):
     market: Market | None = None
 
 
+class ExplorerFilter(CreatorFilter):
+    topic: Ref | None = None
+    recent_days: int | None = Field(default=None, ge=1, le=365)
+    verified: bool | None = None
+    comparable: bool = False
+    audience: bool = False
+    firm_quote: bool = False
+    shortlist: str | None = Field(default=None, max_length=16500)
+    sort: Literal["relevance", "name", "recent", "posts", "views", "quote"] = (
+        "relevance"
+    )
+
+    @field_validator("shortlist")
+    @classmethod
+    def valid_shortlist(cls, value):
+        if value:
+            ids = value.split(",")
+            if len(ids) > 250:
+                raise ValueError("Shortlist supports up to 250 creator identifiers")
+            TypeAdapter(list[Ref]).validate_python(ids)
+        return value
+
+    @model_validator(mode="after")
+    def validate_sort(self):
+        if self.sort == "views" and not self.platform:
+            raise ValueError("Choose a single platform for performance sorting")
+        return self
+
+
+class DiscoveryFilter(ExplorerFilter):
+    limit: int | None = Field(default=None, ge=1, le=50)
+    offset: int = Field(default=0, ge=0, le=2147483647)
+    page_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_paging(self):
+        if (self.offset or self.page_revision) and not self.limit:
+            raise ValueError("A page size is required for paginated discovery")
+        return self
+
+
 class CompareRequest(StrictModel):
     creator_ids: list[Ref] = Field(min_length=1, max_length=12)
+    platform: Platform | None = None
 
 
 class Campaign(StrictModel):

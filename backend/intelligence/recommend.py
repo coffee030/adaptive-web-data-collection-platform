@@ -338,6 +338,7 @@ def recommend(
     model_dir: Path | None,
     *,
     expected_cap: int | None = None,
+    include_ids: frozenset[str] = frozenset(),
 ) -> CampaignResult:
     decision_policy = catalog.snapshot.decision_policy
     pilot = POLICIES[decision_policy] if decision_policy else None
@@ -517,7 +518,11 @@ def recommend(
             )
         ),
         categories=_categories(campaign),
-        recommendations=[item for item in results if item.creator_id in visible],
+        recommendations=[
+            item
+            for item in results
+            if item.creator_id in visible or item.creator_id in include_ids
+        ],
         unavailable_shortlist_ids=sorted(shortlist - catalog.creators.keys()),
         plan=plan,
         campaign=campaign,

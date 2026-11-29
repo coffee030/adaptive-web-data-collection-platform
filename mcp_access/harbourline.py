@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, Validatio
 
 from backend.intelligence.contracts import (
     Campaign,
-    CreatorFilter,
+    ExplorerFilter,
     Platform,
     Ref,
     Scenario,
@@ -505,18 +505,29 @@ def create_server(
 
     @server.tool(annotations=READ_ONLY)
     async def search_creators(
-        filters: CreatorFilter, limit: Limit = 10, offset: Offset = 0
+        filters: ExplorerFilter,
+        limit: Limit = 10,
+        offset: Offset = 0,
+        page_revision: str | None = None,
     ) -> Row:
-        """Search available company or fictional catalog profiles by name, historical content, language, platform or market. Pricing and audience coverage are explicit for each result."""
+        """Search available company or fictional profiles and supporting evidence. For stable paging, pass page_revision with the next_offset from the previous result."""
         result = row(
             await call(
-                scope + "/creators", params=filters.model_dump(exclude_none=True)
+                scope + "/creators",
+                params={
+                    **filters.model_dump(exclude_none=True, exclude_defaults=True),
+                    "limit": limit,
+                    "offset": offset,
+                    "page_revision": page_revision,
+                },
             )
         )
         return {
             "data_basis": data_basis,
-            **fields(result, "state mode"),
-            **page(rows(result.get("creators")), limit, offset),
+            **fields(result, "state mode page_revision"),
+            "items": rows(result.get("creators")),
+            "total": result.get("total"),
+            "next_offset": result.get("next_offset"),
         }
 
     @server.tool(annotations=READ_ONLY)
@@ -529,7 +540,9 @@ def create_server(
         }
 
     @server.tool(annotations=READ_ONLY)
-    async def compare_creators(creator_ids: CompareIds) -> Row:
+    async def compare_creators(
+        creator_ids: CompareIds, platform: Platform | None = None
+    ) -> Row:
         """Compare up to 12 creators within this workspace. Check historical_by_platform for comparable measurements and unavailable_ids for missing candidates."""
         return {
             "data_basis": data_basis,
@@ -537,7 +550,7 @@ def create_server(
                 await call(
                     scope + "/creators/compare",
                     method="POST",
-                    body={"creator_ids": creator_ids},
+                    body={"creator_ids": creator_ids, "platform": platform},
                 )
             ),
         }

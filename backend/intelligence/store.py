@@ -23,6 +23,7 @@ from .contracts import (
     Grant,
     ImportDataset,
     Mode,
+    Performance,
     Profile,
     Ref,
     private_source_link,
@@ -163,6 +164,7 @@ class Dataset:
     grams: dict[str, dict[str, int]]
     vectors: dict[str, list[float]]
     state: str
+    imported_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +183,8 @@ class DatasetStatus(BaseModel):
     imported_at: datetime
     expires_at: datetime | None
     refresh_error: str | None
+    owner_ref: str | None = None
+    origin: str | None = None
 
 
 def active(scope: Scope, now: datetime):
@@ -222,6 +226,8 @@ def dataset_view(row: DatasetRow, now: datetime) -> DatasetStatus:
         imported_at=row.imported_at,
         expires_at=row.expires_at,
         refresh_error=None if expired else row.refresh_error,
+        owner_ref=row.payload["grant"]["owner_ref"] if records else None,
+        origin=row.payload["grant"]["origin"] if records else None,
     )
 
 
@@ -297,9 +303,105 @@ def check_import(session, scope, now, dataset_id, body):
             creator in creators
             or any((a["platform"], a["account_id"]) in accounts for a in account_list)
         ):
-            duplicate_profile()
+            if creator in creators:
+                duplicate_profile()
+            raise MarketingError(
+                409,
+                "account_identity_conflict",
+                "This platform account is already linked to another creator",
+            )
         if kind == "content" and (platform, row_id) in posts:
             duplicate_post()
+
+
+def check_stable_links(previous, body):
+    if not previous:
+        return
+    known = {row["id"]: row for row in previous["records"]}
+    for record in body.records:
+        old = known.get(record.id)
+        if not old:
+            continue
+        if record.kind != old["kind"] or record.creator_id != old["creator_id"]:
+            raise MarketingError(
+                409,
+                "identity_conflict",
+                "Preserve the existing record kind and creator reference",
+            )
+        fields = (
+            ("platform", "account_id")
+            if isinstance(record, Content)
+            else (("platform", "post_id") if isinstance(record, Performance) else ())
+        )
+        if any(getattr(record, field) != old.get(field) for field in fields):
+            raise MarketingError(
+                409,
+                "identity_conflict",
+                "Preserve the publication's existing platform, account and post linkage",
+            )
+        if (
+            isinstance(record, Performance)
+            and record.measurement
+            and old.get("measurement")
+        ):
+            if record.measurement.account_id != old["measurement"]["account_id"]:
+                raise MarketingError(
+                    409, "identity_conflict", "Preserve the measured account"
+                )
+
+
+def check_guided_link(session, scope, now, config, policy, record):
+    if isinstance(record, Profile):
+        return
+    payloads = session.scalars(active(scope, now).with_only_columns(DatasetRow.payload))
+    accounts = set()
+    publication = None
+    for payload in payloads:
+        grant = Grant.model_validate(payload["grant"])
+        if not config.allows(scope, grant, policy):
+            continue
+        for row in payload["records"]:
+            if row["creator_id"] != record.creator_id:
+                continue
+            if row["kind"] == "profile":
+                accounts.update(
+                    (item["platform"], item["account_id"]) for item in row["accounts"]
+                )
+            if (
+                isinstance(record, Performance)
+                and row["kind"] == "content"
+                and row["platform"] == record.platform
+                and row["id"] == record.post_id
+            ):
+                publication = row
+    if not any(platform == record.platform for platform, _ in accounts):
+        raise MarketingError(
+            422,
+            "profile_link_required",
+            "Register or select the creator's platform account first",
+        )
+    if (
+        isinstance(record, Content)
+        and (record.platform, record.account_id) not in accounts
+    ):
+        raise MarketingError(
+            422,
+            "account_link_required",
+            "Select a platform account linked to this creator",
+        )
+    if isinstance(record, Performance) and (
+        not publication
+        or (record.platform, publication["account_id"]) not in accounts
+        or (
+            record.measurement
+            and record.measurement.account_id != publication["account_id"]
+        )
+    ):
+        raise MarketingError(
+            422,
+            "publication_link_required",
+            "Select a publication and its linked account",
+        )
 
 
 class IntelligenceStore:
@@ -327,7 +429,11 @@ class IntelligenceStore:
         *,
         expected_imported_at: datetime | None = None,
         create_only: bool = False,
-    ) -> DatasetStatus:
+        replacement_version: datetime | None = None,
+        require_version: bool = False,
+        preview: bool = False,
+        guided: bool = False,
+    ) -> DatasetStatus | None:
         payload = body.model_dump(mode="json")
         if not body.grant.company_plan_export:
             payload["grant"].pop("company_plan_export", None)
@@ -377,9 +483,35 @@ class IntelligenceStore:
                     raise MarketingError(
                         409, "refresh_conflict", "Refresh references an older dataset"
                     )
+            if replacement_version is not None and (
+                not row
+                or not row.payload
+                or row.expires_at <= now
+                or (row.digest != digest and row.imported_at != replacement_version)
+            ):
+                raise MarketingError(
+                    409,
+                    "replacement_conflict",
+                    "Inspect the current active dataset before replacing it",
+                )
             if row and row.digest == digest:
-                row.refresh_error = None
+                if not preview:
+                    row.refresh_error = None
                 return dataset_view(row, now)
+            if require_version and row and replacement_version is None:
+                raise MarketingError(
+                    409,
+                    "replacement_version_required",
+                    "Inspect the dataset and use its current import timestamp",
+                )
+            if guided and row and row.payload and len(row.payload["records"]) != 1:
+                raise MarketingError(
+                    409,
+                    "replacement_conflict",
+                    "Use dataset management to replace a multi-record delivery",
+                )
+            if row:
+                check_stable_links(row.payload, body)
             if (
                 scope.mode == "partner"
                 and body.grant.reviewed_purposes is None
@@ -407,6 +539,12 @@ class IntelligenceStore:
                     "Use a public source link or an opaque reference",
                 )
             check_import(session, scope, now, dataset_id, body)
+            if guided:
+                check_guided_link(
+                    session, scope, now, self.config, policy, body.records[0]
+                )
+            if preview:
+                return None
             if row is None:
                 row = DatasetRow(
                     id=uuid4(),
@@ -467,12 +605,26 @@ class IntelligenceStore:
                 raise MarketingError(404, "dataset_not_found", "Dataset does not exist")
             return dataset_view(row, database_now(session))
 
-    def withdraw(self, scope: Scope, dataset_id: str) -> None:
+    def withdraw(
+        self,
+        scope: Scope,
+        dataset_id: str,
+        expected_imported_at: datetime | None = None,
+    ) -> None:
         with self.sessions.begin() as session:
             lock_scope(session, scope)
             row = self._row(session, scope, dataset_id)
             if row is None:
                 raise MarketingError(404, "dataset_not_found", "Dataset does not exist")
+            if (
+                expected_imported_at is not None
+                and row.imported_at != expected_imported_at
+            ):
+                raise MarketingError(
+                    409,
+                    "replacement_conflict",
+                    "Dataset changed. Inspect it again before withdrawal",
+                )
             drop_payload(row, "withdrawn")
 
     def snapshot(self, scope: Scope) -> Snapshot:
@@ -496,7 +648,12 @@ class IntelligenceStore:
                 )
                 datasets.append(
                     Dataset(
-                        row.dataset_id, body, row.grams or {}, vectors or {}, row.state
+                        row.dataset_id,
+                        body,
+                        row.grams or {},
+                        vectors or {},
+                        row.state,
+                        row.imported_at,
                     )
                 )
                 revisions.append(f"{row.dataset_id}:{row.digest}")

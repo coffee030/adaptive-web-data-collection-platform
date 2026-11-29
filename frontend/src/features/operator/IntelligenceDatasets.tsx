@@ -8,7 +8,7 @@ import { getMarketingCapability } from '../marketing/api';
 import { useResource } from '../../lib/useResource';
 import { operationsPath } from './OperationsTasks';
 
-interface DatasetStatus { dataset_id: string; state: string; record_count: number; imported_at: string; expires_at: string | null; refresh_error?: string | null }
+interface DatasetStatus { dataset_id: string; state: string; record_count: number; record_counts?: Record<string, number>; owner_ref?: string; origin?: string; imported_at: string; expires_at: string | null; refresh_error?: string | null }
 
 const refreshIssues: Record<string, string> = {
   refresh_invalid_dataset: 'Check the delivery JSON, grant, record fields and expected import time.',
@@ -51,17 +51,23 @@ export function IntelligenceDatasets() {
     if (!listing && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(id)) {
       setError('Choose an existing dataset or enter its identifier.'); return;
     }
-    setError(''); setNotice(''); setResult(undefined);
+    setError(''); setNotice('');
     if (action === 'import' && !form.has('grant')) {
       setError('Confirm you reviewed the written grant and its permitted uses before importing.'); return;
     }
-    if (action === 'withdraw' && !window.confirm('Withdraw ' + id + ' and remove its stored evidence and search index?')) return;
+    const inspected = result?.dataset_id === id ? result : undefined;
+    if (action === 'withdraw' && !inspected) {
+      setError('Inspect this dataset before withdrawal.'); return;
+    }
+    if (action === 'withdraw' && !window.confirm('Withdraw ' + id + '? Current Marketing and MCP reads and decisions will lose this evidence. External copies require separate follow-up.')) return;
 
     const controller = new AbortController();
     request.current = controller; setPending(true);
     const base = '/marketing/intelligence/operator/' + mode + '/datasets';
     const target = new URLSearchParams();
     if (mode === 'partner' && company) target.set('company',company);
+    if (action === 'import') target.set('guarded', 'true');
+    if (inspected && (action === 'import' || action === 'withdraw')) target.set('expected_imported_at', inspected.imported_at);
     const endpoint = base + '/' + encodeURIComponent(id) + (target.size ? '?' + target : '');
     try {
       if (listing) {
@@ -71,7 +77,9 @@ export function IntelligenceDatasets() {
         setDirectory(previous => after ? [...(previous ?? []), ...ids] : ids);
         setMore(ids.length === 50);
       } else if (action === 'withdraw') {
-        await apiLocal<void>(endpoint,token,controller.signal,'DELETE'); setNotice('Dataset withdrawn from the intelligence workspace.');
+        await apiLocal<void>(endpoint,token,controller.signal,'DELETE');
+        setResult(await apiLocal<DatasetStatus>(base + '/' + encodeURIComponent(id) + '?' + new URLSearchParams(company ? {company} : {}),token,controller.signal));
+        setNotice('Dataset withdrawn from the intelligence workspace.');
       } else if (action === 'import') {
         const file = form.get('file');
         if (!(file instanceof File) || !file.size) {
@@ -96,7 +104,12 @@ export function IntelligenceDatasets() {
         purpose_review_required: 'New partner intake requires the versioned company purpose review.',
         unsafe_source_link: 'Use a public source link or keep the proof private and supply an opaque reference.',
         operator_required: 'Enter a valid local marketing operator token.',
-        identity_conflict: 'One or more record identities conflict with an existing dataset.',
+        identity_conflict: 'The proposed edit changes a stable record linkage. Review the conflicting identities.',
+        account_identity_conflict: 'A platform account is already linked to another creator.',
+        duplicate_creator_identity: 'Inspect the existing creator profile and its dataset before correcting it.',
+        duplicate_post_identity: 'Inspect the original publication dataset before correcting it.',
+        replacement_conflict: 'The dataset changed or is inactive. Inspect the current version and review authorization.',
+        replacement_version_required: 'Inspect the existing dataset before submitting a replacement.',
       };
       setError(reason[problem.code ?? ''] ?? (problem.status === 403 ? 'The operator token, workspace permission or grant was rejected.' : problem.status === 422
         ? 'The API rejected the dataset contract. Check the grant and record fields.' : problem.status === 404
@@ -117,9 +130,10 @@ export function IntelligenceDatasets() {
       {company && getOperatorCredential() && <FirstPartyEvidence key={company} company={company}/>}
       <form className="operator-dataset-form" onSubmit={submit} onChange={event => {
         request.current?.abort(); request.current = undefined; setPending(false);
-        setResult(undefined); setNotice(''); setError('');
+        setNotice(''); setError('');
         const field = event.target;
         if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement)) return;
+        if (!['file','grant'].includes(field.name)) setResult(undefined);
         if (field.name === 'mode' || field.name === 'token') {
           setDirectory(undefined); setMore(false);
           if (field.name === 'mode') setDatasetId('');
@@ -137,13 +151,13 @@ export function IntelligenceDatasets() {
           {more && <button type="submit" value="more" disabled={pending}>Load more datasets</button>}</div>}
           <label>Dataset ID<input name="dataset" value={datasetId} onChange={event => setDatasetId(event.target.value)} minLength={1} maxLength={64} pattern={'[A-Za-z0-9][A-Za-z0-9_.\\-]{0,63}'} /></label>
           <div className="operator-research-toolbar"><button type="submit" value="inspect" disabled={pending}>Inspect dataset</button>
-            <button type="submit" className="operator-danger" value="withdraw" disabled={pending || !datasetId}>Withdraw dataset</button></div>
+            <button type="submit" className="operator-danger" value="withdraw" disabled={pending || result?.dataset_id !== datasetId || result.state === 'withdrawn'}>Withdraw dataset</button></div>
         </fieldset>
         <fieldset className="operator-form-block"><legend>Import an authorized file</legend>
-          <p>Enter the dataset ID above, then select the partner's JSON delivery.</p>
+          <p>Enter a new dataset ID for a first import. To replace an existing delivery, inspect its current revision first, then select the reviewed replacement file.</p>
           <label>Dataset JSON<input type="file" name="file" accept=".json,application/json" /></label>
           <label className="operator-dataset-attest"><input name="grant" type="checkbox" />I reviewed the written grant, including any permission to export a company plan.</label>
-          <div><button type="submit" className="primary" value="import" disabled={pending}>Import dataset</button></div>
+          <div><button type="submit" className="primary" value="import" disabled={pending}>{result?.dataset_id === datasetId ? 'Replace inspected dataset' : 'Import dataset'}</button></div>
         </fieldset>
       </form>
       {pending && <Loading>Contacting the dataset service…</Loading>}
@@ -151,6 +165,11 @@ export function IntelligenceDatasets() {
       {notice && <p role="status" className="notice">{notice}</p>}
       {result && <section className="operator-research-result" aria-label="Dataset status"><h2>{result.dataset_id}</h2>
         <p><Status value={result.state} /> · {result.record_count} {result.record_count === 1 ? 'record' : 'records'}</p>
+        {result.owner_ref && <p>Creator or owner <code>{result.owner_ref}</code> · {result.origin?.replaceAll('_', ' ')}{company && ' · Company ' + company}</p>}
+        {result.record_counts && Object.keys(result.record_counts).length > 0 && <ul>
+          {Object.entries(result.record_counts).map(([kind, count]) => <li key={kind}>{kind}: {count}</li>)}
+        </ul>}
+        {result.state === 'expired' && <p>Authorization expired. Obtain and review current permission before any new intake.</p>}
         {result.state === 'fallback' && <p>Text search is available. Verify the Granite model and worker in launcher diagnostics.</p>}
         {result.state === 'lexical' && <p>Text search is available. Check again after the indexing worker processes this dataset.</p>}
         {result.state === 'withdrawn' && <p>Removed from customer intelligence. This identifier cannot be imported again.</p>}
