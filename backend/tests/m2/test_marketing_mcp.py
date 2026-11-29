@@ -156,6 +156,12 @@ def test_company_marketing_mcp(sessions, pg_url, pg_schema, tmp_path, monkeypatc
             },
         )
         assert strict.status_code == 201, strict.text
+        bound = http.put(
+            BASE + f"/registry/{WORKSPACE}/commercial-policy",
+            headers=OP,
+            json={"expected": None, "policy": "dining-v1"},
+        )
+        assert bound.status_code == 200, bound.text
         strict_session = sign("strict-planner")
         for creator in ("a", "b", "lead"):
             for kind, row in evidence_bundle(creator).items():

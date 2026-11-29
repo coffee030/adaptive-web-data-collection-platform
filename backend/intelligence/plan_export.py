@@ -51,5 +51,5 @@ def allocation_rows(
         for post in candidate.evidence:
             rows.append(("Supporting post source", post.content.evidence.reference))
             rows.append(("Content attribution", post.content.evidence.attribution))
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     return rows

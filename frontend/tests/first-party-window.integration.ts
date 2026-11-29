@@ -22,6 +22,11 @@ test('the operator preserves fractional source times and confirms the seven-day 
   });
   expect(registered.status()).toBe(201);
   const { id: company } = await registered.json();
+  const assignment = await page.request.put(base + '/companies/registry/' + company + '/commercial-policy', {
+    headers: { Authorization: 'Bearer ' + token },
+    data: { expected: null, policy: 'commercial-v1' },
+  });
+  expect(assignment.status()).toBe(200);
   expect((await page.request.post(base + '/companies/session', { data: { username: creator, password } })).ok()).toBe(true);
   const intake = base + '/intelligence/operator/partner/receipts?company=' + company;
   const now = new Date();
@@ -149,11 +154,15 @@ test('the operator preserves fractional source times and confirms the seven-day 
   const evaluation = await report.json();
   expect(evaluation.plan.selected).toEqual([]);
   expect(evaluation.recommendations[0].limitations).toContain('observed_market_survey_required');
-  await page.goto('/creators/company?platform=instagram&creator=' + creator);
-  const profile = page.getByRole('region', { name: 'Creator profile' });
-  await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
-  await expect(profile.getByText('Non-comparable measurement')).toBeVisible();
-  await expect(profile.getByText('Paid traffic · Window end differs from the seven-day cutoff')).toBeVisible();
+  await test.step('read current evidence at a 390 px mobile viewport', async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/creators/company?platform=instagram&creator=' + creator);
+    const profile = page.getByRole('region', { name: 'Creator profile' });
+    await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
+    await expect(profile.getByText('Non-comparable measurement')).toBeVisible();
+    await expect(profile.getByText('Paid traffic 繚 Window end differs from the seven-day cutoff')).toBeVisible();
+  });
+  await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/advisor');
   await page.getByLabel('Campaign name').fill('Controlled skincare decision');
   await page.getByLabel('Describe the campaign').fill('Skincare and sunscreen short video review');
@@ -164,10 +173,10 @@ test('the operator preserves fractional source times and confirms the seven-day 
   await page.getByLabel('Campaign language').selectOption('yue');
   await page.getByRole('button', { name: 'Save brief', exact: true }).click();
   await page.getByRole('button', { name: 'Run Campaign Advisor' }).click();
-  await expect(page.getByText('Research leads · 1')).toBeVisible();
-  await expect(page.getByText('Observed market survey required · 1 creator')).toBeVisible();
+  await expect(page.getByText('Research leads 繚 1')).toBeVisible();
+  await expect(page.getByText('Observed market survey required 繚 1 creator')).toBeVisible();
   await page.getByRole('link', { name: 'Inspect plan' }).click();
-  await expect(page.getByText('Observed market survey required · 1 creator')).toBeVisible();
+  await expect(page.getByText('Observed market survey required 繚 1 creator')).toBeVisible();
   const run = await page.request.post(base + '/companies/research-runs', {
     data: {
       request_key: randomUUID(),

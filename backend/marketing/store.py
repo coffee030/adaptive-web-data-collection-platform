@@ -41,14 +41,31 @@ class MarketingError(Exception):
 class ResearchSettings:
     enabled: bool = False
     discovery: bool = False
+    approved: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls):
         config = settings()
+        approved = frozenset(
+            value.strip()
+            for value in (
+                config.get("MARKETING_YOUTUBE_APPROVED_OPERATIONS") or ""
+            ).split(",")
+            if value.strip()
+        )
         return cls(
+            approved=approved if approved <= {"discovery", "refresh"} else frozenset(),
             enabled=config.get("MARKETING_YOUTUBE_RESEARCH") == "1",
             discovery=config.get("MARKETING_YOUTUBE_DISCOVERY") == "1",
         )
+
+
+def acquisition_blocker(config: ResearchSettings, operation: str) -> str | None:
+    if not config.enabled or (operation == "discovery" and not config.discovery):
+        return "research_disabled"
+    if operation not in config.approved:
+        return "source_approval_missing"
+    return None
 
 
 def lock_provider(session: Session) -> ProviderRow:
@@ -141,6 +158,13 @@ class ResearchStore:
                 409, "research_disabled", "YouTube research access is disabled"
             )
 
+    def _require_acquisition(self, operation: str) -> None:
+        reason = acquisition_blocker(self.config, operation)
+        if reason:
+            raise MarketingError(
+                409, reason, "Enable the approved YouTube research operation first"
+            )
+
     @staticmethod
     def _account(session: Session, channel_id: str) -> AccountRow:
         row = session.get(AccountRow, channel_id)
@@ -187,7 +211,7 @@ class ResearchStore:
         )
 
     def watch(self, channel_id: str, refresh_hours: int) -> Account:
-        self._require("research")
+        self._require_acquisition("refresh")
         with self.sessions.begin() as session:
             lock_provider(session)
             now = database_now(session)
@@ -252,7 +276,7 @@ class ResearchStore:
             session.execute(delete(LeadRow).where(LeadRow.channel_id == channel_id))
 
     def refresh(self, channel_id: str) -> Run:
-        self._require("research")
+        self._require_acquisition("refresh")
         with self.sessions.begin() as session:
             lock_provider(session)
             account = self._account(session, channel_id)
@@ -279,7 +303,7 @@ class ResearchStore:
             return run_view(row)
 
     def discover(self, query: str) -> Run:
-        self._require("research", discovery=True)
+        self._require_acquisition("discovery")
         key = sha256(query.casefold().encode()).hexdigest()
         with self.sessions.begin() as session:
             lock_provider(session)

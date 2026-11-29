@@ -1,6 +1,7 @@
 """Poll PostgreSQL for due dispatch and expired execution leases."""
 
 import argparse
+import json
 import logging
 import os
 from pathlib import Path
@@ -24,10 +25,16 @@ from backend.intelligence.refresh import refresh_partner_files
 from backend.intelligence.store import Config as IntelligenceConfig
 from backend.marketing.pipeline import CLAIM_WINDOW as MARKETING_CLAIM_WINDOW
 from backend.marketing.pipeline import Pipeline
-from backend.marketing.store import ResearchSettings
+from backend.marketing.store import ResearchSettings, acquisition_blocker
 from backend.persistence.database import database_url, make_engine, session_factory
 from backend.persistence.models import JobRow
 
+from .acquisition_health import (
+    DISPATCHER_STATUS,
+    STATUS_TTL,
+    policy_fingerprint,
+    queue_client,
+)
 from .celery_app import INTELLIGENCE_TASK, MARKETING_TASK, RESEARCH_TASK, TASK, app
 
 LOGGER = logging.getLogger(__name__)
@@ -168,6 +175,7 @@ def main() -> None:
         if intelligence.config.workspace or intelligence.config.public_demo_directory
         else None
     )
+    broker = None
     try:
         if args.once:
             if market:
@@ -192,12 +200,33 @@ def main() -> None:
         cleanup_due = 0.0
         indexing_due = 0.0
         indexing_cleanup_due = 0.0
+        readiness_due = 0.0
+        policy_fingerprints = [
+            policy_fingerprint(company, policy)
+            for company, policy in intelligence.config.commercial_policies
+            if company not in intelligence.config.invalid_policy_companies
+        ]
+        broker = queue_client()
         while True:
             if market:
                 market.poll()
             try:
                 dispatcher.poll()
                 research.dispatch(publish_research)
+                if broker is not None and monotonic() >= readiness_due:
+                    readiness_due = monotonic() + 5
+                    status = {
+                        "discovery": acquisition_blocker(marketing.config, "discovery"),
+                        "refresh": acquisition_blocker(marketing.config, "refresh"),
+                        "policies": policy_fingerprints,
+                        "partner_refresh": bool(
+                            partner_directory and Path(partner_directory).is_dir()
+                        ),
+                    }
+                    try:
+                        broker.setex(DISPATCHER_STATUS, STATUS_TTL, json.dumps(status))
+                    except RedisError:
+                        pass
             except SQLAlchemyError as error:
                 LOGGER.warning(
                     "Dispatcher database operation failed (%s)", type(error).__name__
@@ -250,6 +279,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if broker is not None:
+            broker.close()
         if market:
             market.close()
         engine.dispose()

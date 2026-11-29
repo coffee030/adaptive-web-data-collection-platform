@@ -50,6 +50,7 @@ function Initialize-HarbourlinePilotSettings {
     $Config['MARKETING_DEMO_ENABLED'] = '0'
     $Config['MARKETING_YOUTUBE_RESEARCH'] = '0'
     $Config['MARKETING_YOUTUBE_DISCOVERY'] = '0'
+    $Config['MARKETING_YOUTUBE_APPROVED_OPERATIONS'] = ''
     $Config['MARKETING_ONNX'] = '0'
 }
 
@@ -63,6 +64,7 @@ function Initialize-HarbourlineSettings {
     $Config['MARKETING_CUSTOMER_TOKEN'] = ''
     $Config['MARKETING_YOUTUBE_RESEARCH'] = '0'
     $Config['MARKETING_YOUTUBE_DISCOVERY'] = '0'
+    $Config['MARKETING_YOUTUBE_APPROVED_OPERATIONS'] = ''
     $Config['MARKETING_ONNX'] = '0'
 }
 

@@ -168,7 +168,7 @@ def discover_creators(
                 match_basis=match.basis,
             )
         )
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     return DiscoveryResponse(
         retrieval=method,
         mode=scope.mode,
@@ -230,7 +230,7 @@ def brief_options(
         for quote in creator.active_quotes()
         if quote.data.platform == platform and quote.data.currency == "HKD"
     }
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     return BriefOptions(
         platforms=coverage,
         mode=scope.mode,
@@ -248,7 +248,7 @@ def get_creator(creator_id: Ref, scope: CustomerScope, store: Store) -> CreatorD
             404, "creator_unavailable", "Creator is unavailable in this workspace"
         )
     result = detail(creator)
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     return result
 
 
@@ -259,7 +259,7 @@ def compare(body: CompareRequest, scope: CustomerScope, store: Store) -> Compari
     requested = list(dict.fromkeys(body.creator_ids))
     selected = [detail(creators[key]) for key in requested if key in creators]
     missing = [key for key in requested if key not in creators]
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     return Comparison(
         mode=scope.mode,
         creators=selected,
@@ -274,7 +274,7 @@ def campaign_brief(
 ) -> CampaignResult:
     snapshot = store.snapshot(scope)
     result = recommend(Catalog(snapshot), body, scope.mode, store.config.model_dir)
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     return result
 
 
@@ -285,10 +285,10 @@ def calculate_scenario(body: Scenario, scope: CustomerScope) -> ScenarioResult:
 
 @router.get("/{mode}/processing")
 def processing(scope: CustomerScope, store: Store) -> Processing:
-    revision, states, eligible, indexed = store.processing_status(scope)
+    revision, states, eligible, indexed, policy = store.processing_status(scope)
     if not states:
         state = "empty"
-    elif store.config.policy(scope) or store.config.model_dir is None or "fallback" in states:
+    elif policy or store.config.model_dir is None or "fallback" in states:
         state = "fallback"
     elif states & {"lexical", "running"}:
         state = "preparing"

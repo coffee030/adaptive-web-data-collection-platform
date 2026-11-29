@@ -10,6 +10,7 @@ from sqlalchemy import func, select, tuple_
 
 from backend.application.jobs import database_now
 from backend.marketing.company_models import CompanyRow
+from backend.marketing.store import MarketingError
 
 from .contracts import Content, Grant, ImportDataset
 from .models import DatasetRow
@@ -35,11 +36,27 @@ class Indexing(IntelligenceStore):
     def enabled_scopes(self, session) -> list[tuple[str, str]]:
         scopes = [(DEMO.mode, DEMO.workspace)] if self.config.demo_enabled else []
         if valid_workspace(self.config):
-            scopes.append(("partner", self.config.workspace))
-            scopes.extend(
-                ("partner", key) for key in session.scalars(select(CompanyRow.id))
+            shared = Scope("partner", self.config.workspace)
+            if self._legacy_index_scope(session, shared, lock=False):
+                scopes.append(("partner", shared.workspace))
+            companies = session.scalars(
+                select(CompanyRow.id).where(
+                    CompanyRow.commercial_policy.is_(None),
+                    CompanyRow.id != shared.workspace,
+                )
             )
-        return [key for key in scopes if self.config.policy(Scope(*key)) is None]
+            scopes.extend(
+                ("partner", key)
+                for key in companies
+                if self.config.policy_is_legacy_candidate(key)
+            )
+        return scopes
+
+    def _legacy_index_scope(self, session, scope, *, lock=True) -> bool:
+        try:
+            return self.config.policy(session, scope, lock=lock) is None
+        except MarketingError:
+            return False
 
     def maintain(self, *, purge: bool = True) -> None:
         with self.sessions.begin() as session:
@@ -106,9 +123,11 @@ class Indexing(IntelligenceStore):
             )
             if row is None:
                 return False
-            if not self.config.allows_vectors(
-                Scope(row.mode, row.workspace),
-                Grant.model_validate(row.payload["grant"]),
+            scope = Scope(row.mode, row.workspace)
+            if not self._legacy_index_scope(
+                session, scope
+            ) or not self.config.allows_vectors(
+                scope, Grant.model_validate(row.payload["grant"]), None
             ):
                 return False
             token = uuid4()
@@ -137,9 +156,10 @@ class Indexing(IntelligenceStore):
             ):
                 return
             body = ImportDataset.model_validate(row.payload)
-            if not self.config.allows_vectors(
-                Scope(row.mode, row.workspace), body.grant
-            ):
+            scope = Scope(row.mode, row.workspace)
+            if not self._legacy_index_scope(
+                session, scope
+            ) or not self.config.allows_vectors(scope, body.grant, None):
                 return
             previous = row.vectors if row.model_version == INDEX_VERSION else {}
             docs = {
@@ -161,9 +181,11 @@ class Indexing(IntelligenceStore):
                 or row.expires_at <= now
                 or row.lease_until <= now
                 or (row.mode, row.workspace) not in self.enabled_scopes(session)
+                or not self._legacy_index_scope(session, Scope(row.mode, row.workspace))
                 or not self.config.allows_vectors(
                     Scope(row.mode, row.workspace),
                     Grant.model_validate(row.payload["grant"]),
+                    None,
                 )
             ):
                 return

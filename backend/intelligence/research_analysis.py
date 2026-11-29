@@ -7,7 +7,7 @@ from backend.application.jobs import database_now
 from backend.marketing.store import MarketingError
 from . import commons_works, market_catalog, public_directory, public_feed, work_search
 from .catalog import Catalog
-from .qualification import POLICIES
+from .qualification import DecisionPolicy, POLICIES
 from .analytics import scenario
 from .recommend import recommend
 from .research_contracts import BusinessBrief
@@ -517,12 +517,19 @@ def analyze(
     brief: BusinessBrief,
     *,
     confirmed: ConfirmedCriteriaSnapshot | None = None,
+    expected_policy: DecisionPolicy | None,
 ):
     scope = Scope("partner", company_id)
     before = publication_version(source_states(store.sessions))
     snapshot = store.snapshot(scope)
-    catalog = reviewed_catalog(snapshot, brief, confirmed=confirmed)
     policy = snapshot.decision_policy
+    if policy != expected_policy:
+        raise MarketingError(
+            409,
+            "research_policy_changed",
+            "The company's decision policy changed. Submit a new research run.",
+        )
+    catalog = reviewed_catalog(snapshot, brief, confirmed=confirmed)
     pilot = POLICIES[policy] if policy else None
     examples = public_examples(
         store, brief, snapshot.as_of, confirmed=confirmed, lexical_only=bool(policy)
@@ -554,7 +561,7 @@ def analyze(
         strategies.append(
             strategy(catalog, option, store.config.model_dir, "Alternative channel")
         )
-    store.assert_current(scope, snapshot.revision)
+    store.assert_current(scope, snapshot.revision, snapshot.decision_policy)
     if before != publication_version(source_states(store.sessions)):
         raise MarketingError(
             409, "catalog_changed", "Research sources changed during analysis"

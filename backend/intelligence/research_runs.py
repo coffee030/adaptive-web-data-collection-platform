@@ -19,7 +19,7 @@ from .research_preparation import (
     validate_confirmation,
 )
 from .research_preparation_contracts import ConfirmedCriteriaSnapshot, ConfirmedResearch
-from .store import IntelligenceStore, Scope
+from .store import Config, IntelligenceStore, Scope
 
 
 LOGGER = logging.getLogger(__name__)
@@ -57,9 +57,13 @@ def receipt(row):
 
 
 def start(
-    session, company_id, body: NewResearch | ConfirmedResearch, *, decision_policy=None
+    session,
+    company_id,
+    body: NewResearch | ConfirmedResearch,
+    *,
+    config: Config = Config(),
 ):
-    session.get(CompanyRow, company_id, with_for_update=True)
+    session.get(CompanyRow, company_id, with_for_update={"key_share": True})
     if (
         body.campaign_id is not None
         and session.get(CompanyCampaignRow, (company_id, body.campaign_id)) is None
@@ -93,6 +97,7 @@ def start(
                 "This request key already belongs to a different brief",
             )
         return receipt(existing)
+    decision_policy = config.policy(session, Scope("partner", company_id))
     proposal = validate_confirmation(company_id, body) if confirmed else None
     active = session.scalar(
         select(func.count())
@@ -148,15 +153,15 @@ def require_current_policy(row, decision_policy):
         )
 
 
-def change(session, company_id, run_id, action, *, decision_policy=None):
-    session.get(CompanyRow, company_id, with_for_update=True)
+def change(session, company_id, run_id, action, *, config: Config = Config()):
+    session.get(CompanyRow, company_id, with_for_update={"key_share": True})
     row = owned(session, company_id, run_id, lock=True)
     if action == "cancel":
         if row.state in ACTIVE:
             row.state, row.claim, row.error = "cancelled", None, None
             row.updated_at = database_now(session)
         return receipt(row)
-    require_current_policy(row, decision_policy)
+    require_current_policy(row, config.policy(session, Scope("partner", company_id)))
     if row.state in ACTIVE:
         return receipt(row)
     count = session.scalar(
@@ -214,10 +219,20 @@ class ResearchRuns(IntelligenceStore):
             )
             if row is None:
                 return False
-            if row.attempts >= 3:
+            error = None
+            try:
+                require_current_policy(
+                    row,
+                    self.config.policy(
+                        session, Scope("partner", row.company_id), lock=False
+                    ),
+                )
+            except MarketingError as exc:
+                error = exc.code
+            if error or row.attempts >= 3:
                 row.state, row.error, row.claim, row.updated_at = (
                     "failed",
-                    "research_interrupted",
+                    error or "research_interrupted",
                     None,
                     now,
                 )
@@ -256,9 +271,9 @@ class ResearchRuns(IntelligenceStore):
         error, revision, sources, delay = None, None, None, timedelta()
         review = None
         try:
-            require_current_policy(
-                row, self.config.policy(Scope("partner", company_id))
-            )
+            scope = Scope("partner", company_id)
+            with self.sessions() as session:
+                require_current_policy(row, self.config.policy(session, scope))
             snapshot = read_snapshot(row)
             brief = (
                 snapshot.proposal.effective_brief
@@ -295,7 +310,11 @@ class ResearchRuns(IntelligenceStore):
                     error = "collection_still_pending"
             else:
                 report, revision = research_analysis.analyze(
-                    self, company_id, brief, confirmed=snapshot
+                    self,
+                    company_id,
+                    brief,
+                    confirmed=snapshot,
+                    expected_policy=row.decision_policy,
                 )
                 review = research_analysis.saved_review(report, now)
                 following = "ready"
@@ -308,6 +327,11 @@ class ResearchRuns(IntelligenceStore):
             LOGGER.error("Research phase %s failed (%s)", phase, type(exc).__name__)
             following, error = "failed", "research_phase_failed"
         with self.sessions.begin() as session:
+            try:
+                policy = self.config.policy(session, scope)
+                require_current_policy(row, policy)
+            except MarketingError as exc:
+                following, error, sources = "failed", exc.code, None
             row = session.get(ResearchRunRow, run_id, with_for_update=True)
             if not row or row.claim != ticket:
                 return
@@ -336,7 +360,8 @@ class ResearchRuns(IntelligenceStore):
             raise MarketingError(
                 409, "research_pending", "This research run has no finished report yet"
             )
-        require_current_policy(row, self.config.policy(Scope("partner", company_id)))
+        scope = Scope("partner", company_id)
+        require_current_policy(row, self.config.policy(session, scope, lock=False))
         snapshot = read_snapshot(row)
         brief = (
             snapshot.proposal.effective_brief
@@ -344,7 +369,11 @@ class ResearchRuns(IntelligenceStore):
             else BusinessBrief.model_validate(row.brief)
         )
         result, revision = research_analysis.analyze(
-            self, company_id, brief, confirmed=snapshot
+            self,
+            company_id,
+            brief,
+            confirmed=snapshot,
+            expected_policy=row.decision_policy,
         )
         if row.revision != revision:
             raise MarketingError(
@@ -352,6 +381,7 @@ class ResearchRuns(IntelligenceStore):
                 "research_evidence_changed",
                 "Source evidence changed. Refresh this research to review current findings.",
             )
+        require_current_policy(row, self.config.policy(session, scope))
         session.refresh(row)
         if row.state != "ready" or row.revision != revision:
             raise MarketingError(

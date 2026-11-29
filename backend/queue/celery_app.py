@@ -4,7 +4,9 @@ import logging
 from uuid import UUID, uuid4
 
 from celery import Celery, signals
+from celery.worker.control import inspect_command
 
+from backend.marketing.store import ResearchSettings, acquisition_blocker
 from backend.persistence.database import settings
 
 QUEUE = "collection"
@@ -62,3 +64,14 @@ def worker_instance_id() -> UUID:
 def _log_worker_identity(sender, **kwargs) -> None:
     if sender.app is app:
         LOGGER.info("Collection Worker instance ID: %s", worker_instance_id())
+
+
+@inspect_command()
+def acquisition_status(state):
+    """Return only the worker's local operation switches and credential presence."""
+    config = ResearchSettings.load()
+    return {
+        "credential_present": bool((settings().get("YOUTUBE_API_KEY") or "").strip()),
+        "discovery": acquisition_blocker(config, "discovery"),
+        "refresh": acquisition_blocker(config, "refresh"),
+    }

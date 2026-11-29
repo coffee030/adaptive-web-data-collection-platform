@@ -1,6 +1,7 @@
 """Grant-checked ingestion and read snapshots for campaign intelligence."""
 
 import json
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -51,49 +52,88 @@ class Config:
     public_demo_directory: bool = False
     commercial_policies: tuple[tuple[str, DecisionPolicy], ...] = ()
     controlled_fixtures: bool = False
+    invalid_policy_companies: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls):
         config = settings()
         path = config.get("MARKETING_MODEL_DIR")
         bindings = {}
+        invalid = set()
         for entry in (config.get("MARKETING_COMMERCIAL_POLICIES") or "").split(","):
             if not entry.strip():
                 continue
             company, sep, policy = entry.strip().partition("=")
+            try:
+                company = TypeAdapter(Ref).validate_python(company)
+            except ValidationError:
+                continue
             if not sep or company in bindings or policy not in POLICIES:
-                raise ValueError("Invalid commercial policy binding")
-            bindings[TypeAdapter(Ref).validate_python(company)] = policy
+                invalid.add(company)
+                continue
+            bindings[company] = policy
         return cls(
             model_dir=Path(path) if path else None,
             demo_enabled=config.get("MARKETING_DEMO_ENABLED") == "1",
             workspace=config.get("MARKETING_PARTNER_WORKSPACE") or "",
             public_demo_directory=config.get("MARKETING_PUBLIC_DEMO_DIRECTORY") == "1",
             commercial_policies=tuple(bindings.items()),
+            invalid_policy_companies=frozenset(invalid),
         )
 
-    def policy(self, scope: Scope) -> DecisionPolicy | None:
+    def configured_policy(self, scope: Scope) -> DecisionPolicy | None:
         return (
             dict(self.commercial_policies).get(scope.workspace)
             if scope.mode == "partner"
             else None
         )
 
-    def allows(self, scope: Scope, grant: Grant) -> bool:
+    def policy_is_legacy_candidate(self, company: str) -> bool:
+        return (
+            company not in self.invalid_policy_companies
+            and self.configured_policy(Scope("partner", company)) is None
+        )
+
+    def policy(
+        self, session, scope: Scope, *, lock: bool = True
+    ) -> DecisionPolicy | None:
+        if scope.mode != "partner":
+            return None
+        # Policy assignment takes FOR UPDATE. KEY SHARE allows research request
+        # serialization (NO KEY UPDATE) without blocking its separate catalog reads.
+        query = select(CompanyRow.commercial_policy).where(
+            CompanyRow.id == scope.workspace
+        )
+        bound = session.scalar(
+            query.with_for_update(read=True, key_share=True) if lock else query
+        )
+        configured = self.configured_policy(scope)
+        if (
+            scope.workspace in self.invalid_policy_companies
+            or bound == "review-required"
+            or configured != bound
+        ):
+            raise MarketingError(
+                409,
+                "commercial_policy_unavailable",
+                "The operator must resolve this workspace's commercial policy configuration",
+            )
+        return configured
+
+    def allows(self, scope: Scope, grant: Grant, policy: DecisionPolicy | None) -> bool:
         reviewed = grant.reviewed_purposes
         return grant.allows(scope.mode, fixture=self.controlled_fixtures) and (
             reviewed is None
-            or (
-                reviewed.company_id == scope.workspace
-                and self.policy(scope) is not None
-            )
+            or (reviewed.company_id == scope.workspace and policy is not None)
         )
 
-    def allows_vectors(self, scope: Scope, grant: Grant) -> bool:
+    def allows_vectors(
+        self, scope: Scope, grant: Grant, policy: DecisionPolicy | None
+    ) -> bool:
         return (
             grant.reviewed_purposes is None
-            and self.policy(scope) is None
-            and self.allows(scope, grant)
+            and policy is None
+            and self.allows(scope, grant, policy)
         )
 
 
@@ -137,6 +177,7 @@ class DatasetStatus(BaseModel):
     dataset_id: str
     state: str
     record_count: int
+    record_counts: dict[str, int]
     imported_at: datetime
     expires_at: datetime | None
     refresh_error: str | None
@@ -172,10 +213,12 @@ def drop_payload(row: DatasetRow, state: str) -> None:
 
 def dataset_view(row: DatasetRow, now: datetime) -> DatasetStatus:
     expired = row.expires_at is not None and row.expires_at <= now
+    records = row.payload["records"] if row.payload and not expired else []
     return DatasetStatus(
         dataset_id=row.dataset_id,
         state="expired" if expired else row.state,
-        record_count=len(row.payload["records"]) if row.payload and not expired else 0,
+        record_count=len(records),
+        record_counts=dict(Counter(record["kind"] for record in records)),
         imported_at=row.imported_at,
         expires_at=row.expires_at,
         refresh_error=None if expired else row.refresh_error,
@@ -285,12 +328,6 @@ class IntelligenceStore:
         expected_imported_at: datetime | None = None,
         create_only: bool = False,
     ) -> DatasetStatus:
-        if not self.config.allows(scope, body.grant):
-            raise MarketingError(
-                403,
-                "grant_restricted",
-                "Dataset grant or company does not support the reviewed workspace purposes",
-            )
         payload = body.model_dump(mode="json")
         if not body.grant.company_plan_export:
             payload["grant"].pop("company_plan_export", None)
@@ -301,12 +338,12 @@ class IntelligenceStore:
         with self.sessions.begin() as session:
             lock_scope(session, scope)
             now = database_now(session)
-            if (
-                body.grant.reviewed_purposes
-                and session.get(CompanyRow, scope.workspace) is None
-            ):
+            policy = self.config.policy(session, scope)
+            if not self.config.allows(scope, body.grant, policy):
                 raise MarketingError(
-                    403, "grant_restricted", "Reviewed intake requires a named company"
+                    403,
+                    "grant_restricted",
+                    "Dataset grant or company does not support the reviewed workspace purposes",
                 )
             if body.grant.expires_at <= now:
                 raise MarketingError(409, "grant_expired", "Dataset grant has expired")
@@ -354,10 +391,7 @@ class IntelligenceStore:
                     )
                     or (
                         not self.config.controlled_fixtures
-                        and (
-                            expected_imported_at is None
-                            or self.config.policy(scope) is not None
-                        )
+                        and (expected_imported_at is None or policy is not None)
                     )
                 )
             ):
@@ -387,7 +421,7 @@ class IntelligenceStore:
                 if isinstance(item, Content)
             }
             preceding_grams = row.grams or {}
-            vector_allowed = self.config.allows_vectors(scope, body.grant)
+            vector_allowed = self.config.allows_vectors(scope, body.grant, policy)
             previous = (
                 (row.vectors or {})
                 if vector_allowed and row.model_version == INDEX_VERSION
@@ -444,19 +478,20 @@ class IntelligenceStore:
     def snapshot(self, scope: Scope) -> Snapshot:
         with self.sessions() as session:
             now = database_now(session)
+            policy = self.config.policy(session, scope)
             datasets = []
             revisions = []
             for row in session.scalars(
                 active(scope, now).order_by(DatasetRow.dataset_id)
             ):
                 grant = Grant.model_validate(row.payload["grant"])
-                if not self.config.allows(scope, grant):
+                if not self.config.allows(scope, grant, policy):
                     continue
                 body = ImportDataset.model_validate(row.payload)
                 vectors = (
                     row.vectors
                     if row.model_version == INDEX_VERSION
-                    and self.config.allows_vectors(scope, grant)
+                    and self.config.allows_vectors(scope, grant, policy)
                     else {}
                 )
                 datasets.append(
@@ -469,10 +504,10 @@ class IntelligenceStore:
                 now,
                 datasets,
                 sha256("\n".join(revisions).encode()).hexdigest(),
-                self.config.policy(scope),
+                policy,
             )
 
-    def authorized_revisions(self, session, scope: Scope, now: datetime):
+    def authorized_revisions(self, session, scope: Scope, now: datetime, policy):
         query = active(scope, now).with_only_columns(
             DatasetRow.dataset_id,
             DatasetRow.digest,
@@ -482,35 +517,50 @@ class IntelligenceStore:
         )
         for row in session.execute(query.order_by(DatasetRow.dataset_id)):
             grant = Grant.model_validate(row.grant)
-            if self.config.allows(scope, grant):
+            if self.config.allows(scope, grant, policy):
                 yield row, grant
 
-    def processing_status(self, scope: Scope) -> tuple[str, set[str], int, int]:
+    def processing_status(
+        self, scope: Scope
+    ) -> tuple[str, set[str], int, int, DecisionPolicy | None]:
         with self.sessions() as session:
+            policy = self.config.policy(session, scope)
             rows = list(
-                self.authorized_revisions(session, scope, database_now(session))
+                self.authorized_revisions(session, scope, database_now(session), policy)
             )
-            signature = "\n".join(f"{row.dataset_id}:{row.digest}" for row, _ in rows)
             return (
-                sha256(signature.encode()).hexdigest(),
+                sha256(
+                    "\n".join(
+                        f"{row.dataset_id}:{row.digest}" for row, _ in rows
+                    ).encode()
+                ).hexdigest(),
                 {row.state for row, _ in rows},
                 len(rows),
                 sum(
                     row.state == "ready"
                     and row.model_version == INDEX_VERSION
-                    and self.config.allows_vectors(scope, grant)
+                    and self.config.allows_vectors(scope, grant, policy)
                     for row, grant in rows
                 ),
+                policy,
             )
 
-    def assert_current(self, scope: Scope, revision: str) -> None:
+    def assert_current(
+        self, scope: Scope, revision: str, policy: DecisionPolicy | None
+    ) -> None:
         with self.sessions() as session:
             now = database_now(session)
-            current = "\n".join(
+            current_policy = self.config.policy(session, scope)
+            current = (
                 f"{row.dataset_id}:{row.digest}"
-                for row, _ in self.authorized_revisions(session, scope, now)
+                for row, _ in self.authorized_revisions(
+                    session, scope, now, current_policy
+                )
             )
-            if sha256(current.encode()).hexdigest() != revision:
+            if (
+                current_policy != policy
+                or sha256("\n".join(current).encode()).hexdigest() != revision
+            ):
                 raise MarketingError(
                     409,
                     "catalog_changed",

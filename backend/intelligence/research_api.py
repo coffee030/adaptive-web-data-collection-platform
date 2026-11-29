@@ -15,7 +15,6 @@ from .research_preparation_contracts import (
     ResearchPreview,
 )
 from .research_runs import ResearchRuns, change, owned, receipt, start
-from .store import Scope
 
 
 router = APIRouter(
@@ -37,8 +36,7 @@ def submit_research(
     session: Database,
     request: Request,
 ):
-    policy = request.app.state.intelligence.config.policy(Scope("partner", user.id))
-    return start(session, user.id, body, decision_policy=policy)
+    return start(session, user.id, body, config=request.app.state.intelligence.config)
 
 
 @router.get("")
@@ -78,5 +76,6 @@ def cancel_research(run_id: UUID, user: User, session: Database):
 
 @router.post("/{run_id}/resume")
 def resume_research(run_id: UUID, user: User, session: Database, request: Request):
-    policy = request.app.state.intelligence.config.policy(Scope("partner", user.id))
-    return change(session, user.id, run_id, "resume", decision_policy=policy)
+    return change(
+        session, user.id, run_id, "resume", config=request.app.state.intelligence.config
+    )

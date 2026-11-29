@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -11,6 +13,7 @@ from test_company_research import advance
 from test_company_workspaces import BASE, DATA, DRAFT
 from test_confirmed_research import migrate
 from test_intelligence import CUSTOMER_TOKEN, OP, OPERATOR_TOKEN, WORKSPACE
+from test_process_restart import child_environment
 
 from backend.api.app import create_app
 from backend.intelligence.catalog import Catalog
@@ -18,10 +21,14 @@ from backend.intelligence.contracts import ORIGINS, Campaign, ImportDataset
 from backend.intelligence.indexing import Indexing
 from backend.intelligence.models import DatasetRow
 from backend.intelligence.recommend import recommend
+from backend.intelligence.refresh import refresh_partner_files
 from backend.intelligence.research_preparation import prepare
 from backend.intelligence.research_runs import ResearchRuns, owned, start
 from backend.intelligence.store import Config, Dataset, Scope, Snapshot
+from backend.marketing import acquisition
+from backend.marketing.company_models import CompanyRow
 from backend.marketing.store import MarketingError
+from backend.queue.acquisition_health import policy_fingerprint
 from backend.tests.test_research_preparation import confirmed_request, preparation
 
 PURPOSES = {
@@ -325,8 +332,17 @@ def pilot(pg_engine, sessions, monkeypatch, tmp_path):
         )
 
 
+def assign_policy(client, company=WORKSPACE, expected=None, policy="dining-v1"):
+    return client.put(
+        BASE + f"/registry/{company}/commercial-policy",
+        headers=OP,
+        json={"expected": expected, "policy": policy},
+    )
+
+
 def test_strict_api_research_export_withdrawal_and_company_boundary(pilot, sessions):
     client, store, scope = pilot
+    assert assign_policy(client).status_code == 200
     sources = DATA + "/operator/partner/datasets/"
     destination = {"company": scope.workspace}
     for creator in ("a", "b", "lead"):
@@ -389,6 +405,18 @@ def test_strict_api_research_export_withdrawal_and_company_boundary(pilot, sessi
     assert (
         exported.status_code == 200 and "Confirmed creator spend (HKD)" in exported.text
     )
+    original_config = store.config
+    client.app.state.intelligence.config = Config(
+        commercial_policies=((WORKSPACE, "skincare-v1"),)
+    )
+    try:
+        denied = client.get(
+            uri + "/export", params={"version": 1, "allocation": receipt}
+        )
+        assert denied.status_code == 409
+        assert denied.json()["error"]["code"] == "commercial_policy_unavailable"
+    finally:
+        client.app.state.intelligence.config = original_config
 
     runs = BASE + "/research-runs"
     body = {
@@ -418,7 +446,7 @@ def test_strict_api_research_export_withdrawal_and_company_boundary(pilot, sessi
     unbound = ResearchRuns(sessions, Config())
     with sessions() as session, pytest.raises(MarketingError) as changed:
         unbound.results(session, scope.workspace, run_id)
-    assert changed.value.code == "research_policy_changed"
+    assert changed.value.code == "commercial_policy_unavailable"
     with sessions.begin() as session:
         session.execute(
             update(DatasetRow)
@@ -443,6 +471,20 @@ def test_strict_api_research_export_withdrawal_and_company_boundary(pilot, sessi
 def test_intake_refresh_and_index_permissions(pilot, sessions, monkeypatch):
     client, store, scope = pilot
     content = evidence_bundle("a")["content"]
+    seed = Indexing(
+        sessions,
+        Config(
+            workspace=WORKSPACE, model_dir=Path("fixture"), controlled_fixtures=True
+        ),
+    )
+    old = seed.ingest(
+        scope,
+        "legacy-content",
+        dataset(evidence_bundle("legacy")["content"], purposes=None),
+    )
+    tickets = []
+    assert seed.dispatch(lambda *args: tickets.append(args))
+    assert assign_policy(client).status_code == 200
     path = DATA + "/operator/partner/datasets/content"
     destination = {"company": scope.workspace}
     for purpose in (
@@ -478,33 +520,26 @@ def test_intake_refresh_and_index_permissions(pilot, sessions, monkeypatch):
         json=dataset(content, synthetic=True).model_dump(mode="json"),
     )
     assert response.status_code == 403
-    assert store.dataset_ids(scope, None) == []
+    assert store.dataset_ids(scope, None) == ["legacy-content"]
     unsafe = dict(
         content, source_url="https://example.invalid/proof?access_token=fixture-only"
     )
     with pytest.raises(MarketingError, match="opaque reference"):
         store.ingest(scope, "content", dataset(unsafe))
-    seed = Indexing(
-        sessions,
-        Config(
-            workspace=WORKSPACE, model_dir=Path("fixture"), controlled_fixtures=True
-        ),
+    new = store.ingest(
+        scope, "legacy-content", dataset(evidence_bundle("legacy")["content"])
     )
-    old = seed.ingest(scope, "content", dataset(content, purposes=None))
-    tickets = []
-    assert seed.dispatch(lambda *args: tickets.append(args))
-    new = store.ingest(scope, "content", dataset(content))
     assert new.state == "ready"
     with pytest.raises(MarketingError, match="review"):
-        store.ingest(scope, "content", dataset(content, purposes=None))
+        store.ingest(scope, "legacy-content", dataset(content, purposes=None))
     with pytest.raises(MarketingError, match="review"):
         store.ingest(
             scope,
-            "content",
+            "legacy-content",
             dataset(content, export=False),
             expected_imported_at=old.imported_at,
         )
-    assert store.status(scope, "content").imported_at == new.imported_at
+    assert store.status(scope, "legacy-content").imported_at == new.imported_at
 
     def unauthorized(*args):
         pytest.fail("The indexing path attempted unauthorized embedding")
@@ -530,7 +565,9 @@ def test_intake_refresh_and_index_permissions(pilot, sessions, monkeypatch):
     snapshot = with_model.snapshot(scope)
     assert snapshot.datasets[0].vectors == {}
     assert snapshot.datasets[0].body.grant.company_plan_export
-    assert seed.snapshot(scope).datasets == []
+    with pytest.raises(MarketingError) as blocked:
+        seed.snapshot(scope)
+    assert blocked.value.code == "commercial_policy_unavailable"
     assert not with_model.dispatch(unauthorized)
     with sessions.begin() as session:
         session.execute(update(DatasetRow).values(expires_at=NOW - timedelta(days=2)))
@@ -543,7 +580,7 @@ def test_intake_refresh_and_index_permissions(pilot, sessions, monkeypatch):
 def test_running_legacy_embedding_cannot_commit_after_reauthorization(
     pilot, sessions, monkeypatch
 ):
-    _, reviewed, scope = pilot
+    client, reviewed, scope = pilot
     legacy = Indexing(
         sessions,
         Config(
@@ -558,6 +595,7 @@ def test_running_legacy_embedding_cannot_commit_after_reauthorization(
     assert legacy.dispatch(lambda *args: tickets.append(args))
 
     def replace_during_inference(_, texts):
+        assert assign_policy(client).status_code == 200
         reviewed.ingest(scope, "content", dataset(content))
         assert texts == [content["text"]]
         return [[1.0]]
@@ -604,11 +642,273 @@ def test_0034_upgrade_preserves_frozen_payload_and_persists_new_policy(
         old = owned(session, "one", old_id)
         assert old.decision_policy is None and old.confirmed_criteria == frozen
         assert old.revision == "a" * 64
-        bound = start(session, "one", request, decision_policy="dining-v1")
+        session.get(CompanyRow, "one").commercial_policy = "dining-v1"
+        session.flush()
+        cfg = Config(commercial_policies=(("one", "dining-v1"),))
+        bound = start(session, "one", request, config=cfg)
         assert bound["decision_policy"] == "dining-v1"
         persisted = owned(session, "one", bound["id"])
         assert persisted.decision_policy == "dining-v1"
         assert "decision_policy" not in persisted.confirmed_criteria
-        assert start(session, "one", request, decision_policy="skincare-v1") == bound
-    with pytest.raises(DBAPIError, match="policy-bound runs"):
+        assert (
+            start(
+                session,
+                "one",
+                request,
+                config=Config(commercial_policies=(("one", "skincare-v1"),)),
+            )
+            == bound
+        )
+    with pytest.raises(DBAPIError, match="protected company policy bindings"):
         migrate(pg_engine, "0034", downgrade=True)
+
+
+def test_persisted_policy_cannot_downgrade_on_api_or_worker_restart(
+    pilot, sessions, pg_engine, tmp_path, monkeypatch
+):
+    client, store, scope = pilot
+    uri = BASE + f"/registry/{WORKSPACE}/commercial-policy"
+    assert (
+        client.put(uri, json={"expected": None, "policy": "dining-v1"}).status_code
+        == 403
+    )
+    assert client.get(uri).status_code == 403
+    assert client.get(uri, headers=OP).json() == {"policy": None}
+    assert assign_policy(client, "different-company").status_code == 404
+    assert assign_policy(client).status_code == 200
+    assert assign_policy(client).status_code == 200
+    assert client.get(uri, headers=OP).json() == {"policy": "dining-v1"}
+    assert assign_policy(client, expected=None, policy="skincare-v1").status_code == 409
+    assert (
+        client.put(
+            uri, headers=OP, json={"expected": "dining-v1", "policy": None}
+        ).status_code
+        == 422
+    )
+
+    proposal = prepare(scope.workspace, preparation())
+    request = confirmed_request(proposal).model_dump(mode="json")
+    runs = BASE + "/research-runs"
+    accepted = client.post(runs, json=request)
+    assert accepted.status_code == 200, accepted.text
+    original = accepted.json()
+    path = runs + "/" + original["id"]
+
+    strict = ResearchRuns(sessions, store.config)
+    messages = []
+    assert strict.dispatch(lambda *args: messages.append(args))
+    wrong = ResearchRuns(
+        sessions, Config(commercial_policies=((WORKSPACE, "skincare-v1"),))
+    )
+    monkeypatch.setattr(
+        "backend.intelligence.research_analysis.source_states",
+        lambda *_: pytest.fail("Invalid worker accessed evidence"),
+    )
+    wrong.execute(*messages[0])
+    failed = client.get(path).json()
+    assert failed["error"] == "commercial_policy_unavailable"
+    assert failed["confirmed_criteria"] == original["confirmed_criteria"]
+
+    monkeypatch.delenv("MARKETING_COMMERCIAL_POLICIES")
+    with TestClient(
+        create_app(engine=pg_engine, evidence_root=tmp_path),
+        base_url="http://localhost",
+    ) as restarted:
+        login = restarted.post(
+            BASE + "/session",
+            json={"username": "pilot-member", "password": "controlled-member-password"},
+        )
+        assert login.status_code == 200
+        assert restarted.get(path).json() == failed
+        assert restarted.post(runs, json=request).json() == failed
+        for response in (
+            restarted.post(runs, json={**request, "request_key": str(uuid4())}),
+            restarted.post(path + "/resume"),
+            restarted.post(DATA + "/partner/campaign-briefs", json=DINING),
+        ):
+            assert response.status_code == 409
+            assert response.json()["error"]["code"] == "commercial_policy_unavailable"
+        other = restarted.post(
+            BASE + "/registry",
+            headers=OP,
+            json={
+                "username": "legacy-member",
+                "password": "controlled-member-password",
+                "name": "Separate legacy company",
+            },
+        ).json()
+        assert (
+            restarted.post(
+                BASE + "/session",
+                json={
+                    "username": "legacy-member",
+                    "password": "controlled-member-password",
+                },
+            ).status_code
+            == 200
+        )
+        assert restarted.get(path).status_code == 404
+        assert (
+            restarted.post(DATA + "/partner/campaign-briefs", json=DINING).status_code
+            == 200
+        )
+        assert other["id"] != scope.workspace
+
+    resumed = client.post(path + "/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["confirmed_criteria"] == original["confirmed_criteria"]
+    assert wrong.dispatch(
+        lambda *_: pytest.fail("Misconfigured dispatcher published a protected run")
+    )
+    assert client.get(path).json()["error"] == "commercial_policy_unavailable"
+    assert (
+        assign_policy(client, expected="dining-v1", policy="skincare-v1").status_code
+        == 200
+    )
+    assert client.get(path).json()["decision_policy"] == "dining-v1"
+
+
+@pytest.mark.parametrize("pg_engine", ["0035"], indirect=True)
+def test_0035_upgrade_flags_prior_commercial_use_for_explicit_review(
+    pg_engine, sessions
+):
+    with pg_engine.begin() as connection:
+        connection.execute(
+            text("""
+            INSERT INTO marketing_companies (id, name) VALUES
+                ('one', 'Prior strict activity'), ('two', 'Prior unbound company')
+        """)
+        )
+        connection.execute(
+            text("""
+            INSERT INTO company_research_runs
+                (id, company_id, request_key, brief, state, created_at, updated_at,
+                 due_at, attempts, sources, decision_policy)
+            VALUES (:id, 'one', :key, '{}', 'ready', now(), now(), now(), 0, '[]', 'dining-v1')
+        """),
+            {"id": uuid4(), "key": uuid4()},
+        )
+    migrate(pg_engine, "head")
+    with sessions() as session:
+        assert session.get(CompanyRow, "one").commercial_policy == "review-required"
+        assert session.get(CompanyRow, "two").commercial_policy is None
+        for config in (Config(), Config(commercial_policies=(("one", "dining-v1"),))):
+            with pytest.raises(MarketingError) as blocked:
+                config.policy(session, Scope("partner", "one"))
+            assert blocked.value.code == "commercial_policy_unavailable"
+            assert config.policy(session, Scope("partner", "two")) is None
+
+
+def test_reviewed_atomic_inbox_updates_only_current_authorized_receipt(
+    pilot, pg_url, pg_schema, tmp_path
+):
+    client, store, scope = pilot
+    assert assign_policy(client).status_code == 200
+    base = DATA + "/operator/partner/datasets/"
+    query = {"company": scope.workspace}
+    dataset_id = "controlled-profile"
+    row = evidence_bundle("refresh")["profile"]
+    payload = dataset(row).model_dump(mode="json")
+    response = client.put(base + dataset_id, params=query, headers=OP, json=payload)
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    assert receipt["record_counts"] == {"profile": 1}
+    page = client.get(DATA + "/partner/creators/refresh")
+    assert page.status_code == 200
+    assert (
+        client.put(base + dataset_id, params=query, headers=OP, json=payload).json()
+        == receipt
+    )
+
+    inbox = tmp_path / "inbox"
+    destination = inbox / scope.workspace
+    destination.mkdir(parents=True)
+    filename = destination / (dataset_id + ".json")
+
+    def drop(expected, dataset_body):
+        pending = filename.with_suffix(".tmp")
+        pending.write_text(
+            json.dumps({"expected_imported_at": expected, "dataset": dataset_body}),
+            encoding="utf-8",
+        )
+        pending.replace(filename)
+
+    payload["records"][0]["name"] = "Changed controlled profile"
+    drop(receipt["imported_at"], payload)
+    subprocess.run(
+        [sys.executable, "-m", "backend.queue.dispatcher", "--once"],
+        env=child_environment(pg_url, pg_schema, tmp_path)
+        | {
+            "MARKETING_PARTNER_REFRESH_DIR": str(inbox),
+            "MARKETING_PARTNER_WORKSPACE": scope.workspace,
+            "MARKETING_COMMERCIAL_POLICIES": f"{scope.workspace}=dining-v1",
+            "MARKETING_YOUTUBE_RESEARCH": "0",
+            "MARKETING_YOUTUBE_APPROVED_OPERATIONS": "",
+        },
+        timeout=30,
+        check=True,
+    )
+    updated = client.get(base + dataset_id, params=query, headers=OP).json()
+    assert updated["imported_at"] != receipt["imported_at"]
+    assert updated["record_counts"] == {"profile": 1}
+    assert (
+        "Changed controlled profile"
+        in client.get(DATA + "/partner/creators/refresh").text
+    )
+    refresh_partner_files(store, inbox)
+    assert client.get(base + dataset_id, params=query, headers=OP).json() == updated
+
+    payload["records"][0]["name"] = "Stale controlled profile"
+    drop(receipt["imported_at"], payload)
+    refresh_partner_files(store, inbox)
+    assert store.status(scope, dataset_id).refresh_error == "refresh_conflict"
+    payload["grant"]["authorization_ref"] = "changed-grant"
+    drop(updated["imported_at"], payload)
+    refresh_partner_files(store, inbox)
+    assert store.status(scope, dataset_id).refresh_error == "refresh_grant_changed"
+    unchanged = client.get(base + dataset_id, params=query, headers=OP).json()
+    assert unchanged["imported_at"] == updated["imported_at"]
+    assert unchanged["record_count"] == 1
+    assert (
+        "Changed controlled profile"
+        in client.get(DATA + "/partner/creators/refresh").text
+    )
+    assert client.delete(base + dataset_id, params=query, headers=OP).status_code == 204
+    assert (
+        client.get(base + dataset_id, params=query, headers=OP).json()["record_counts"]
+        == {}
+    )
+    assert client.get(DATA + "/partner/creators/refresh").status_code == 404
+
+
+def test_intake_readiness_requires_binding_and_refresh_dispatcher_agreement(
+    pilot, monkeypatch
+):
+    client, _, scope = pilot
+    uri = "/api/v1/marketing/operator/acquisition-readiness"
+    params = {"company": scope.workspace, "operation": "m2-intake"}
+    assert (
+        "commercial_policy_unavailable"
+        in client.get(uri, params=params, headers=OP).json()["blockers"]
+    )
+    assert assign_policy(client).status_code == 200
+    assert client.get(uri, params=params, headers=OP).json()["status"] == "ready"
+    missing = client.get(
+        uri, params={**params, "company": "unknown-company"}, headers=OP
+    ).json()
+    assert missing["blockers"] == ["partner_company_unavailable"]
+
+    dispatcher = {"partner_refresh": True, "policies": []}
+
+    def local_transport(checks, **options):
+        assert options == {"needs_dispatcher": True, "needs_worker": False}
+        checks.update(queue="available", dispatcher="available")
+        return dispatcher, []
+
+    monkeypatch.setattr(acquisition, "_transport", local_transport)
+    params["operation"] = "m2-refresh"
+    assert client.get(uri, params=params, headers=OP).json()["blockers"] == [
+        "commercial_policy_unavailable"
+    ]
+    dispatcher["policies"] = [policy_fingerprint(scope.workspace, "dining-v1")]
+    assert client.get(uri, params=params, headers=OP).json()["status"] == "ready"
