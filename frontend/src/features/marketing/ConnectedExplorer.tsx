@@ -6,7 +6,7 @@ import { useResource } from '../../lib/useResource';
 import { Overlay } from './components';
 import { IntelligenceError, Pending, QuoteEvidence, RefreshOnFocus, SurveyEvidence } from './IntelligenceEvidence';
 import { CampaignReadiness, CreatorRecord, PerformanceContext } from './CreatorIntelligenceProfile';
-import { catalog, compareCreators, creatorDetail, processing, visibleFor, isFresh, date, languageOptions, platformOptions, type CreatorDetail,
+import { catalog, compareCreators, creatorDetail, visibleFor, isFresh, date, languageOptions, platformOptions, type CreatorDetail,
   type CreatorSummary, type DataMode, type MatchBasis, type Platform } from './intelligence';
 import { useMarketing } from './workspace';
 
@@ -14,25 +14,6 @@ const matchLabels: Record<MatchBasis, string> = {
   name: 'Creator name', description: 'Profile description', post_text: 'Historical post text',
   reviewed_topic: 'Reviewed topic evidence', related_content: 'Related historical content',
 };
-
-function WorkspaceProcessing({ mode }: { mode: DataMode }) {
-  const load = useCallback((signal: AbortSignal) => processing(mode, signal), [mode]);
-  const { result, retry } = useResource(load, useCatalogRevision());
-  const preparing = result.state === 'ready' && result.data.state === 'preparing';
-  useEffect(() => {
-    if (!preparing) return;
-    const timer = setTimeout(retry, 3000);
-    return () => clearTimeout(timer);
-  }, [preparing, retry]);
-  if (result.state === 'loading') return <p role="status" className="hl-note">Checking research coverage…</p>;
-  if (result.state === 'error') return <p className="hl-note">Search coverage unavailable. <button type="button" onClick={retry}>Refresh coverage</button></p>;
-  const { data } = result;
-  return <p role="status" className="hl-note">{data.state === 'preparing'
-    ? 'Updating creator research. Text search is available.'
-    : data.state === 'fallback' ? 'Text search is available.'
-    : data.state === 'empty' ? 'No approved creator data is available yet.'
-    : 'Creator research is ready.'}</p>;
-}
 
 function Coverage({ creator }: { creator: CreatorSummary }) {
   return <span className="hl-note">{creator.pricing === 'available' ? 'Current quote available' : 'Quote unavailable'} ·
@@ -199,7 +180,7 @@ export function ConnectedExplorer({ mode }: { mode: DataMode }) {
         <option value="">Any review status</option><option value="true">Verified account</option><option value="false">Verification unavailable</option></select></label>
       <label>Sort<select value={params.get('sort') ?? ''} onChange={event => change('sort',event.target.value)}><option value="">{query ? 'Best evidence match' : 'Default order'}</option><option value="name">Name</option><option value="recent">Latest matching publication</option><option value="posts">Matching content count</option><option value="quote">Firm quote first</option>{platform && <option value="views">Median comparable views</option>}</select></label>
     </div>
-    <div className="hl-actions">
+    <div className="hl-actions hl-evidence-filters">
       {([['comparable','Comparable performance'],['audience','Observed audience evidence'],['firm_quote','Current firm quote']] as const).map(([key, label]) =>
         <label className="hl-check" key={key}><input type="checkbox" checked={params.get(key) === 'true'}
           onChange={event => change(key, event.target.checked ? 'true' : '')} />{label}</label>)}
@@ -219,7 +200,7 @@ export function ConnectedExplorer({ mode }: { mode: DataMode }) {
             <th scope="col">Creator</th><th scope="col">Evidence coverage</th><th scope="col">Shortlist</th></tr></thead>
             <tbody>{rows.map(row => <tr key={row.profile.data.creator_id}><th scope="row"><button type="button" className="hl-text-button"
               id={'profile-trigger-' + row.profile.data.creator_id} onClick={() => change('creator',row.profile.data.creator_id)}>{row.profile.data.name}</button>{query && row.match_basis && <small className="hl-result-excerpt">{matchLabels[row.match_basis]}</small>}{row.preview && visibleFor(mode,row.preview.evidence) && <span className="hl-result-excerpt">{platformOptions[row.preview.data.platform]} · {date(row.preview.data.published_at)} · {row.preview.data.text}</span>}</th>
-              <td>{row.post_count} matching posts{row.latest_publication && <small className="hl-result-excerpt">Latest {date(row.latest_publication)}</small>}
+              <td>{row.post_count} matching {row.post_count === 1 ? 'post' : 'posts'}{row.latest_publication && <small className="hl-result-excerpt">Latest {date(row.latest_publication)}</small>}
               <small className="hl-result-excerpt">{row.verified_accounts ? 'Verified account' : 'Account review unavailable'} · {row.comparable_posts ? 'Comparable performance' : 'Performance unavailable'}</small>
               <Coverage creator={row} /></td><td>{save(row)}</td></tr>)}</tbody></table></TableRegion>
           : <div className="hl-gallery hl-text-gallery">{rows.map(row => <article key={row.profile.data.creator_id}>
@@ -238,7 +219,6 @@ export function ConnectedExplorer({ mode }: { mode: DataMode }) {
       </div>
       {selected && <div className="hl-inspector-slot" tabIndex={-1} ref={inspector}><RecordInspector mode={mode} id={selected} platform={platform ?? ''} close={closeProfile} /></div>}
     </div>}
-    <WorkspaceProcessing mode={mode}/>
     {data && <div className="hl-short-bar" data-active={draft.shortlist.length > 0 && !selected}><strong>{draft.shortlist.length} shortlisted{draft.shortlist.length > 12 && ' · Keep up to 12 to compare'}</strong><div className="hl-actions">
       <button type="button" disabled={draft.shortlist.length < 2 || draft.shortlist.length > 12} onClick={() => setCompare([...draft.shortlist])}>Compare shortlist</button>
       <Link className="hl-button" to={path('advisor')}>Open Campaign Advisor</Link></div></div>}

@@ -1050,3 +1050,5 @@
 .hl-intelligence-compare :is(th, td) { vertical-align: top; overflow-wrap: anywhere; }
 .hl-intelligence-compare td { min-width: 12rem; max-width: 24rem; }
 .hl-api-inspector { overflow-wrap: anywhere; }
+
+.hl-evidence-filters { gap: .4rem 1rem; }

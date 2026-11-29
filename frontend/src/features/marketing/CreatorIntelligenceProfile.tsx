@@ -15,8 +15,8 @@ export function PerformanceContext({ creator, platform }: { creator: CreatorDeta
   if (!history || !basis?.observations) return <p>Comparable performance unavailable.</p>;
   return <>
     <p className="hl-note">{basis.scope === 'organic' ? 'Verified organic' : 'Legacy traffic scope unverified'}
-      {basis.definition && ' · ' + basis.definition} · {basis.observations} publications
-      {basis.first_publication && basis.last_publication && ' · ' + date(basis.first_publication) + ' to ' + date(basis.last_publication)}
+      {basis.definition && ' · ' + basis.definition} · {basis.observations} {basis.observations === 1 ? 'publication' : 'publications'}
+      {basis.first_publication && basis.last_publication && ' · ' + date(basis.first_publication) + (basis.first_publication !== basis.last_publication ? ' to ' + date(basis.last_publication) : '')}
       {basis.last_observation && ' · Observed through ' + date(basis.last_observation)}</p>
     <HistoricMetrics history={history} />
   </>;
@@ -132,7 +132,7 @@ export function CreatorRecord({ detail, mode, platform }: { detail: CreatorDetai
       </li>)}
     </ul>
     <SourceRef evidence={detail.profile.evidence} />
-    <p className="hl-note">{detail.post_count} available publications{detail.posts[0] && ' · Latest ' + date(detail.posts[0].content.data.published_at)}
+    <p className="hl-note">{detail.post_count} available {detail.post_count === 1 ? 'publication' : 'publications'}{detail.posts[0] && ' · Latest ' + date(detail.posts[0].content.data.published_at)}
       {languages.length > 0 && ' · Recent languages: ' + languages.map(key => languageOptions[key]).join(', ')}
       {topics.length > 0 && ' · Recent topics: ' + topics.join(', ').replaceAll('_', ' ')}</p>
     <div className="hl-actions hl-record-tabs">

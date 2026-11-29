@@ -78,11 +78,12 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.getByLabel('Reviewed topic').selectOption(topic);
     await page.getByLabel('Publication recency').selectOption('90');
     await expect(page.getByRole('button', { name: names.bowl, exact: true })).toBeVisible();
-    await page.screenshot({path: join(evidenceDir, '01-desktop-discovery.png')});
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '01-desktop-discovery.png')});
     await page.getByRole('button', { name: names.bowl, exact: true }).click();
     await expect(profile.getByText('Comparable organic measurement')).toBeVisible();
     await expect(profile.getByText('Observed views 0 · Likes 0 · Comments 0')).toBeVisible();
-    await page.screenshot({path: join(evidenceDir, '02-desktop-profile.png')});
+    await profile.getByText('Comparable organic measurement').scrollIntoViewIfNeeded();
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '02-desktop-profile.png')});
     await profile.getByRole('button', { name: 'Close profile' }).click();
     await expect(page.getByRole('button', { name: names.bowl, exact: true })).toBeFocused();
   });
@@ -94,7 +95,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await expect(comparison.getByText('Comparable performance unavailable.')).toBeVisible();
     await expect(comparison.getByText(/48 opt-in respondents/)).toBeVisible();
     await expect(comparison.getByText(/HK\$9,000/)).toBeVisible();
-    await page.screenshot({path: join(evidenceDir, '03-desktop-comparison.png')});
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '03-desktop-comparison.png')});
     await comparison.getByRole('link', { name: 'Continue to Campaign Advisor' }).click();
     await expect(page).toHaveURL(/\/advisor$/);
     await expect(page.getByRole('heading', { name: 'Start a campaign' })).toBeVisible();
@@ -113,7 +114,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await page.getByText('Record creator-supplied evidence', { exact: true }).click();
     await page.getByLabel('Find a registered creator').fill('cafe');
     await page.getByRole('button', { name: 'Find creators' }).click();
-    await page.getByLabel('Registered creator', { exact: true }).selectOption('cafe');
+    await page.getByRole('combobox', { name: 'Registered creator', exact: true }).selectOption('cafe');
     await expect(page.getByText(/Selected creator.*Synthetic.*Guide/)).toBeVisible();
     const form = page.locator('.first-party-entry form');
     await form.getByLabel('Evidence type').selectOption('content');
@@ -135,7 +136,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     expect((await (await page.request.get(customer + '/cafe')).json()).post_count).toBe(1);
     await form.getByRole('button', { name: 'Register reviewed evidence' }).click();
     await expect(form.getByRole('status')).toContainText('Evidence registered');
-    await page.screenshot({path: join(evidenceDir, '04-operator-intake-receipt.png')});
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '04-operator-intake-receipt.png')});
     await page.goto(directory + '?creator=cafe');
     await expect(profile.getByText('Synthetic follow-up affordable neighbourhood lunch review')).toBeVisible();
   });
@@ -147,7 +148,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await expect(profile.getByText('A current firm quote is unavailable.')).toBeVisible();
     await expect(profile.getByText('Comparable historical performance is unavailable.')).toBeVisible();
     await expect(profile.getByRole('button', { name: 'Remove from shortlist' })).toBeVisible();
-    await page.screenshot({path: join(evidenceDir, '05-mobile-missing-evidence.png')});
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '05-mobile-missing-evidence.png')});
     const request = await page.request.post(base + '/intelligence/partner/campaign-briefs', {data: {
       description: query, objective: 'awareness', budget_minor: 2000000, currency: 'HKD',
       platform: 'youtube', deliverable: 'dedicated_video', market: 'HK', language: 'yue', shortlist: ['cafe'],
@@ -162,7 +163,7 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     await expect(table).toBeVisible();
     expect(await table.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await page.screenshot({path: join(evidenceDir, '06-mobile-comparison.png')});
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '06-mobile-comparison.png')});
     await page.keyboard.press('Escape');
     await expect(comparison).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Compare shortlist' })).toBeFocused();
@@ -203,6 +204,6 @@ test('synthetic company creator journey, guided intake and current-rights withdr
     const { version } = await saved.json();
     const exportAttempt = await page.request.get(base + '/companies/campaigns/' + campaign.id + '/export?version=' + version + '&allocation=' + receipt);
     expect([403, 409]).toContain(exportAttempt.status());
-    await page.screenshot({path: join(evidenceDir, '07-desktop-withdrawn-shortlist.png')});
+    await page.screenshot({animations: 'disabled', path: join(evidenceDir, '07-desktop-withdrawn-shortlist.png')});
   });
 });
