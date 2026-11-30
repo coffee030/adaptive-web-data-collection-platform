@@ -8,7 +8,7 @@ from pydantic import AwareDatetime
 from sqlalchemy import select
 
 from backend.application.jobs import database_now
-from backend.marketing.api import operator_store
+from backend.marketing.api import NonCacheableRoute, operator_store
 from backend.marketing.company_api import Database, User, session_digest
 from backend.marketing.store import MarketingError
 from backend.persistence.models import JobRow
@@ -29,7 +29,7 @@ def disable_caching(response: Response) -> None:
 router = APIRouter(
     prefix="/marketing/companies/agent-research-runs",
     tags=["marketing-agent-research"],
-    dependencies=[Depends(disable_caching)],
+    route_class=NonCacheableRoute,
 )
 
 

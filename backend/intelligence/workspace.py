@@ -8,11 +8,8 @@ from pydantic import HttpUrl, TypeAdapter, ValidationError
 from sqlalchemy import String, cast, literal, select, tuple_, union_all
 
 from backend.application.jobs import database_now
-from backend.core.inputs import InputError
-from backend.core.profiles import ProfileError
 from backend.marketing.company_models import CompanyRow
 from backend.marketing.store import MarketingError
-from backend.persistence.models import JobRow
 
 from .agent_contracts import AgentStart
 from .agent_models import AgentRunRow
@@ -305,8 +302,8 @@ class Workspace:
             )
         return row
 
-    def overview(self, ref: RunRef):
-        now = self.now()
+    def overview(self, ref: RunRef, *, decision=None):
+        self.now()
         row = self.owned(ref)
         status = summary(RunSummaryRow(row, ref.mode))
         related = list(
@@ -342,9 +339,9 @@ class Workspace:
             return view
         try:
             if ref.mode == "standard":
-                self.standard_view(row, view)
+                self.standard_view(row, view, decision=decision)
             else:
-                self.agent_view(row, view, now)
+                self.agent_view(row, view)
         except MarketingError as error:
             if error.code not in RIGHTS_ERRORS:
                 raise
@@ -357,7 +354,7 @@ class Workspace:
         view.run.findings = "restricted"
         view.run.synthetic = None
 
-    def standard_view(self, row, view):
+    def standard_view(self, row, view, *, decision=None):
         from .research_runs import require_current_policy
 
         lock_scope(self.session, self.scope)
@@ -366,7 +363,7 @@ class Workspace:
         snapshot = read_snapshot(row)
         if row.state == "ready":
             result = ResearchRuns(self.store.sessions, self.store.config).results(
-                self.session, self.company, row.id
+                self.session, self.company, row.id, decision=decision
             )
             result.pop("criteria_version", None)
             result.pop("confirmed_criteria", None)
@@ -381,41 +378,16 @@ class Workspace:
             ]
         self.show_brief(view, row, snapshot)
 
-    def agent_view(self, row, view, now):
-        lock_scope(self.session, self.scope)
-        if self.agent.guard_rights(
-            self.session, row, self.scope, now, pin_revision=False
-        ):
-            self.restrict(view)
-            return
-        snapshot = confirmed(row)
-        op = (
-            self.session.get(AcquisitionOperationRow, row.id)
-            if row.mode == "hybrid"
-            else None
-        )
-        acquisition = publication = None
-        if op is not None:
-            try:
-                grant, _, _ = self.agent.hybrid._current(
-                    self.session, row, op, now, execution=False
-                )
-                job = self.session.get(JobRow, op.job_id)
-                if not self.agent.hybrid._job_matches(job, op, grant):
-                    self.restrict(view)
-                    return
-                publication = self.agent.hybrid.current_publication(
-                    self.session, row, op, now
-                )
-                acquisition = self.agent.hybrid.status(op, job)
-            except (InputError, ProfileError, ValidationError):
-                self.restrict(view)
-                return
-            view.run.synthetic = grant.capability.synthetic
+    def agent_view(self, row, view):
         status = self.agent.status(self.session, row, viewer=self.viewer)
         if status.current_findings == "restricted":
             self.restrict(view)
             return
+        acquisition, publication = status.acquisition, status.publication
+        if acquisition is not None:
+            op = self.session.get(AcquisitionOperationRow, row.id)
+            view.run.synthetic = op.grant["capability"]["synthetic"]
+        snapshot = confirmed(row)
         self.show_brief(view, row, snapshot)
         view.stop_reason = status.stop_reason
         view.catalog_revision = status.catalog_revision

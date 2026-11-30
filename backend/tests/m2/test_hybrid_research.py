@@ -2,6 +2,7 @@
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
@@ -186,11 +187,18 @@ def test_actual_static_hybrid_lifecycle(
             client, runs, sessions, created, lambda run: run["phase"] == "terminal"
         )
         counters = result["acquisition"]
-        assert (
-            result["usage"]["external_requests"]
-            == counters["requests"]
-            == len(requests)
-        )
+        if outcome in {"revoke", "unrelated_revision"}:
+            assert result["current_findings"] == "restricted"
+            assert counters is None and result["proposal"] is None
+            with sessions() as session:
+                op = session.get(AcquisitionOperationRow, UUID(created["id"]))
+                job = session.get(JobRow, op.job_id)
+                assert op.requests == len(requests)
+                assert op.bytes_received <= op.bytes_reserved
+                counters = runs.hybrid.status(op, job).model_dump()
+        assert counters["requests"] == len(requests)
+        if result["current_findings"] != "restricted":
+            assert result["usage"]["external_requests"] == counters["requests"]
         assert (
             counters["bytes_received"]
             <= counters["bytes_reserved"]
@@ -623,3 +631,192 @@ def test_hybrid_audit_history_blocks_unsafe_downgrade(hybrid, pg_engine):
     launch(client, {**submission(client), "mode": "hybrid"})
     with pytest.raises(RuntimeError, match="audit data prevents"):
         migrate(pg_engine, "pr29a_agent_research_01", downgrade=True)
+
+
+@pytest.mark.parametrize("interruption", ["transaction", "revoke", "cancel"])
+def test_publication_boundary_and_duplicate_delivery(
+    hybrid, sessions, monkeypatch, interruption
+):
+    client, runs, _, evidence, executor = hybrid
+    with publisher() as (origin, requests):
+        source_id, profile_id = approved_profile(sessions, evidence, origin)
+        capability = approve(client, source_id, profile_id)
+        requests.clear()
+        created = launch(client, select_scope(client, capability))
+        run_id = UUID(created["id"])
+        target = f"{COMPANY}/research-workspace/hybrid/{run_id}/impact"
+        ready = until(
+            client,
+            runs,
+            sessions,
+            created,
+            lambda value: value["acquisition"] is not None,
+        )
+        job_id = UUID(ready["acquisition"]["job_id"])
+        assert executor.execute(job_id).status == "succeeded"
+        executor.execute(job_id)
+        assert len(requests) == 3
+        advance(runs, sessions, created["id"])
+
+        with sessions() as session:
+            op = session.get(AcquisitionOperationRow, run_id)
+            assert op.state == "publication_pending"
+            assert op.publication is op.workspace_impact is None
+        assert client.get(target).json()["disposition"] == "unavailable"
+        if interruption == "revoke":
+            client.post(
+                f"{OPERATOR_API}/{capability}/revoke", headers=HEADERS
+            ).raise_for_status()
+        elif interruption == "cancel":
+            client.post(f"{AGENTS}/{run_id}/cancel").raise_for_status()
+        else:
+            original = runs.advance_acquisition
+
+            def interrupted(session, row, state, now):
+                original(session, row, state, now)
+                session.flush()
+                op = session.get(AcquisitionOperationRow, run_id)
+                assert op.publication and op.workspace_impact
+                raise RuntimeError(
+                    "controlled fault after publication and impact flush"
+                )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runs, "advance_acquisition", interrupted)
+                with pytest.raises(
+                    RuntimeError, match="controlled fault after publication"
+                ):
+                    advance(runs, sessions, created["id"])
+            with sessions.begin() as session:
+                op = session.get(AcquisitionOperationRow, run_id)
+                row = session.get(AgentRunRow, run_id)
+                assert op.publication is op.workspace_impact is None
+                assert op.state == "publication_pending"
+                assert not any(
+                    item["kind"] == "revision_transition" for item in row.events
+                )
+                stale = row.claim
+                row.due_at = database_now(session) - timedelta(seconds=1)
+            runs.execute(run_id, stale)
+            assert client.get(target).json()["disposition"] == "unavailable"
+        result = until(
+            client, runs, sessions, created, lambda value: value["phase"] == "terminal"
+        )
+        if interruption == "transaction":
+            assert (
+                result["publication"]["commercial_revision"]
+                == ready["catalog_revision"]
+            )
+            impact = client.get(target).json()
+            assert impact["disposition"] == "available"
+            assert impact["receipt_id"] == result["publication"]["id"]
+            assert impact["resulting_track_a"] != impact["prior_track_a"]
+            assert impact["prior_track_b"] == impact["resulting_track_b"]
+            assert (
+                sum(
+                    event["kind"] == "revision_transition" for event in result["events"]
+                )
+                == 1
+            )
+        else:
+            assert result["publication"] is None
+            with sessions() as session:
+                op = session.get(AcquisitionOperationRow, run_id)
+                assert op.publication is op.workspace_impact is None
+        assert len(requests) == 3
+
+
+def test_two_companies_share_one_delegated_slot(hybrid, sessions):
+    client, runs, _, evidence, executor = hybrid
+    started = monotonic()
+    with (
+        publisher() as (origin, requests),
+        TestClient(client.app, base_url="http://localhost") as other,
+    ):
+        other.post(
+            COMPANY + "/session", json={**CREDENTIALS, "username": "other-member"}
+        ).raise_for_status()
+        source_id, profile_id = approved_profile(sessions, evidence, origin)
+        first = approve(client, source_id, profile_id)
+        second = approve(client, source_id, profile_id, company="other")
+        first_body = select_scope(client, first)
+        second_body = select_scope(other, second)
+        requests.clear()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(launch, client, first_body)
+            b = pool.submit(launch, other, second_body)
+            created = a.result(), b.result()
+        for viewer, item, body in zip(
+            (client, other), created, (first_body, second_body), strict=True
+        ):
+            assert (
+                viewer.post(
+                    AGENTS, json={**body, "request_key": str(uuid4())}
+                ).status_code
+                == 409
+            )
+            opposite = created[1] if item == created[0] else created[0]
+            assert viewer.get(f"{AGENTS}/{opposite['id']}").status_code == 404
+        first_id, second_id = (UUID(item["id"]) for item in created)
+
+        def postpone(run_id):
+            with sessions.begin() as session:
+                session.get(AgentRunRow, run_id).due_at = database_now(
+                    session
+                ) + timedelta(minutes=1)
+
+        postpone(second_id)
+        queued = until(
+            client,
+            runs,
+            sessions,
+            created[0],
+            lambda value: value["acquisition"] is not None,
+        )
+        postpone(first_id)
+        for _ in range(8):
+            advance(runs, sessions, str(second_id))
+        with sessions() as session:
+            assert session.get(AcquisitionOperationRow, second_id) is None
+            assert session.get(AgentRunRow, second_id).phase == "queued"
+            assert len(session.scalars(select(AcquisitionOperationRow)).all()) == 1
+        assert not requests
+        job_id = UUID(queued["acquisition"]["job_id"])
+        assert executor.execute(job_id).status == "succeeded"
+        postpone(second_id)
+        a = until(
+            client,
+            runs,
+            sessions,
+            created[0],
+            lambda value: value["phase"] == "terminal",
+        )
+        queued = until(
+            other,
+            runs,
+            sessions,
+            created[1],
+            lambda value: value["acquisition"] is not None,
+        )
+        assert queued["acquisition"]["job_id"] != str(job_id)
+        assert (
+            executor.execute(UUID(queued["acquisition"]["job_id"])).status
+            == "succeeded"
+        )
+        b = until(
+            other,
+            runs,
+            sessions,
+            created[1],
+            lambda value: value["phase"] == "terminal",
+        )
+        assert a["publication"]["id"] != b["publication"]["id"]
+        assert len(requests) == 6
+        with sessions() as session:
+            for run_id, company in ((first_id, "review"), (second_id, "other")):
+                op = session.get(AcquisitionOperationRow, run_id)
+                assert op.company_id == company
+                assert len(op.publication["records"]) == 1
+        print(
+            f"Two synthetic company starts at concurrency 2, six loopback requests, elapsed {monotonic() - started:.3f}s"
+        )

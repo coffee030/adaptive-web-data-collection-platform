@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from .analytics import Historical, Measure, calculated, history
 from .catalog import Catalog, Creator, EligibleContent, Evidence, Observed, PostDetail
 from .contracts import Audience, Campaign, Mode, Quote
+from .decision_evidence import HISTORY_REFERENCE_LIMIT, DecisionBasis, evidence_key
 from .optimizer import Item, Plan, optimize
 from .qualification import (
     DecisionPolicy,
@@ -75,6 +76,7 @@ class Recommendation(BaseModel):
     fee_per_historical_interaction_minor: Measure
     eligible: bool
     limitations: list[str]
+    decision_basis: DecisionBasis | None = Field(default=None, exclude=True)
 
 
 class Categories(BaseModel):
@@ -150,6 +152,7 @@ def _assess(
     scale: float,
     supported: list[EligibleContent],
     pilot: Pilot | None,
+    capture_basis: bool,
 ) -> Recommendation:
     creator, posts, historical = (
         candidate.creator,
@@ -158,6 +161,7 @@ def _assess(
     )
     awareness = campaign.objective == "awareness"
     strongest = _strongest(supported, scores, floor)
+    ranking_content = strongest
     weights = TOP_WEIGHTS[: len(strongest)]
     relevance = (
         sum(
@@ -286,7 +290,38 @@ def _assess(
     if campaign.language and language is None and not campaign.require_language:
         limitations.append("target_language_evidence_unavailable")
     historical_views = historical.median_views.value
+    decision_basis = None
+    if capture_basis:
+        historical_measures = []
+        historical_count = 0
+        # This is the input cohort for the historical values used in ranking.
+        for post in posts:
+            measure = post.organic_performance if pilot else post.performance
+            if measure is None:
+                continue
+            historical_count += 1
+            if len(historical_measures) < HISTORY_REFERENCE_LIMIT:
+                historical_measures.append(evidence_key(measure.evidence))
+        decision_basis = DecisionBasis(
+            identity=evidence_key(creator.record.evidence),
+            ranking_content=[
+                evidence_key(post.record.evidence) for post in ranking_content
+            ],
+            requirements={
+                **{reason: evidence_key(item) for reason, item in proof.items()},
+                **(
+                    {"qualifying_content": evidence_key(basis.record.evidence)}
+                    if pilot is not None and basis is not None
+                    else {}
+                ),
+            },
+            audience=evidence_key(market.evidence) if market else None,
+            quote=evidence_key(quote.evidence) if quote else None,
+            historical_measures=historical_measures,
+            historical_count=historical_count,
+        )
     return Recommendation(
+        decision_basis=decision_basis,
         creator_id=creator.id,
         name=creator.record.data.name,
         profile_evidence=creator.record.evidence,
@@ -332,6 +367,7 @@ def recommend(
     *,
     expected_cap: int | None = None,
     include_ids: frozenset[str] = frozenset(),
+    evidence_ids: frozenset[str] = frozenset(),
 ) -> CampaignResult:
     decision_policy = catalog.snapshot.decision_policy
     pilot = POLICIES[decision_policy] if decision_policy else None
@@ -414,7 +450,16 @@ def recommend(
         )
     )
     results = [
-        _assess(item, campaign, scores, floor, scale, supports[item.creator.id], pilot)
+        _assess(
+            item,
+            campaign,
+            scores,
+            floor,
+            scale,
+            supports[item.creator.id],
+            pilot,
+            item.creator.id in evidence_ids,
+        )
         for item in candidates
     ]
     results.sort(

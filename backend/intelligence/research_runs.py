@@ -20,11 +20,18 @@ from .research_preparation import (
     validate_confirmation,
 )
 from .research_preparation_contracts import ConfirmedCriteriaSnapshot, ConfirmedResearch
-from .store import Config, IntelligenceStore, Scope
+from .store import Config, IntelligenceStore, Scope, lock_scope
 
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE = ("queued", "collecting", "analyzing")
+RESTRICTED_REPORT = {
+    "catalog_changed",
+    "commercial_policy_unavailable",
+    "research_evidence_changed",
+    "research_policy_changed",
+    "research_snapshot_invalid",
+}
 LEASE = timedelta(minutes=4)
 COLLECTION_WAIT = timedelta(minutes=3)
 
@@ -387,13 +394,45 @@ class ResearchRuns(IntelligenceStore):
                 now + delay,
             )
 
-    def results(self, session, company_id, run_id):
+    def require_readable(self, session, row):
+        if row.state == "ready":
+            self.results(session, row.company_id, row.id)
+        else:
+            require_current_policy(
+                row, self.config.policy(session, Scope("partner", row.company_id))
+            )
+
+    def checked_receipt(self, session, row):
+        try:
+            self.require_readable(session, row)
+            value = receipt(row)
+        except MarketingError as error:
+            if error.code not in RESTRICTED_REPORT:
+                raise
+            return {
+                "id": row.id,
+                "state": row.state,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "findings": "restricted",
+                "campaign_id": None,
+                "brief": None,
+                "sources": [],
+                "last_review": None,
+                "error": None,
+            }
+        if row.state != "ready":
+            value["last_review"] = None
+        return value
+
+    def results(self, session, company_id, run_id, *, decision=None):
         row = owned(session, company_id, run_id)
         if row.state != "ready":
             raise MarketingError(
                 409, "research_pending", "This research run has no finished report yet"
             )
         scope = Scope("partner", company_id)
+        lock_scope(session, scope)
         require_current_policy(row, self.config.policy(session, scope, lock=False))
         snapshot = read_snapshot(row)
         brief = (
@@ -407,6 +446,7 @@ class ResearchRuns(IntelligenceStore):
             brief,
             confirmed=snapshot,
             expected_policy=row.decision_policy,
+            decision=decision,
         )
         if row.revision != revision:
             raise MarketingError(

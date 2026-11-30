@@ -38,12 +38,12 @@ function ConfirmedReadiness({ campaign, creatorKeys }: { campaign: string; creat
   const revision = useCatalogRevision();
   const loadRuns = useCallback((signal: AbortSignal) =>
     apiGet<ResearchRun[]>(researchRunsPath + '?campaign_id=' + encodeURIComponent(campaign) + '&limit=26', signal), [campaign]);
-  const runs = useResource(loadRuns);
+  const runs = useResource(loadRuns, revision);
   const load = useCallback((signal: AbortSignal) => creatorReadiness(run, creatorKeys.split(','), signal), [run, creatorKeys]);
   const readiness = useResource(load, revision, false, Boolean(run));
   if (runs.result.state === 'loading') return <Pending>Loading confirmed research…</Pending>;
   if (runs.result.state === 'error') return <IntelligenceError error={runs.result.error} retry={runs.retry} />;
-  const choices = runs.result.data.filter(item => item.confirmed_criteria);
+  const choices = runs.result.data.filter(item => item.brief && item.confirmed_criteria);
   if (!choices.length) return <p><Link to={'/research?campaign=' + encodeURIComponent(campaign)}>Confirm this campaign’s research criteria</Link> to check eligibility.</p>;
   const current = readiness.result.state === 'ready' ? readiness.result.data : undefined;
   return <>

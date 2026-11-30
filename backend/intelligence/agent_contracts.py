@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import Field, model_validator
 
+from .decision_evidence import DecisionReview
 from .analytics import Historical
 from .contracts import Currency, Platform, Ref, StrictModel
 from .hybrid_contracts import AcquisitionStatus, HybridConsent, Mode, Publication
@@ -178,6 +179,9 @@ class Recommendation(StrictModel):
     blockers: list[str]
     test_blockers: list[str]
     creators: list[Readiness] = Field(max_length=MAX_LEADS)
+    decisions: dict[Ref, tuple[DecisionReview, DecisionReview]] | None = Field(
+        default=None, max_length=MAX_LEADS, exclude_if=lambda value: value is None
+    )
 
 
 class CatalogCoverage(StrictModel):
@@ -273,10 +277,10 @@ class AgentStatus(StrictModel):
     created_at: datetime
     updated_at: datetime
     deadline: datetime
-    budget: Budget
-    usage: Usage
+    budget: Budget | None
+    usage: Usage | None
     events: list[Event]
-    proposal: ResearchProposal
+    proposal: ResearchProposal | None
     current_findings: Literal["pending", "available", "restricted", "unavailable"]
     result: AgentResult | None = None
     acquisition: AcquisitionStatus | None = None

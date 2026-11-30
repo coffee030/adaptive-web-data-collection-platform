@@ -1,9 +1,11 @@
 """Bounded run-linked evidence reads over the existing research catalog."""
 
+from collections import defaultdict
+
 from backend.application.jobs import database_now
 from backend.marketing.store import MarketingError
 
-from .agent_contracts import Compare, EvidenceState, Inspect
+from .agent_contracts import Compare, EvidenceState
 from .agent_models import AgentRunRow
 from .agent_planner import acquisition_gap
 from .agent_runs import confirmed
@@ -12,16 +14,20 @@ from .agent_tools import (
     MAX_CATALOG_ROWS,
     ToolContext,
     comparison,
-    inspect,
 )
+from .catalog import measurement_exclusions
+from .decision_evidence import DecisionLookup, evidence_key
 from .hybrid_contracts import AcquisitionBaseline
 from .hybrid_models import AcquisitionOperationRow
+from .qualification import FORMATS
 from .research_preparation import read_snapshot
 from .workspace_contracts import (
+    DecisionUse,
     EvidenceCitation,
     EvidenceInspection,
     Impact,
     Observation,
+    StrategyExplanation,
     WorkspaceComparison,
 )
 
@@ -34,8 +40,8 @@ def unavailable():
     )
 
 
-def current(workspace, ref):
-    view = workspace.overview(ref)
+def current(workspace, ref, *, decision=None):
+    view = workspace.overview(ref, decision=decision)
     if view.run.findings != "available":
         raise MarketingError(
             409,
@@ -57,7 +63,7 @@ def primary_candidates(view):
     }
 
 
-def context(workspace, ref):
+def context(workspace, ref, *, expected_revision=None):
     row = workspace.owned(ref)
     confirmation = (
         confirmed(row) if isinstance(row, AgentRunRow) else read_snapshot(row)
@@ -73,7 +79,9 @@ def context(workspace, ref):
         workspace.scope,
         lexical_limits=(MAX_CATALOG_ROWS, MAX_CATALOG_BYTES),
     )
-    if isinstance(row, AgentRunRow) and snapshot.revision != row.revision:
+    if isinstance(row, AgentRunRow):
+        expected_revision = row.revision
+    if expected_revision is not None and snapshot.revision != expected_revision:
         raise MarketingError(
             409,
             "research_findings_unavailable",
@@ -97,118 +105,303 @@ def citation(evidence, category, *, valid_until_override=None, **fields):
     )
 
 
-def inspected_creator(workspace, ref, view, key):
-    if key not in primary_candidates(view):
-        raise unavailable()
-    if view.criteria_version is None:
-        raise MarketingError(
-            409,
-            "research_confirmation_required",
-            "Confirm a continuation to inspect commercial evidence",
+def measurement_citation(ctx, creator, post, measure, reasons):
+    item = post.record.data
+    if measure is None:
+        return None
+    data = measure.data
+    assessed = any(
+        value is not None for value in (data.views, data.likes, data.comments)
+    )
+    reasons = list(reasons)
+    if not reasons:
+        reasons = measurement_exclusions(measure, item)
+    linkage = (item.platform, item.account_id) in creator.verified_accounts(
+        item.platform
+    )
+    if not linkage:
+        reasons.append("verified_creator_account_required")
+    incompatible = any(
+        reason.startswith(("measurement_scope_", "measurement_window_"))
+        or reason in {"incompatible_metric_definition", "measurement_account_mismatch"}
+        for reason in reasons
+    )
+    return citation(
+        measure.evidence,
+        "performance",
+        published_at=item.published_at,
+        verified_linkage=linkage,
+        # Retain the v1 campaign comparison indicator for existing consumers.
+        compatible=post.organic_performance is measure
+        and bool(ctx.comparable_posts(creator, [post])),
+        measurement_availability="observed" if assessed else "unavailable",
+        measurement_compatibility="incompatible"
+        if incompatible
+        else "unknown"
+        if reasons
+        else "comparable",
+        observation=Observation(
+            views=data.views,
+            likes=data.likes,
+            comments=data.comments,
+            window_end=data.window_end,
+            scope=data.measurement.scope if data.measurement else None,
+        ),
+        limitations=reasons,
+    )
+
+
+def decision_explanations(reviews):
+    uses, explanations = defaultdict(list), []
+    full_basis = reviews[0].basis if reviews and reviews[0] else None
+    for mode, review in zip(("full", "test"), reviews):
+        if review is None:
+            continue
+        basis = full_basis if review.shares_full_basis else review.basis
+        explanations.append(
+            StrategyExplanation(
+                strategy=mode,
+                eligible=review.eligible,
+                selected=review.selected,
+                limitations=review.limitations,
+                blockers=review.blockers,
+                plan=review.plan,
+                placements=review.placements,
+                historical_observations=basis.historical_count if basis else None,
+                additional_historical_observations=(
+                    basis.historical_count - len(basis.historical_measures)
+                    if basis
+                    else 0
+                ),
+            )
         )
-    ctx = context(workspace, ref)
-    creator = ctx.catalog.creators.get(key)
-    if creator is None:
+        if basis is None:
+            continue
+
+        def add(key, role, requirement=None, *, strategy=mode):
+            if key is not None:
+                uses[key].append(
+                    DecisionUse(strategy=strategy, role=role, requirement=requirement)
+                )
+
+        add(basis.identity, "identity_checked")
+        for key in basis.ranking_content:
+            add(key, "ranking_content")
+        for reason, key in basis.requirements.items():
+            add(key, "qualification_requirement", reason)
+        for key in basis.historical_measures:
+            add(key, "historical_comparison")
+        add(basis.audience, "audience_checked")
+        add(basis.quote, "allocation_quote" if review.selected else "quotation_checked")
+    return uses, explanations
+
+
+def inspected_creator(workspace, ref, view, lookup):
+    key = lookup.creator_id
+    if key not in primary_candidates(view):
         raise unavailable()
     readiness = None
     limitations = []
-    if view.agent and (recommendation := view.agent.evidence.recommendation):
+    reviews = lookup.reviews
+    comparison_refs = []
+    if view.agent:
+        state = view.agent.evidence
+        if state.comparison:
+            entry = next(
+                (row for row in state.comparison.creators if row.creator_id == key),
+                None,
+            )
+            comparison_refs = entry.evidence if entry else []
+        if view.decision_policy and (recommendation := state.recommendation):
+            assessment = next(
+                (item for item in recommendation.creators if item.creator_id == key),
+                None,
+            )
+            if assessment is not None:
+                readiness, limitations = assessment.eligible, assessment.limitations
+                stored = EvidenceState.model_validate(workspace.owned(ref).evidence)
+                reviews = (stored.recommendation.decisions or {}).get(key, ())
+    else:
         assessment = next(
-            (item for item in recommendation.creators if item.creator_id == key), None
+            (
+                item
+                for strategy in view.standard.strategies[:2]
+                for item in strategy["candidates"]
+                if item["id"] == key
+            ),
+            None,
         )
-        if assessment is not None:
-            readiness, limitations = assessment.eligible, assessment.limitations
-    if view.standard:
-        full = view.standard.strategies[0]["candidates"]
-        assessment = next((item for item in full if item["id"] == key), None)
-        if assessment is not None:
-            readiness, limitations = assessment["eligible"], assessment["limitations"]
-    account = inspect(ctx, Inspect(creator_ids=[key]), EvidenceState()).inspected[0]
-    citations = [
-        citation(
-            creator.record.evidence,
-            "identity",
-            verified_linkage=account.verified_identity,
-        )
-    ]
+        if assessment is None:
+            raise unavailable()
+        readiness, limitations = assessment["eligible"], assessment["limitations"]
+        if view.criteria_version is None:
+            return EvidenceInspection(
+                title=assessment["name"],
+                creator_id=key,
+                qualification="qualified" if readiness else "excluded",
+                provenance="limited",
+                limitations=limitations,
+                citations=[],
+            )
+    ctx = context(workspace, ref, expected_revision=lookup.revision)
+    creator = ctx.catalog.creators.get(key)
+    if creator is None:
+        raise unavailable()
+    posts = ctx.posts(creator)
     verified = creator.verified_accounts(ctx.campaign.platform)
-    for post in ctx.posts(creator)[:6]:
+    uses, explanations = decision_explanations(reviews)
+    commercial_refs = set(uses)
+    for entry in comparison_refs:
+        uses[entry.dataset_id, entry.row_id].append(
+            DecisionUse(strategy="comparison", role="historical_comparison")
+        )
+
+    decisive = {}
+    additional = {}
+    more_citations = False
+
+    def include(evidence, render, *args, **kwargs):
+        nonlocal more_citations
+        ref = evidence_key(evidence)
+        if ref in uses:
+            if ref not in decisive:
+                decisive[ref] = render(*args, **kwargs)
+        elif ref not in additional:
+            if len(additional) < 13:
+                additional[ref] = render(*args, **kwargs)
+            else:
+                more_citations = True
+
+    identity = creator.record.evidence
+    include(identity, citation, identity, "identity", verified_linkage=bool(verified))
+    for item in creator.audiences[:3]:
+        include(
+            item.evidence,
+            citation,
+            item.evidence,
+            "audience",
+            campaign_applicability="not_applicable"
+            if (item.data.platform, item.data.market)
+            != (ctx.campaign.platform, ctx.campaign.market)
+            else "not_evaluated",
+        )
+    # Decisive commercial references always take precedence over the contextual sample.
+    for index, item in enumerate(creator.active_quotes()):
+        if index >= 3 and evidence_key(item.evidence) not in uses:
+            more_citations = True
+            continue
+        include(
+            item.evidence,
+            citation,
+            item.evidence,
+            "firm_quote",
+            valid_until_override=item.data.valid_until,
+            campaign_applicability="not_applicable"
+            if (item.data.platform, item.data.deliverable, item.data.currency)
+            != (ctx.campaign.platform, ctx.campaign.deliverable, ctx.campaign.currency)
+            else "not_evaluated",
+        )
+    for item in creator.audiences[3:]:
+        if evidence_key(item.evidence) in uses:
+            include(item.evidence, citation, item.evidence, "audience")
+        else:
+            more_citations = True
+    for post in posts:
         item = post.record
         linked = (item.data.platform, item.data.account_id) in verified
-        citations.append(
-            citation(
-                item.evidence,
-                "creator_content",
-                published_at=item.data.published_at,
-                verified_linkage=linked,
-                excerpt=item.data.text[:240],
+        include(
+            item.evidence,
+            citation,
+            item.evidence,
+            "creator_content",
+            published_at=item.data.published_at,
+            verified_linkage=linked,
+            excerpt=item.data.text[:240],
+            measurement_availability="missing"
+            if not (
+                post.organic_performance
+                or post.performance
+                or post.other_window
+                or post.non_comparable
             )
+            else None,
+            campaign_applicability="not_applicable"
+            if (
+                item.evidence.reviewed
+                and item.data.format_review is not None
+                and item.data.format_review != FORMATS[ctx.campaign.deliverable]
+            )
+            else None,
         )
-        qualified = bool(ctx.comparable_posts(creator, [post]))
         measure = post.organic_performance or post.performance or post.other_window
-        exclusion = post.non_comparable[0] if post.non_comparable else None
-        if measure is None and exclusion is not None:
-            measure = exclusion.observation
         if measure is not None:
-            data = measure.data
-            citations.append(
-                citation(
-                    measure.evidence,
-                    "performance",
-                    published_at=item.data.published_at,
-                    verified_linkage=linked,
-                    compatible=qualified,
-                    observation=Observation(
-                        views=data.views,
-                        likes=data.likes,
-                        comments=data.comments,
-                        window_end=data.window_end,
-                        scope=data.measurement.scope if data.measurement else None,
-                    ),
-                    limitations=exclusion.reasons
-                    if exclusion and exclusion.observation == measure
-                    else [],
-                )
+            include(
+                measure.evidence, measurement_citation, ctx, creator, post, measure, []
             )
-    for item in creator.audiences:
-        if (item.data.platform, item.data.market) == (
-            ctx.campaign.platform,
-            ctx.campaign.market,
-        ):
-            citations.append(citation(item.evidence, "audience"))
-            break
-    for item in creator.active_quotes():
-        if (item.data.platform, item.data.deliverable, item.data.currency) == (
-            ctx.campaign.platform,
-            ctx.campaign.deliverable,
-            ctx.campaign.currency,
-        ):
-            citations.append(
-                citation(
-                    item.evidence,
-                    "firm_quote",
-                    valid_until_override=item.data.valid_until,
-                )
+        for excluded in post.non_comparable:
+            include(
+                excluded.observation.evidence,
+                measurement_citation,
+                ctx,
+                creator,
+                post,
+                excluded.observation,
+                excluded.reasons,
             )
-            break
+
+    linked = bool(commercial_refs) and commercial_refs <= decisive.keys()
+    for ref, item in decisive.items():
+        item.decision_uses = uses[ref]
+        item.evidence_role = (
+            "decision_basis" if ref in commercial_refs else "comparison_basis"
+        )
+        if any(
+            use.role
+            in {
+                "qualification_requirement",
+                "historical_comparison",
+                "audience_checked",
+                "quotation_checked",
+                "allocation_quote",
+            }
+            for use in item.decision_uses
+        ):
+            item.campaign_applicability = "applicable"
+    for item in additional.values():
+        if item.campaign_applicability is None:
+            item.campaign_applicability = "not_evaluated"
+        item.evidence_role = (
+            "additional_evidence"
+            if linked or readiness is None
+            else "unconfirmed_basis"
+        )
     return EvidenceInspection(
         title=creator.record.data.name,
         creator_id=key,
-        verified_linkage=account.verified_identity,
+        verified_linkage=bool(verified),
         qualification="qualified"
         if readiness is True
         else "excluded"
         if readiness is False
         else "research_lead",
+        provenance="linked"
+        if linked
+        else "limited"
+        if readiness is not None
+        else "no_commercial_assessment",
         limitations=limitations,
-        citations=citations,
+        strategies=explanations,
+        citations=[*decisive.values(), *additional.values()],
+        more_citations=more_citations
+        or any(entry.additional_historical_observations for entry in explanations),
     )
 
 
 def evidence(workspace, ref, selector):
-    view = current(workspace, ref)
-    if selector.kind == "creator":
-        return inspected_creator(workspace, ref, view, selector.id)
+    lookup = DecisionLookup(selector.id) if selector.kind == "creator" else None
+    view = current(workspace, ref, decision=lookup if ref.mode == "standard" else None)
+    if lookup is not None:
+        return inspected_creator(workspace, ref, view, lookup)
     if selector.kind == "acquired_lead":
         item = next(
             (item for item in view.acquired_leads if item.id == selector.id), None
@@ -225,6 +418,7 @@ def evidence(workspace, ref, selector):
                     id=str(item.id),
                     attribution=item.source_name,
                     category="acquired_research_lead",
+                    evidence_role="additional_evidence",
                     published_at=item.published_at,
                     captured_at=item.captured_at,
                     valid_until=item.valid_until,
@@ -252,6 +446,7 @@ def evidence(workspace, ref, selector):
                             dataset_id=ref.dataset_id,
                             attribution=ref.attribution,
                             category="creator_content",
+                            evidence_role="additional_evidence",
                             observed_at=ref.observed_at,
                             synthetic=ref.origin == "synthetic",
                         )
@@ -276,6 +471,7 @@ def evidence(workspace, ref, selector):
                         id=item["id"],
                         attribution=item.get("attribution") or item["platform"],
                         category="public_observation",
+                        evidence_role="additional_evidence",
                         published_at=item.get("published_at"),
                         observed_at=item.get("observed_at"),
                         valid_until=item.get("expires_at"),
@@ -303,7 +499,10 @@ def compare(workspace, ref, request):
             missing[item.creator_id] = (
                 "incompatible"
                 if any(
-                    post.performance or post.non_comparable or post.other_window
+                    post.organic_performance
+                    or post.performance
+                    or post.non_comparable
+                    or post.other_window
                     for post in ctx.posts(creator)
                 )
                 else "missing"

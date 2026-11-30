@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { Panel } from '../../components/studio/Workspace';
+import type { ApiError } from '../../lib/api';
 import { useResource } from '../../lib/useResource';
 import { AgentFindings } from './AgentResearch';
 import { ResearchFindings } from './ResearchFindings';
@@ -26,6 +27,28 @@ const activityLabels: Record<string, string> = {
   collection_running: 'Collecting evidence', publication_pending: 'Validating collected evidence',
   evidence_available: 'Research evidence published', replanned: 'Updating findings', stopped: 'Research ended',
 };
+const strategyLabels = { full: 'Full budget', test: 'Test budget', comparison: 'Creator comparison' };
+const citationRoles: Record<string, string> = {
+  decision_basis: 'Decision evidence', comparison_basis: 'Comparison evidence',
+  additional_evidence: 'Additional evidence', unconfirmed_basis: 'Decision link unavailable',
+  identity_checked: 'Identity checked', ranking_content: 'Content used in ranking',
+  qualification_requirement: 'Qualification evidence', historical_comparison: 'Measurement used in comparison',
+  audience_checked: 'Audience used in assessment', quotation_checked: 'Quote used in assessment',
+  allocation_quote: 'Quote used for allocation',
+};
+const campaignApplicability = {
+  applicable: 'Applicable to the confirmed campaign', not_applicable: 'Outside confirmed campaign scope',
+  insufficient_evidence: 'Insufficient campaign evidence', not_evaluated: 'Campaign applicability not evaluated',
+};
+const measurementCompatibility = {
+  comparable: 'Comparable measurement', incompatible: 'Incompatible measurement',
+  unknown: 'Measurement compatibility unavailable',
+};
+
+function authorityError(error: ApiError | null) {
+  return [401, 403, 404, 409].includes(error?.status ?? 0);
+}
+
 const evidenceLabels: Record<string, string> = {
   identity: 'Creator identity', creator_content: 'Creator-authored content', performance: 'Reported performance',
   audience: 'Audience evidence', firm_quote: 'Firm quote', public_observation: 'Public observation',
@@ -56,7 +79,17 @@ export function ResearchWorkspaceRun({
   const active = view?.actions.includes('cancel') ?? false;
   const run = view?.run;
   const brief = view?.brief;
-  const visible = !refreshing || active ? view : null;
+  const [checkingRights, setCheckingRights] = useState(false);
+  const visible = !checkingRights && (!refreshing || active) ? view : null;
+  const recheckRights = useCallback(() => {
+    setChosen(null);
+    setSection('Overview');
+    setCheckingRights(true);
+    retry();
+  }, [retry]);
+  useEffect(() => {
+    if (!refreshing) setCheckingRights(false);
+  }, [refreshing]);
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
@@ -208,10 +241,10 @@ export function ResearchWorkspaceRun({
       />}
     </>}
 
-    {section === 'Evidence' && run.findings !== 'restricted' && <EvidenceView view={visible} candidates={candidates} onRightsChange={retry} />}
+    {section === 'Evidence' && run.findings !== 'restricted' && <EvidenceView view={visible} candidates={candidates} onRightsChange={recheckRights} />}
     {section === 'Compare' && run.findings !== 'restricted' && <>
-      <CompareView view={visible} candidates={candidates} onRightsChange={retry} />
-      {run.mode === 'hybrid' && <ImpactView id={run.id} enabled={visible.actions.includes('impact')} />}
+      <CompareView view={visible} candidates={candidates} onRightsChange={recheckRights} />
+      {run.mode === 'hybrid' && <ImpactView id={run.id} enabled={visible.actions.includes('impact')} onRightsChange={recheckRights} />}
     </>}
     {section === 'Activity' && run.findings !== 'restricted' && <ActivityView view={visible} />}
   </article>;
@@ -243,7 +276,7 @@ function EvidenceView({ view, candidates, onRightsChange }: { view: WorkspaceRun
   const error = result.state === 'error' ? result.error : null;
   const { path } = useMarketing();
   useEffect(() => { if (selected) detail.current?.focus(); }, [selected]);
-  useEffect(() => { if (error?.status === 409) onRightsChange(); }, [error, onRightsChange]);
+  useEffect(() => { if (authorityError(error)) onRightsChange(); }, [error, onRightsChange]);
 
   function close() {
     setSelected(null);
@@ -266,7 +299,15 @@ function EvidenceView({ view, candidates, onRightsChange }: { view: WorkspaceRun
           <h4>{result.data.title}</h4>
           <p>{result.data.qualification === 'qualified' ? 'Qualified under the confirmed criteria' : result.data.qualification === 'excluded' ? 'Excluded from paid allocation' : 'Research lead'}</p>
           <p>{result.data.verified_linkage === null ? 'Account verification unavailable' : result.data.verified_linkage ? 'Verified account linkage' : 'Unverified account linkage'}</p>
-          {!!result.data.limitations.length && <ul>{result.data.limitations.map(code => <li key={code}>{decisionReason(code)}</li>)}</ul>}
+          {result.data.provenance === 'limited' && <p>The saved research has limited decision provenance. Citations may include contextual evidence.</p>}
+          {result.data.strategies?.map(strategy => <section key={strategy.strategy}>
+            <h5>{strategyLabels[strategy.strategy]}</h5>
+            <p>{strategy.eligible ? 'Meets creator eligibility' : 'Ineligible under this strategy'} · {strategy.selected ? 'Selected' : 'No placement for this creator'}</p>
+            <p>{strategy.plan === 'optimal' ? 'Completed allocation' : strategy.plan === 'search_limit' ? 'Allocation search limit reached' : 'No feasible allocation'} · {strategy.placements} {strategy.placements === 1 ? 'placement' : 'placements'} in the plan</p>
+            {[...new Set([...strategy.limitations, ...strategy.blockers])].map(code => <p key={code}>{decisionReason(code)}</p>)}
+            {strategy.additional_historical_observations > 0 && <p>{strategy.additional_historical_observations} more observations contributed to the historical measures.</p>}
+          </section>)}
+          {!result.data.strategies?.length && !!result.data.limitations.length && <ul>{result.data.limitations.map(code => <li key={code}>{decisionReason(code)}</li>)}</ul>}
           {result.data.creator_id && <Link to={path('creators') + '?' + new URLSearchParams({ creator: result.data.creator_id })}>Open in Creator Explorer</Link>}
         </div>
         <ul className="rc-evidence">
@@ -274,6 +315,11 @@ function EvidenceView({ view, candidates, onRightsChange }: { view: WorkspaceRun
             <strong>{evidenceLabels[item.category]} · {item.validity === 'current' ? 'Current' : 'Unavailable'}</strong>
             <p>{item.attribution ?? 'Source attribution unavailable'} · {item.id}
               {item.synthetic === true && ' · Synthetic fixture'}</p>
+            {item.evidence_role && <p>{citationRoles[item.evidence_role]}</p>}
+            {!!item.decision_uses?.length && <ul>{item.decision_uses.map((use, index) => <li key={index}>
+              {strategyLabels[use.strategy]} · {citationRoles[use.role]}
+              {use.requirement && ' · ' + decisionReason(use.requirement)}
+            </li>)}</ul>}
             {item.excerpt && <p>{item.excerpt}</p>}
             <p className="rc-caption">{[
               item.published_at && 'Published ' + date(item.published_at),
@@ -282,12 +328,15 @@ function EvidenceView({ view, candidates, onRightsChange }: { view: WorkspaceRun
               item.valid_until && 'Valid through ' + date(item.valid_until),
             ].filter(Boolean).join(' · ') || 'No timestamp available'}</p>
             {item.verified_linkage !== null && <p>{item.verified_linkage ? 'Verified linkage' : 'Unverified linkage'}</p>}
-            {item.observation && <p>{item.compatible ? 'Campaign-compatible observation' : 'Incompatible with confirmed criteria'} ·
+            {item.campaign_applicability && <p>{campaignApplicability[item.campaign_applicability]}</p>}
+            {item.measurement_availability === 'missing' && <p>No performance observation recorded</p>}
+            {item.observation && <p>{item.measurement_compatibility && measurementCompatibility[item.measurement_compatibility]} ·
               {' '}{measurement(item.observation.views, 'views')} · {measurement(item.observation.likes, 'likes')} · {measurement(item.observation.comments, 'comments')}
             </p>}
             {!!item.limitations.length && <p>{item.limitations.map(decisionReason).join(' · ')}</p>}
           </li>)}
         </ul>
+        {result.data.more_citations && <p>Additional observations exist. This view shows the linked references and a bounded evidence sample.</p>}
       </div>}
     </section>}
     <Panel title="Track A · Research intelligence">
@@ -325,7 +374,7 @@ function CompareView({ view, candidates, onRightsChange }: { view: WorkspaceRun;
   const load = useCallback((signal: AbortSignal) => compareWorkspaceCreators(view.run, submitted!, signal), [view.run.mode, view.run.id, submitted]);
   const { result } = useResource(load, 0, false, submitted !== null);
   const error = result.state === 'error' ? result.error : null;
-  useEffect(() => { if (error?.status === 409) onRightsChange(); }, [error, onRightsChange]);
+  useEffect(() => { if (authorityError(error)) onRightsChange(); }, [error, onRightsChange]);
   return <Panel title="Creator comparison" description="Compare up to four creators on the confirmed platform using compatible observations.">
     {!view.actions.includes('compare') || candidates.length < 2 ? <p>At least two current creator leads are needed for comparison.</p> : <>
       <fieldset className="rc-agent-mode">
@@ -355,10 +404,13 @@ function CompareView({ view, candidates, onRightsChange }: { view: WorkspaceRun;
   </Panel>;
 }
 
-function ImpactView({ id, enabled }: { id: string; enabled: boolean }) {
+function ImpactView({ id, enabled, onRightsChange }: { id: string; enabled: boolean; onRightsChange: () => void }) {
   const load = useCallback((signal: AbortSignal) => readResearchImpact({ mode: 'hybrid', id }, signal), [id]);
   const { result } = useResource(load, 0, false, enabled);
   const impact = result.state === 'ready' ? result.data : null;
+  const error = result.state === 'error' ? result.error : null;
+  const restricted = impact?.disposition === 'restricted';
+  useEffect(() => { if (restricted || authorityError(error)) onRightsChange(); }, [restricted, error, onRightsChange]);
   return <Panel title="Research impact">
     {!enabled ? <p>No completed acquisition comparison is available for this run.</p> :
       result.state === 'loading' ? <p role="status">Checking the publication receipt…</p> :

@@ -15,12 +15,13 @@ from test_agent_research import (
     campaign_request,
     finish,
     launch,
+    publish_rows,
     seed,
     submission,
 )
 from test_agent_research import workspace as workspace
 
-from test_commercial_evidence import DINING
+from test_commercial_evidence import DINING, evidence_bundle
 from test_company_research import advance
 from test_confirmed_research import migrate
 
@@ -324,3 +325,194 @@ def test_standard_report_and_corrupted_confirmed_receipts(workspace, sessions):
     view = client.get(target).json()
     assert view["standard"] is view["brief"] is None
     assert view["run"]["findings"] == "restricted"
+
+
+@pytest.mark.parametrize("mode", ["standard", "agent", "hybrid"])
+def test_inspector_links_the_decision_from_each_research_mode(
+    workspace, sessions, mode
+):
+    client, runs, scope = workspace
+    rows = evidence_bundle("a")
+    rows["quote"]["amount_minor"] = 1_300_000
+    other = evidence_bundle("b")
+    other["quote"]["amount_minor"] = 700_000
+    publish_rows(runs.store, scope, [*rows.values(), *other.values()])
+    content = rows["content"]
+    additional = [
+        dict(
+            content,
+            id=f"newer-context-{index}",
+            text=f"{content['text']} venue {index}",
+            published_at=content["published_at"] + timedelta(hours=index + 1),
+        )
+        for index in range(20)
+    ]
+    wrong = dict(rows["quote"], id="wrong-currency", currency="USD")
+    inactive = dict(
+        rows["audience"],
+        id="stale-survey",
+        period_start=rows["audience"]["period_start"] - timedelta(days=400),
+        period_end=rows["audience"]["period_end"] - timedelta(days=400),
+    )
+    unusable = dict(rows["quote"], id="wrong-format", deliverable="video_integration")
+    bad_window = dict(
+        rows["performance"],
+        id="wrong-window",
+        post_id=additional[-1]["id"],
+        window_end=additional[-1]["published_at"] + timedelta(days=7, hours=1),
+        measurement={
+            **rows["performance"]["measurement"],
+            "window_start": additional[-1]["published_at"],
+        },
+    )
+    paid = dict(
+        rows["performance"],
+        id="paid-observation",
+        post_id=additional[-2]["id"],
+        window_end=additional[-2]["published_at"] + timedelta(days=7),
+        measurement={
+            **rows["performance"]["measurement"],
+            "scope": "paid",
+            "window_start": additional[-2]["published_at"],
+        },
+    )
+    publish_rows(
+        runs.store, scope, [*additional, wrong, unusable, inactive, bad_window, paid]
+    )
+    body = submission(client)
+    if mode == "standard":
+        body.pop("mode")
+        started = client.post(LEGACY, json=body)
+        started.raise_for_status()
+        run_id = started.json()["id"]
+        standard = ResearchRuns(runs.sessions, runs.store.config)
+        for _ in range(3):
+            if client.get(f"{LEGACY}/{run_id}").json()["state"] == "ready":
+                break
+            advance(standard)
+    else:
+        started = launch(client, {**body, "mode": mode})
+        run_id = started["id"]
+        if mode == "hybrid":
+            assert finish(client, runs, started)["usage"]["external_requests"] == 0
+        else:
+            finish(client, runs, started)
+    target = path(run_id, mode)
+    selection = {"kind": "creator", "id": "a"}
+    response = client.post(target + "/evidence", json=selection)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    report = response.json()
+    assert report["provenance"] == "linked"
+    assert report["more_citations"]
+    full, test = report["strategies"]
+    assert full["eligible"] is full["selected"] is True and full["placements"] == 2
+    assert test["eligible"] is test["selected"] is False and test["placements"] == 1
+    assert "quote_exceeds_budget" in test["limitations"]
+    cites = {item["id"]: item for item in report["citations"]}
+    assert cites["a-post"]["evidence_role"] == "decision_basis"
+    assert cites["a-organic"]["observation"]["views"] == 0
+    assert cites["a-organic"]["measurement_availability"] == "observed"
+    assert cites["a-organic"]["measurement_compatibility"] == "comparable"
+    assert cites["a-organic"]["campaign_applicability"] == "applicable"
+    assert cites["a-organic"]["synthetic"] is True
+    assert {
+        "strategy": "full",
+        "role": "allocation_quote",
+        "requirement": None,
+    } in cites["a-quote"]["decision_uses"]
+    assert {
+        "strategy": "test",
+        "role": "quotation_checked",
+        "requirement": None,
+    } in cites["a-quote"]["decision_uses"]
+    assert cites["a-survey"]["evidence_role"] == "decision_basis"
+    assert cites["wrong-window"]["measurement_compatibility"] == "incompatible"
+    assert "measurement_window_end_mismatch" in cites["wrong-window"]["limitations"]
+    assert cites["paid-observation"]["measurement_compatibility"] == "incompatible"
+    assert "measurement_scope_paid" in cites["paid-observation"]["limitations"]
+    assert all(
+        cites[key]["campaign_applicability"] == "not_applicable"
+        for key in ("wrong-format", "wrong-currency")
+    )
+    assert all(
+        not cites[key]["decision_uses"] for key in ("wrong-format", "wrong-currency")
+    )
+    assert any(
+        item["measurement_availability"] == "missing" for item in report["citations"]
+    )
+    assert any(
+        item["evidence_role"] == "additional_evidence" for item in report["citations"]
+    )
+    assert "stale-survey" not in cites
+    assert all(
+        "source_url" not in item and "terms" not in item for item in report["citations"]
+    )
+    if mode != "standard":
+        with sessions.begin() as session:
+            row = session.get(AgentRunRow, UUID(run_id))
+            checkpoint = deepcopy(row.evidence)
+            del checkpoint["recommendation"]["decisions"]
+            row.evidence = checkpoint
+        historical = client.post(target + "/evidence", json=selection).json()
+        assert historical["provenance"] == "limited"
+        assert not historical["strategies"]
+        assert all(
+            use["strategy"] == "comparison"
+            for item in historical["citations"]
+            for use in item["decision_uses"]
+        )
+    quote = runs.store.status(scope, "a-quote")
+    runs.store.withdraw(scope, "a-quote", quote.imported_at)
+    assert client.post(target + "/evidence", json=selection).status_code == 409
+    assert client.get(target).json()["brief"] is None
+    if mode == "standard":
+        restricted = client.get(f"{LEGACY}/{run_id}").json()
+        assert restricted["brief"] is restricted["last_review"] is None
+        assert restricted["findings"] == "restricted"
+        assert client.get(f"{LEGACY}/{run_id}/results").status_code == 409
+        assert (
+            client.post(
+                f"{LEGACY}/{run_id}/creator-readiness", json={"creator_ids": ["a", "b"]}
+            ).status_code
+            == 409
+        )
+        assert client.get(LEGACY).json()[0]["brief"] is None
+    else:
+        restricted = client.get(f"{AGENTS}/{run_id}").json()
+        assert restricted["proposal"] is restricted["result"] is None
+        assert restricted["publication"] is restricted["catalog_revision"] is None
+        assert "Controlled campaign review" not in client.get(AGENTS).text
+
+
+def test_child_transaction_rollback_and_exact_retry(workspace, sessions, monkeypatch):
+    from backend.intelligence import workspace as lifecycle
+
+    client, _, _ = workspace
+    parent_id = launch(client)["id"]
+    target = path(parent_id)
+    client.post(target + "/cancel").raise_for_status()
+    parent_before = client.get(target).json()
+    _, body = followup(client, target, budget=1_900_000)
+    original = lifecycle.start
+
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("controlled fault after child flush")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "start", interrupted)
+        with pytest.raises(RuntimeError, match="controlled fault after child flush"):
+            client.post(target + "/followups/start", json=body)
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(ResearchRunRow)) == 0
+    assert client.get(target).json() == parent_before
+    headers = {"json": body}
+    accepted = client.post(target + "/followups/start", **headers)
+    assert accepted.status_code == 202, accepted.text
+    assert client.post(target + "/followups/start", **headers).json() == accepted.json()
+    _, changed = followup(
+        client, target, budget=1_800_000, request_key=body["request"]["request_key"]
+    )
+    assert client.post(target + "/followups/start", json=changed).status_code == 409
+    assert len(client.get(target).json()["children"]) == 1

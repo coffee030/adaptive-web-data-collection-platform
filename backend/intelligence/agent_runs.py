@@ -383,93 +383,106 @@ class AgentRuns:
                 created_at=row.created_at,
                 phase=row.phase,
                 stop_reason=row.stop_reason,
-                objective=confirmed(row).proposal.effective_brief.product,
+                objective="Hybrid research"
+                if row.mode == "hybrid"
+                else "Local Agent research",
                 mode=row.mode,
             )
             for row in rows
         ]
 
     def status(self, session, row, *, include_findings=True, viewer=None):
-        snapshot = confirmed(row)
         availability = "pending" if row.phase != "terminal" else "unavailable"
         result = None
         publication = None
         acquisition = None
-        op = (
-            session.get(AcquisitionOperationRow, row.id)
-            if row.mode == "hybrid"
-            else None
-        )
-        if op is not None:
-            job = session.get(JobRow, op.job_id)
-            acquisition = self.hybrid.status(op, job)
-        if (
+        receipt = None
+        scope = Scope("partner", row.company_id)
+        lock_scope(session, scope)
+        now = database_now(session)
+        reason = self.guard_rights(session, row, scope, now, pin_revision=False)
+        restricted = reason is not None or row.stop_reason == "authorization_changed"
+        if viewer is not None and authority(session, scope, *viewer, now) is None:
+            restricted = True
+        if not restricted and row.mode == "hybrid":
+            op = session.get(AcquisitionOperationRow, row.id)
+            if op is not None:
+                job = session.get(JobRow, op.job_id)
+                try:
+                    grant, _, _ = self.hybrid._current(
+                        session, row, op, now, execution=False
+                    )
+                    if not self.hybrid._job_matches(job, op, grant):
+                        restricted = True
+                    else:
+                        receipt = self.hybrid.current_publication(session, row, op, now)
+                        acquisition = self.hybrid.status(op, job)
+                except (ProfileError, InputError, ValidationError):
+                    restricted = True
+        else:
+            op = None
+        if restricted:
+            availability = "restricted"
+            acquisition = None
+        elif (
             include_findings
             and row.stop_reason in PUBLIC_RESULTS
             and row.revision is not None
         ):
-            scope = Scope("partner", row.company_id)
-            lock_scope(session, scope)
-            now = database_now(session)
-            reason = self.guard_rights(session, row, scope, now)
-            if op is not None and op.publication is not None:
-                try:
-                    receipt = self.hybrid.current_publication(session, row, op, now)
-                except (ProfileError, InputError, ValidationError):
-                    reason = reason or ("review_required", "acquisition_rights_changed")
-                    receipt = None
-            else:
-                receipt = None
-            if reason is None and (
-                viewer is None or authority(session, scope, *viewer, now)
+            state = EvidenceState.model_validate(row.evidence)
+            gaps = result_gaps(state, row.stop_reason)
+            if (
+                row.mode == "hybrid"
+                and acquisition_gap(state)
+                and not state.acquired_research_leads
             ):
-                state = EvidenceState.model_validate(row.evidence)
-                gaps = result_gaps(state, row.stop_reason)
-                if (
-                    row.mode == "hybrid"
-                    and acquisition_gap(state)
-                    and not state.acquired_research_leads
-                ):
-                    if op is None:
-                        gaps.append(
-                            Gap(
-                                code="approved_source_required",
-                                disposition="restricted",
-                                next_step="Select a matching reviewed capability or ask Data Operations to approve the required source and research purpose.",
-                            )
+                if op is None:
+                    gaps.append(
+                        Gap(
+                            code="approved_source_required",
+                            disposition="restricted",
+                            next_step="Select a matching reviewed capability or ask Data Operations to approve the required source and research purpose.",
                         )
-                    elif op.state != "evidence_available":
-                        gaps.append(
-                            Gap(
-                                code="acquisition_gap_unresolved",
-                                disposition="missing",
-                                next_step="Review the linked collection outcome for this topic and platform.",
-                            )
+                    )
+                elif op.state != "evidence_available":
+                    gaps.append(
+                        Gap(
+                            code="acquisition_gap_unresolved",
+                            disposition="missing",
+                            next_step="Review the linked collection outcome for this topic and platform.",
                         )
-                result = AgentResult(evidence=state, gaps=gaps)
-                publication = receipt
-                availability = "available"
-            else:
-                availability = "restricted"
+                    )
+            if state.recommendation and state.recommendation.decisions:
+                # Stored evidence keys are resolved only by the rights-checked Inspector.
+                state.recommendation = state.recommendation.model_copy(
+                    update={"decisions": None}
+                )
+            result = AgentResult(evidence=state, gaps=gaps)
+            publication = receipt
+            availability = "available"
         return AgentStatus(
             id=row.id,
             mode=row.mode,
-            campaign_id=row.campaign_id,
+            campaign_id=None if restricted else row.campaign_id,
             planner_version=row.planner_version,
             tool_version=row.tool_version,
             phase=row.phase,
             stop_reason=row.stop_reason,
-            decision_policy=row.decision_policy,
-            catalog_revision=row.revision,
+            decision_policy=None if restricted else row.decision_policy,
+            catalog_revision=None if restricted else row.revision,
             created_at=row.created_at,
             updated_at=row.updated_at,
             deadline=row.deadline,
-            budget=row.budget,
-            usage={**row.usage, "external_requests": acquisition.requests}
+            budget=None if restricted else row.budget,
+            usage=None
+            if restricted
+            else {**row.usage, "external_requests": acquisition.requests}
             if acquisition
             else row.usage,
-            events=row.events,
-            proposal=snapshot.proposal,
+            events=[Event(at=event["at"], kind=event["kind"]) for event in row.events]
+            if restricted
+            else row.events,
+            proposal=None if restricted else confirmed(row).proposal,
             current_findings=availability,
             result=result,
             acquisition=acquisition,
@@ -766,16 +779,33 @@ class AgentRuns:
                     context, attempt.action, state
                 )
             updated = EvidenceState.model_validate(output.model_dump(mode="json"))
-            data = updated.model_dump(mode="json")
             previous = state.model_dump(mode="json")
-            delta = updated.model_dump_json(
-                include={key for key in data if data[key] != previous[key]}
-            )
-            response_bytes = len(delta.encode())
+
+            def projection():
+                data = updated.model_dump(mode="json")
+                delta = updated.model_dump_json(
+                    include={key for key in data if data[key] != previous[key]}
+                )
+                return (
+                    data,
+                    len(delta.encode()),
+                    len(updated.model_dump_json().encode()),
+                )
+
+            data, response_bytes, state_bytes = projection()
             if (
-                response_bytes > RESPONSE_BYTES
-                or len(updated.model_dump_json().encode()) > STATE_BYTES
+                (response_bytes > RESPONSE_BYTES or state_bytes > STATE_BYTES)
+                and updated.recommendation
+                and updated.recommendation.decisions
+                and attempt.action.tool == "evaluate_campaign"
             ):
+                # Preserve accepted tool budgets and the commercial decision. The
+                # Inspector reports limited provenance when this optional basis cannot fit.
+                updated.recommendation = updated.recommendation.model_copy(
+                    update={"decisions": None}
+                )
+                data, response_bytes, state_bytes = projection()
+            if response_bytes > RESPONSE_BYTES or state_bytes > STATE_BYTES:
                 self.checkpoint(run_id, claim, attempt, reason="response_limit")
                 return
             self.checkpoint(

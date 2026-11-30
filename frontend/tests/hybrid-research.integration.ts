@@ -74,7 +74,7 @@ test('A — approved Hybrid Research completes from the local catalog without a 
   await expect(page.getByText('Research complete', { exact: true }).first()).toBeVisible({ timeout: 40000 });
   const result = await status(page, id);
   expect(result.acquisition).toBeNull();
-  expect(result.usage.external_requests).toBe(0);
+  expect(result.usage?.external_requests).toBe(0);
   expect(result.result?.evidence.recommendation?.full.selected.length).toBeGreaterThan(0);
   await screenshot(page, 'A-hybrid-local');
 });
@@ -86,6 +86,7 @@ test('B C F G — verifies a real linked collection, research receipt, mobile re
   const id = await start(page);
   await page.getByRole('button', { name: 'Activity', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Linked acquisition' })).toBeVisible({ timeout: 40000 });
+  await screenshot(page, 'B-live-acquisition-progress');
   await page.getByRole('button', { name: 'Overview', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Research evidence from collection' })).toBeVisible({ timeout: 40000 });
   await expect(page.getByText('More evidence needed', { exact: true }).first()).toBeVisible();
@@ -118,6 +119,8 @@ test('B C F G — verifies a real linked collection, research receipt, mobile re
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await screenshot(page, 'G-reopened-mobile');
 
+  await page.getByRole('button', { name: 'Compare', exact: true }).click();
+  await expect(page.getByText('Track B stayed unchanged.', { exact: false })).toBeVisible();
   const scopeRoute = base + '/operator/agent-acquisition/capabilities';
   const headers = { Authorization: 'Bearer ' + operator };
   const response = await page.request.get(scopeRoute + '?company_id=hybrid-browse', { headers });
@@ -127,6 +130,7 @@ test('B C F G — verifies a real linked collection, research receipt, mobile re
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.getByRole('alert').filter({ hasText: /original authority or catalog evidence changed/ })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Research evidence from collection' })).toHaveCount(0);
+  await expect(page.getByText('Track B stayed unchanged.', { exact: false })).toHaveCount(0);
   await screenshot(page, 'F-current-rights');
 });
 
@@ -136,7 +140,7 @@ test('D — reports missing approved scope without an HTTP request', async ({ pa
   await expect(page.getByText(/Select a matching reviewed capability/)).toBeVisible({ timeout: 40000 });
   const result = await status(page, id);
   expect(result.acquisition).toBeNull();
-  expect(result.usage.external_requests).toBe(0);
+  expect(result.usage?.external_requests).toBe(0);
   await screenshot(page, 'D-blocked');
 });
 

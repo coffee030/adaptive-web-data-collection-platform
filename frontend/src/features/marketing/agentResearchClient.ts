@@ -43,10 +43,10 @@ export interface AgentStatus extends Omit<AgentSummary, 'objective'> {
   updated_at: string;
   deadline: string;
   catalog_revision: string | null;
-  budget: { tool_attempts: number; planner_decisions: number; query_expansions: number; external_requests: number };
-  usage: { tool_attempts: number; planner_decisions: number; query_expansions: number; accepted_results: number; external_requests: number };
+  budget: { tool_attempts: number; planner_decisions: number; query_expansions: number; external_requests: number } | null;
+  usage: { tool_attempts: number; planner_decisions: number; query_expansions: number; accepted_results: number; external_requests: number } | null;
   events: { at: string; kind: string; tool?: string; attempt?: number; code?: string }[];
-  proposal: ResearchProposal;
+  proposal: ResearchProposal | null;
   current_findings: 'pending' | 'available' | 'restricted' | 'unavailable';
   result: {
     gaps: { code: string; disposition: string; next_step: string; creator_id: string | null }[];

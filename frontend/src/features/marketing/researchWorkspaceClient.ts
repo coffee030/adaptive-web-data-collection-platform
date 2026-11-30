@@ -41,12 +41,24 @@ export type EvidenceSelector =
 export type EvidenceInspection = {
   title: string; creator_id: string | null; qualification: 'qualified' | 'excluded' | 'research_lead';
   verified_linkage: boolean | null; limitations: string[];
+  provenance?: 'linked' | 'limited' | 'no_commercial_assessment';
+  strategies?: {
+    strategy: 'full' | 'test'; eligible: boolean; selected: boolean; limitations: string[]; blockers: string[];
+    plan: 'optimal' | 'infeasible' | 'needs_evidence' | 'search_limit'; placements: number;
+    historical_observations: number | null; additional_historical_observations: number;
+  }[];
+  more_citations?: boolean;
   citations: {
     id: string; dataset_id: string | null; category: string; attribution: string | null;
     observed_at: string | null; captured_at: string | null; published_at: string | null;
     valid_until: string | null; validity: 'current'; synthetic: boolean | null; verified_linkage: boolean | null;
     compatible: boolean | null; observation: { views: number | null; likes: number | null; comments: number | null;
       window_end: string; scope: string | null } | null; excerpt: string | null; limitations: string[];
+    measurement_availability?: 'missing' | 'observed' | 'unavailable' | null;
+    measurement_compatibility?: 'comparable' | 'incompatible' | 'unknown' | null;
+    campaign_applicability?: 'applicable' | 'not_applicable' | 'insufficient_evidence' | 'not_evaluated' | null;
+    evidence_role?: 'decision_basis' | 'comparison_basis' | 'additional_evidence' | 'unconfirmed_basis';
+    decision_uses?: { strategy: 'full' | 'test' | 'comparison'; role: string; requirement: string | null }[];
   }[];
 };
 

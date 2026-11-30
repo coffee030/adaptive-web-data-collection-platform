@@ -15,6 +15,7 @@ export class ApiError extends Error {
 const baseUrl = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '');
 const timeoutMs = 10_000;
 let activeCompany: string | undefined;
+let companyScopeRevision = 0;
 let operatorCredential = '';
 export function getOperatorCredential() { return operatorCredential; }
 export function setOperatorCredential(value: string) { operatorCredential = value; }
@@ -23,7 +24,10 @@ export function lockOperator() {
   window.dispatchEvent(new Event('harbourline-operator-locked'));
 }
 export function getCompanyScope() { return activeCompany; }
-export function setCompanyScope(id: string | undefined) { activeCompany = id; }
+export function setCompanyScope(id: string | undefined) {
+  if (id !== activeCompany) companyScopeRevision++;
+  activeCompany = id;
+}
 
 async function responseError(response: Response) {
   const body: unknown = await response.json().catch(() => null);
@@ -105,6 +109,12 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit,
   const combinedSignal = AbortSignal.any([signal, timeout]);
   try {
     const companyScoped = path.startsWith('/marketing/intelligence/partner/') || (path.startsWith('/marketing/companies/') && path !== '/marketing/companies/session');
+    const scopeRevision = companyScopeRevision;
+    const requireCurrentScope = () => {
+      if (companyScoped && scopeRevision !== companyScopeRevision) {
+        throw new ApiError('http', 409, 'company_changed');
+      }
+    };
     const companyHeader: Record<string,string> = companyScoped && activeCompany ? { 'X-Harbourline-Company': activeCompany } : {};
     const coreCredential = operatorCredential && target === '/api/v1' && !path.startsWith('/marketing/')
       ? operatorCredential : '';
@@ -121,6 +131,7 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit,
     });
     if (!response.ok) {
       const problem = await responseError(response);
+      requireCurrentScope();
       if (activeOperatorRequest && sentCredential === operatorCredential &&
           (problem.code === 'pilot_operator_login' || problem.code === 'operator_required')) lockOperator();
       if (companyScoped && activeCompany && companyHeader['X-Harbourline-Company'] === activeCompany &&
@@ -129,11 +140,14 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit,
       }
       throw problem;
     }
+    let data: T;
     try {
-      return await read(response);
+      data = await read(response);
     } catch {
       throw new ApiError('invalid-response');
     }
+    requireCurrentScope();
+    return data;
   } catch (error) {
     signal.throwIfAborted();
     if (timeout.aborted) throw new ApiError('timeout');

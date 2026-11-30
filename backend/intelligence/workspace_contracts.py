@@ -225,6 +225,32 @@ class Observation(StrictModel):
     scope: str | None
 
 
+class DecisionUse(StrictModel):
+    strategy: Literal["full", "test", "comparison"]
+    role: Literal[
+        "identity_checked",
+        "ranking_content",
+        "qualification_requirement",
+        "historical_comparison",
+        "audience_checked",
+        "quotation_checked",
+        "allocation_quote",
+    ]
+    requirement: str | None = None
+
+
+class StrategyExplanation(StrictModel):
+    strategy: Literal["full", "test"]
+    eligible: bool
+    selected: bool
+    limitations: list[str]
+    blockers: list[str]
+    plan: Literal["optimal", "infeasible", "needs_evidence", "search_limit"]
+    placements: int
+    historical_observations: int | None = None
+    additional_historical_observations: int = 0
+
+
 class EvidenceCitation(StrictModel):
     id: str
     dataset_id: str | None = None
@@ -247,6 +273,22 @@ class EvidenceCitation(StrictModel):
     verified_linkage: bool | None = None
     compatible: bool | None = None
     observation: Observation | None = None
+    measurement_availability: Literal["missing", "observed", "unavailable"] | None = (
+        None
+    )
+    measurement_compatibility: (
+        Literal["comparable", "incompatible", "unknown"] | None
+    ) = None
+    campaign_applicability: (
+        Literal[
+            "applicable", "not_applicable", "insufficient_evidence", "not_evaluated"
+        ]
+        | None
+    ) = None
+    decision_uses: list[DecisionUse] = Field(default_factory=list)
+    evidence_role: Literal[
+        "decision_basis", "comparison_basis", "additional_evidence", "unconfirmed_basis"
+    ] = "unconfirmed_basis"
     excerpt: str | None = None
     limitations: list[str] = Field(default_factory=list)
 
@@ -259,6 +301,11 @@ class EvidenceInspection(StrictModel):
     verified_linkage: bool | None = None
     limitations: list[str]
     citations: list[EvidenceCitation]
+    provenance: Literal["linked", "limited", "no_commercial_assessment"] = (
+        "no_commercial_assessment"
+    )
+    strategies: list[StrategyExplanation] = Field(default_factory=list)
+    more_citations: bool = False
 
 
 class CreatorSelection(StrictModel):

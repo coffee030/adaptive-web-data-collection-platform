@@ -113,8 +113,9 @@ function ContinuationForm({ parent, onOpen, onBack, onHistory }: {
   useEffect(() => {
     const check = () => { if (document.visibilityState === 'visible') retry(); };
     window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
     const timer = window.setInterval(check, 60_000);
-    return () => { window.removeEventListener('focus', check); window.clearInterval(timer); };
+    return () => { window.removeEventListener('focus', check); document.removeEventListener('visibilitychange', check); window.clearInterval(timer); };
   }, [retry]);
   if (result.state === 'loading') return <p role="status" className="rc-message">Checking the parent research…</p>;
   if (result.state === 'error' || !result.data.actions.includes('continue')) return <Panel title="Continuation unavailable">
@@ -176,7 +177,7 @@ export function ResearchCampaign() {
     </>} />
     <div className="rc-layout">
       <div>
-        {parent ? <ContinuationForm key={company.id + '/' + parent.mode + '/' + parent.id}
+        {parent ? <ContinuationForm key={company.id + '/' + company.username + '/' + parent.mode + '/' + parent.id}
           parent={parent} onOpen={started} onBack={() => open(parent)} onHistory={refreshHistory} /> :
           selected ? <ResearchWorkspaceRun key={company.id + '/' + company.username + '/' + mode + '/' + selected}
             id={selected} mode={mode} onOpen={open}

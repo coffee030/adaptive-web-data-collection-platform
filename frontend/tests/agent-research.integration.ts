@@ -106,6 +106,12 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   await page.keyboard.press('Enter');
   await expect(page.getByRole('region', { name: 'Evidence inspector' })).toBeFocused();
   await expect(page.getByText('Verified account linkage', { exact: true })).toBeVisible();
+  const inspector = page.getByRole('region', { name: 'Evidence inspector' });
+  await expect(inspector.getByRole('heading', { name: 'Full budget' })).toBeVisible();
+  await expect(inspector.getByRole('heading', { name: 'Test budget' })).toBeVisible();
+  await expect(inspector.getByText('Decision evidence', { exact: true }).first()).toBeVisible();
+  await expect(inspector.getByText(/Full budget · Quote used for allocation/)).toBeVisible();
+  await expect(inspector.getByText(/Comparable measurement/).first()).toBeVisible();
   await screenshot(page, 'A-inspector');
   await page.keyboard.press('Escape');
   await expect(inspect).toBeFocused();
@@ -165,6 +171,33 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   await expect(page.getByRole('button', { name: /Open continuation/ })).toBeVisible();
   await expect(page.getByRole('button', { name: /Open parent research/ })).toHaveCount(0);
   await page.unroute(childPath);
+
+  let releaseCompany!: () => void;
+  let heldResponse!: () => void;
+  const companyHold = new Promise<void>(resolve => { releaseCompany = resolve; });
+  const responseHeld = new Promise<void>(resolve => { heldResponse = resolve; });
+  const oldCompanyPath = '**/research-workspace/agent/' + id;
+  await page.route(oldCompanyPath, async route => {
+    const response = await route.fetch();
+    heldResponse();
+    await companyHold;
+    await route.fulfill({ response }).catch(() => {});
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Check current status' }).click();
+  await responseHeld;
+  const switchAccount = await page.request.post(company + '/session', {
+    data: { username: 'agent-empty', password },
+  });
+  expect(switchAccount.ok()).toBeTruthy();
+  await page.evaluate(() => {
+    const channel = new BroadcastChannel('harbourline-signin');
+    channel.postMessage('changed');
+    channel.close();
+  });
+  await expect(page.getByText('This research is unavailable in your company workspace.')).toBeVisible();
+  releaseCompany();
+  await expect(page.getByRole('heading', { name: title, exact: true })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Campaign recommendation' })).toHaveCount(0);
 });
 
 test('B — shows useful leads when target-market evidence is missing', async ({ page }) => {
@@ -189,7 +222,7 @@ test('C — stops after bounded expansion when the company catalog is empty', as
   await expect(page.getByRole('heading', { name: 'Local catalog coverage' })).toBeVisible();
   const result = await receipt(page, id);
   expect(accepted(result)).toEqual(['search_creators', 'search_creators', 'inspect_catalog_coverage']);
-  expect(result.usage.query_expansions).toBe(1);
+  expect(result.usage?.query_expansions).toBe(1);
   expect(result.result?.evidence.coverage?.profiles).toBe(0);
   expect(await (await page.request.get(research)).json()).toEqual([]);
   await screenshot(page, 'C-empty-catalog');
@@ -211,7 +244,7 @@ test('D — cancels on mobile and reopens without a result', async ({ page }) =>
   const reopened = await receipt(page, id);
   expect(reopened.stop_reason).toBe('cancelled');
   expect(reopened.result).toBeNull();
-  expect(reopened.usage.accepted_results).toBe(cancelled.usage.accepted_results);
+  expect(reopened.usage?.accepted_results).toBe(cancelled.usage?.accepted_results);
   await screenshot(page, 'D-cancelled-mobile');
 });
 

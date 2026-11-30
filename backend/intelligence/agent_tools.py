@@ -42,6 +42,7 @@ from .contracts import DiscoveryFilter
 from .discovery import discover
 from .optimizer import Plan
 from .qualification import POLICIES, Pilot, qualifying_measurements, qualifying_posts
+from .decision_evidence import DecisionReview
 from .recommend import recommend
 from .research_analysis import discovery_queries, reviewed_catalog
 from .research_preparation_contracts import ConfirmedCriteriaSnapshot
@@ -312,12 +313,14 @@ def evaluate(
     campaign = context.campaign
     policy = POLICIES.get(context.snapshot.decision_policy)
     test_cap = campaign.budget_minor * context.brief.test_share // 100
+    evidence_ids = frozenset(action.creator_ids) if policy else frozenset()
     full = recommend(
         context.catalog,
         campaign,
         "partner",
         None,
         expected_cap=policy.full_cap if policy else None,
+        evidence_ids=evidence_ids,
     )
     test = recommend(
         context.catalog,
@@ -325,8 +328,34 @@ def evaluate(
         "partner",
         None,
         expected_cap=policy.test_cap if policy else None,
+        evidence_ids=evidence_ids,
     )
+    decisions = {}
+    if policy:
+
+        def review(report, row, *, shared=False):
+            return DecisionReview(
+                basis=None if shared else row.decision_basis,
+                shares_full_basis=shared,
+                eligible=row.eligible,
+                selected=row.creator_id in report.plan.selected,
+                limitations=row.limitations,
+                blockers=report.decision_blockers or [],
+                plan=report.plan.status,
+                placements=len(report.plan.selected),
+            )
+
+        test_rows = {row.creator_id: row for row in test.recommendations}
+        for row in full.recommendations:
+            test_row = test_rows[row.creator_id]
+            decisions[row.creator_id] = (
+                review(full, row),
+                review(
+                    test, test_row, shared=row.decision_basis == test_row.decision_basis
+                ),
+            )
     summary = Recommendation(
+        decisions=decisions or None,
         currency=campaign.currency,
         full_cap_minor=campaign.budget_minor,
         test_cap_minor=test_cap,
