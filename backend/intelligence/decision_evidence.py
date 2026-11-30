@@ -1,18 +1,19 @@
 """Compact evidence keys captured by the original commercial evaluation."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
 
-from .catalog import Evidence
+if TYPE_CHECKING:
+    from .catalog import Evidence
 from .contracts import Ref, StrictModel
 
 EvidenceKey = tuple[Ref, Ref]
 HISTORY_REFERENCE_LIMIT = 6
 
 
-def evidence_key(evidence: Evidence) -> EvidenceKey:
+def evidence_key(evidence: "Evidence") -> EvidenceKey:
     return evidence.dataset_id, evidence.row_id
 
 
