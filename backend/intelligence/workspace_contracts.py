@@ -120,6 +120,15 @@ class AcquiredLead(StrictModel):
     synthetic: bool
 
 
+class StandardSource(StrictModel):
+    key: str
+    name: str
+    state: str
+    pending: bool
+    error: str | None = None
+    observed_at: str | None = None
+
+
 class WorkspaceRun(StrictModel):
     version: Literal["workspace-v1"] = "workspace-v1"
     run: RunSummary
@@ -139,6 +148,7 @@ class WorkspaceRun(StrictModel):
     actions: list[Action]
     agent: AgentResult | None = None
     standard: StandardFindings | None = None
+    standard_sources: list[StandardSource] = Field(default_factory=list)
     acquisition: Acquisition | None = None
     activity: list[Milestone] = Field(default_factory=list)
     acquired_leads: list[AcquiredLead] = Field(default_factory=list)

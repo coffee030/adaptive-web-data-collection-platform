@@ -34,6 +34,7 @@ from .workspace_contracts import (
     RunRef,
     RunSummary,
     StandardFindings,
+    StandardSource,
     WorkspaceRun,
 )
 
@@ -287,6 +288,8 @@ class Workspace:
                     and row.decision_policy == policy
                 ):
                     view.actions.append("refresh")
+        if view.run.lifecycle == "restricted":
+            return view
         try:
             if ref.mode == "standard":
                 self.standard_view(row, view)
@@ -325,6 +328,9 @@ class Workspace:
             if snapshot is not None:
                 view.actions.append("compare")
             view.result_revision = row.revision
+            view.standard_sources = [
+                StandardSource.model_validate(item) for item in row.sources
+            ]
         self.show_brief(view, row, snapshot)
 
     def agent_view(self, row, view, now):

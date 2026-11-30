@@ -10,6 +10,7 @@ import { ScenarioCurrencyReview, type ScenarioChoice } from './ResearchScenarioC
 import type { BusinessBrief, Provenance, ResearchPreview, ResearchReviewDecisions, ResearchRun } from './researchClient';
 import { ScenarioFields, readScenario } from './ScenarioFields';
 import { useResearchPreparation } from './useResearchPreparation';
+import { modeLabel, preparationMode, type RunRef } from './researchWorkspaceClient';
 import { useMarketing } from './workspace';
 
 export type BriefSeed = Partial<Omit<BusinessBrief, 'campaign'>> & {
@@ -32,20 +33,28 @@ export function BriefForm({
   initialDestination,
   onOpen,
   onHistory,
+  parent,
 }: {
   initial: BriefSeed | null;
   query: string;
   initialDestination: string | null;
   onOpen: (id: string, mode: ResearchMode) => void;
   onHistory: () => void;
+  parent?: RunRef;
 }) {
   const { draft, campaignReceipt, otherDrafts, path } = useMarketing();
-  const session = useResearchPreparation(onOpen, onHistory);
+  const session = useResearchPreparation(onOpen, onHistory, parent);
   const review = useRef<HTMLDivElement>(null);
   const errorRegion = useRef<HTMLParagraphElement>(null);
   const previewButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState('');
-  const [mode, setMode] = useState<ResearchMode>('legacy');
+  const [mode, setMode] = useState<ResearchMode>(parent ? preparationMode(parent.mode) : 'legacy');
+  function selectMode(next: ResearchMode) {
+    if (mode === next) return;
+    setMode(next);
+    setAcquisitionChoice(null);
+    if (parent && session.proposal) void session.preview(session.proposal.preparation, '', next);
+  }
   const [acquisitionChoice, setAcquisitionChoice] = useState<{ proposal: ResearchPreview; scope: AcquisitionConsent | null } | null>(null);
   const reviewedChoice = acquisitionChoice?.proposal === session.proposal ? acquisitionChoice : null;
   const [touched, setTouched] = useState(new Set<keyof Provenance>());
@@ -261,7 +270,7 @@ export function BriefForm({
       campaign_id: destination === 'new' ? session.reservation : destination === 'standalone' ? null : destination,
       provenance,
       decisions: languageRemoved ? { language: { language: null, require_language: false } } : {},
-    });
+    }, '', mode);
   }
   function useExample() {
     invalidate();
@@ -284,7 +293,7 @@ export function BriefForm({
   return (
     <div className="rc-result">
       <Panel
-        title={initial?.previous ? 'Adjust research brief' : savedCampaign ? 'Research this campaign' : 'Write a research brief'}
+        title={parent ? 'Prepare a research continuation' : initial?.previous ? 'Adjust research brief' : savedCampaign ? 'Research this campaign' : 'Write a research brief'}
         description={
           savedCampaign
             ? 'Review your saved campaign details and fill in the remaining research criteria.'
@@ -685,6 +694,7 @@ export function BriefForm({
               </details>
             )}
           </fieldset>
+          {parent && <p className="rc-footnote">Parent research · {modeLabel[parent.mode]} · {parent.id.slice(0, 8)}. Review and confirm the new brief to create a linked run.</p>}
           {initial?.previous && (
             <details className="rc-method">
               <summary>Earlier research used to prefill this brief</summary>
@@ -722,16 +732,19 @@ export function BriefForm({
         <div ref={review} tabIndex={-1} aria-label="Research criteria preview">
           {session.proposal.execution.status === 'ready' && <fieldset className="rc-agent-mode">
             <legend>Research mode</legend>
-            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'legacy'} onChange={() => setMode('legacy')} /> Standard research</label>
-            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'agent'} onChange={() => setMode('agent')} /> Agent Research Mode</label>
-            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'hybrid'} onChange={() => { setAcquisitionChoice(null); setMode('hybrid'); }} /> Hybrid Research</label>
-            {mode === 'agent' && <p>Search and evaluate company evidence locally.</p>}
+            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'legacy'} onChange={() => selectMode('legacy')} /> Standard Research</label>
+            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'agent'} onChange={() => selectMode('agent')} /> Local Agent Research</label>
+            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'hybrid'} onChange={() => selectMode('hybrid')} /> Hybrid Research</label>
+            <p>{mode === 'legacy' ? 'Review company evidence and existing approved research sources using the standard workflow.' :
+              mode === 'agent' ? 'Search and evaluate company evidence locally with no external acquisition.' :
+                'Review company evidence first. You can authorise one approved collection or use existing evidence only.'}</p>
           </fieldset>}
           {mode === 'hybrid' && session.proposal.execution.status === 'ready' && <HybridConsent
             key={session.proposal.fingerprint}
             proposal={session.proposal}
             onChoice={scope => setAcquisitionChoice({ proposal: session.proposal!, scope })}
           />}
+          {session.followup && <CriteriaChanges changes={session.followup.changes} />}
           <ResearchCriteriaReview
             key={session.proposal.fingerprint}
             proposal={session.proposal}
@@ -739,7 +752,7 @@ export function BriefForm({
             createCampaign={createCampaign}
             onDecision={(decision: ResearchReviewDecisions) => {
               const preparation = session.proposal!.preparation;
-              void session.preview({ ...preparation, decisions: { ...preparation.decisions, ...decision } });
+              void session.preview({ ...preparation, decisions: { ...preparation.decisions, ...decision } }, '', mode);
             }}
             confirmationDisabled={mode === 'hybrid' && reviewedChoice === null}
             onConfirm={() => session.confirm(session.proposal!, createCampaign, mode, mode === 'hybrid' ? reviewedChoice?.scope ?? undefined : undefined)}
@@ -750,3 +763,33 @@ export function BriefForm({
     </div>
   );
 }
+
+const changeLabels: Record<string, string> = {
+  'campaign.budget_minor': 'Campaign budget (minor units)',
+  'campaign.currency': 'Currency',
+  'campaign.platform': 'Primary platform',
+  'campaign.market': 'Market',
+  'campaign.language': 'Language',
+  'campaign.objective': 'Objective',
+  'campaign.deliverable': 'Deliverable',
+};
+
+function CriteriaChanges({ changes }: { changes: import('./researchWorkspaceClient').FollowupPreview['changes'] }) {
+  return <section className="rc-message" aria-label="Changes from the previous research">
+    <h3>Changes from the previous research</h3>
+    {changes === null ? <p>A comparison is unavailable under the current research scope.</p> :
+      changes.length === 0 ? <p>The effective brief matches the previous research.</p> :
+        <ul className="rc-agent-list">{changes.map(change => <li key={change.field}>
+          <strong>{changeLabels[change.field] ?? change.field.replace('campaign.', '').replaceAll('_', ' ')}</strong>
+          <p>Previous · {formatChange(change.previous)}<br />Proposed · {formatChange(change.proposed)}</p>
+        </li>)}</ul>}
+  </section>;
+}
+
+function formatChange(value: unknown): string {
+  if (value == null) return 'Unspecified';
+  if (typeof value === 'string') return value.replaceAll('_', ' ');
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  return typeof value === 'number' ? value.toLocaleString() : JSON.stringify(value) ?? 'Unavailable';
+}
+

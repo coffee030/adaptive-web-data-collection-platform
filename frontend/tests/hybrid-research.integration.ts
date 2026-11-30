@@ -84,26 +84,34 @@ test('B C F G — verifies a real linked collection, research receipt, mobile re
   await prepare(page, 'hybrid-browse', title);
   await screenshot(page, 'B-authorization');
   const id = await start(page);
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Linked acquisition' })).toBeVisible({ timeout: 40000 });
+  await page.getByRole('button', { name: 'Overview', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Research evidence from collection' })).toBeVisible({ timeout: 40000 });
   await expect(page.getByText('More evidence needed', { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Obtain verified account linkage/)).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Campaign recommendation' })).toHaveCount(0);
-  await page.getByText('Publication receipt', { exact: true }).click();
+  await screenshot(page, 'B-C-published');
+  await page.getByRole('button', { name: 'Compare', exact: true }).click();
+  await expect(page.getByText('Track B stayed unchanged.', { exact: false })).toBeVisible();
+  await screenshot(page, 'C-impact');
+  await page.getByRole('button', { name: 'Evidence', exact: true }).click();
+  await page.getByRole('button', { name: /^Inspect / }).first().click();
+  await expect(page.getByText('Unverified account linkage', { exact: true })).toBeVisible();
+  await screenshot(page, 'C-evidence-inspector');
   const result = await status(page, id);
   expect(result.acquisition?.requests).toBe(4);
   expect(result.publication?.records[0]?.synthetic).toBe(true);
   expect(result.events.map(event => event.kind)).toEqual(expect.arrayContaining([
     'acquisition_authorized', 'collection_queued', 'collection_running', 'publication_pending', 'revision_transition', 'replanned',
   ]));
-  await screenshot(page, 'B-C-published');
-
   await page.getByRole('button', { name: 'New research', exact: true }).click();
-  await page.getByRole('button', { name: new RegExp(title) }).click();
+  await page.getByRole('button', { name: /Hybrid Research/ }).click();
   await expect(page).toHaveURL(new RegExp(id));
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole('heading', { name: 'Research evidence from collection' })).toBeVisible();
-  const receipt = page.getByText('Publication receipt', { exact: true });
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
+  const receipt = page.getByText('Publication receipt and collection details', { exact: true });
   await receipt.focus();
   await expect(receipt).toBeFocused();
   await page.keyboard.press('Enter');
@@ -116,7 +124,7 @@ test('B C F G — verifies a real linked collection, research receipt, mobile re
   expect(response.ok()).toBe(true);
   const reviewed = (await response.json())[0];
   expect((await page.request.post(scopeRoute + '/' + reviewed.id + '/revoke', { headers })).ok()).toBe(true);
-  await page.reload();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.getByRole('alert').filter({ hasText: /original authority or catalog evidence changed/ })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Research evidence from collection' })).toHaveCount(0);
   await screenshot(page, 'F-current-rights');
@@ -136,14 +144,15 @@ test('E — cancels an owned linked job and reopens the receipt', async ({ page 
   const title = 'Synthetic cancellation campaign';
   await prepare(page, 'hybrid-cancel', title);
   const id = await start(page);
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Linked acquisition' })).toBeVisible({ timeout: 40000 });
-  await page.getByRole('button', { name: 'Cancel agent research' }).click();
+  await page.getByRole('button', { name: 'Cancel research' }).click();
   await expect(page.getByText('Research cancelled', { exact: true }).first()).toBeVisible();
   const result = await status(page, id);
   expect(result.publication).toBeNull();
   expect(result.acquisition?.job_state).toBe('cancelled');
   await page.getByRole('button', { name: 'New research', exact: true }).click();
-  await page.getByRole('button', { name: new RegExp(title) }).click();
+  await page.getByRole('button', { name: /Hybrid Research/ }).click();
   await expect(page).toHaveURL(new RegExp(id));
   await expect(page.getByText('Research cancelled', { exact: true }).first()).toBeVisible();
   await screenshot(page, 'E-cancelled');

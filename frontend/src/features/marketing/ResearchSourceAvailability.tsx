@@ -12,7 +12,7 @@ const states: Record<string, string> = {
 
 export function ResearchSourceAvailability({ sources, onRefresh, refreshing }: {
   sources: ResearchRun['sources'];
-  onRefresh: () => void;
+  onRefresh?: () => void;
   refreshing: boolean;
 }) {
   const recorded = sources ?? [];
@@ -33,9 +33,9 @@ export function ResearchSourceAvailability({ sources, onRefresh, refreshing }: {
             ))}
           </ul>
         )}
-        <button className="studio-secondary" disabled={refreshing} onClick={onRefresh}>
+        {onRefresh && <button className="studio-secondary" disabled={refreshing} onClick={onRefresh}>
           {refreshing ? 'Requesting evidence refresh…' : 'Refresh evidence for this run'}
-        </button>
+        </button>}
       </div>
     </Panel>
   );

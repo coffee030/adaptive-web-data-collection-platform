@@ -14,7 +14,7 @@ import {
 } from './intelligence';
 import { CriteriaSummary } from './ResearchCriteriaReview';
 import { ResearchSourceAvailability } from './ResearchSourceAvailability';
-import type { BusinessBrief, ResearchCriteriaMetadata, ResearchRun } from './researchClient';
+import type { BusinessBrief, ResearchCriteriaMetadata, ResearchProposal, ResearchRun } from './researchClient';
 
 interface Finding {
   id: string;
@@ -207,9 +207,9 @@ function EvidenceList({ report }: { report: ResearchReport }) {
                 {item.tier === 'context' ? 'Background evidence' : 'Direct example'}
                 {item.scope_notes.length > 0 && ' · ' + item.scope_notes.join(' · ')}
               </p>
-              <a className="rc-work-title" href={item.url} target="_blank" rel="noreferrer">
+              {item.url ? <a className="rc-work-title" href={item.url} target="_blank" rel="noreferrer">
                 {item.title} <span aria-hidden="true">↗</span>
-              </a>
+              </a> : <strong className="rc-work-title">{item.title}</strong>}
               <div className="rc-byline">
                 {item.credit_role ||
                   (item.basis === 'identity_lead'
@@ -217,9 +217,7 @@ function EvidenceList({ report }: { report: ResearchReport }) {
                     : item.basis.includes('market_activity')
                       ? 'Published by'
                       : 'Credited to')}{' '}
-                <a href={item.profile_url} target="_blank" rel="noreferrer">
-                  {item.name}
-                </a>
+                {item.profile_url ? <a href={item.profile_url} target="_blank" rel="noreferrer">{item.name}</a> : item.name}
                 {item.credit_url && (
                   <>
                     {' '}
@@ -246,9 +244,7 @@ function EvidenceList({ report }: { report: ResearchReport }) {
               )}
               <div className="rc-origin">
                 {item.attribution && <>{item.attribution} · </>}{item.observed_at ? 'Observed ' + date(item.observed_at) : 'Observation date unknown'} ·{' '}
-                <a href={item.license_url} target="_blank" rel="noreferrer">
-                  Source licence
-                </a>
+                {item.license_url && <a href={item.license_url} target="_blank" rel="noreferrer">Source licence</a>}
                 {item.expires_at && ' · Evidence expires ' + date(item.expires_at)}
               </div>
             </li>
@@ -504,7 +500,8 @@ export function ResearchFindings({
   onUse,
   onAdjust,
   brief,
-  run,
+  proposal,
+  sources,
   onRefreshEvidence,
   refreshing,
 }: {
@@ -512,8 +509,9 @@ export function ResearchFindings({
   onUse: UseOption;
   onAdjust: () => void;
   brief: BusinessBrief;
-  run: ResearchRun;
-  onRefreshEvidence: () => void;
+  proposal: ResearchProposal | null;
+  sources: ResearchRun['sources'];
+  onRefreshEvidence?: () => void;
   refreshing: boolean;
 }) {
   const [view, setView] = useState<'sources' | 'strategy'>('sources');
@@ -523,7 +521,7 @@ export function ResearchFindings({
   const allocation = report.strategies[allocationIndex];
   const hasCompanyEvidence = report.strategies.some((strategy) => strategy.reviewed > 0);
   const lead = report.research.examples.find((item) => item.tier === 'direct');
-  const resolution = run.confirmed_criteria?.proposal.finalized;
+  const resolution = proposal?.finalized;
   const channels = report.research.requested_channels
     .map((key) => platformOptions[key as keyof typeof platformOptions] ?? key).join(', ');
   function viewStrategy(index = 0) {
@@ -533,7 +531,7 @@ export function ResearchFindings({
   const quoteRequest = lead
     ? [
         `We're researching a campaign for ${brief.product}, aimed at ${brief.audience}.`,
-        `We found “${lead.title}” on ${lead.platform} (${lead.url}). Could you confirm your role and whether you offer a ${brief.campaign.deliverable.replaceAll('_', ' ')} on ${platformOptions[brief.campaign.platform]}?`,
+        `We found “${lead.title}” on ${lead.platform}${lead.url ? ' (' + lead.url + ')' : ''}. Could you confirm your role and whether you offer a ${brief.campaign.deliverable.replaceAll('_', ' ')} on ${platformOptions[brief.campaign.platform]}?`,
         `If so, please provide a firm ${brief.campaign.currency} fee, included usage rights and quote expiry. Please identify any extra production or licensing costs.`,
         'If you are authorized to share audience and performance information, please include the market, observation period, comparable posts, measurement definitions and permission to use them for this campaign review.',
       ].join('\n\n')
@@ -600,7 +598,7 @@ export function ResearchFindings({
             ? 'Past ' + report.research.publication_window_days + ' days' : 'No publication window recorded'}</p>}
         </div>
       </Panel>
-      <ResearchSourceAvailability sources={run.sources} onRefresh={onRefreshEvidence} refreshing={refreshing} />
+      <ResearchSourceAvailability sources={sources} onRefresh={onRefreshEvidence} refreshing={refreshing} />
       <div className="rc-switch" aria-label="Report section">
         <button aria-pressed={view === 'sources'} onClick={() => setView('sources')}>
           Public examples <span>{report.research.examples.length}</span>

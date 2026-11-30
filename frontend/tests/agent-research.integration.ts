@@ -55,7 +55,7 @@ async function preview(page: Page, product = title) {
 }
 
 async function start(page: Page, mode: 'agent' | 'legacy') {
-  if (mode === 'agent') await page.getByRole('radio', { name: 'Agent Research Mode' }).check();
+  if (mode === 'agent') await page.getByRole('radio', { name: 'Local Agent Research' }).check();
   const route = mode === 'agent' ? agents : research;
   const result = page.waitForResponse((item) => item.request().method() === 'POST' && new URL(item.url()).pathname === route);
   await page.getByRole('button', { name: 'Confirm and start research', exact: true }).click();
@@ -90,11 +90,11 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   expect(run.result?.evidence.leads.map((lead) => lead.evidence.origin)).toEqual(['synthetic', 'synthetic']);
   await screenshot(page, 'A-complete-desktop');
   await page.getByRole('button', { name: 'New research', exact: true }).click();
-  await page.getByRole('button', { name: /Synthetic dining campaign/ }).click();
+  await page.getByRole('button', { name: /Local Agent Research/ }).click();
   await expect(page).toHaveURL(new RegExp(id));
   await expect(page.getByRole('heading', { name: 'Campaign recommendation' })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
-  const criteria = page.getByText('Confirmed criteria', { exact: true });
+  const criteria = page.getByText('Confirmed brief', { exact: true });
   await criteria.focus();
   await expect(criteria).toBeFocused();
   await page.keyboard.press('Enter');
@@ -121,7 +121,7 @@ test('C — stops after bounded expansion when the company catalog is empty', as
   await signIn(page, 'agent-empty');
   await preview(page, 'Synthetic empty catalog campaign');
   const id = await start(page, 'agent');
-  await expect(page.getByText('No relevant creators found', { exact: true }).first()).toBeVisible({ timeout: 40000 });
+  await expect(page.getByText('More evidence needed', { exact: true }).first()).toBeVisible({ timeout: 40000 });
   await expect(page.getByRole('heading', { name: 'Local catalog coverage' })).toBeVisible();
   const result = await receipt(page, id);
   expect(accepted(result)).toEqual(['search_creators', 'search_creators', 'inspect_catalog_coverage']);
@@ -130,7 +130,7 @@ test('C — stops after bounded expansion when the company catalog is empty', as
   expect(await (await page.request.get(research)).json()).toEqual([]);
   await screenshot(page, 'C-empty-catalog');
   await page.goto('/research?agent=' + diningRun);
-  await expect(page.getByRole('alert').filter({ hasText: 'unavailable in your current company session' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'unavailable in your company workspace' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Campaign recommendation' })).toHaveCount(0);
 });
 
@@ -139,7 +139,7 @@ test('D — cancels on mobile and reopens without a result', async ({ page }) =>
   await signIn(page, 'agent-cancel');
   await preview(page, 'Synthetic cancellation campaign');
   const id = await start(page, 'agent');
-  await page.getByRole('button', { name: 'Cancel agent research', exact: true }).click();
+  await page.getByRole('button', { name: 'Cancel research', exact: true }).click();
   await expect(page.getByText('Research cancelled', { exact: true }).first()).toBeVisible();
   const cancelled = await receipt(page, id);
   await page.reload();
@@ -159,9 +159,9 @@ test('E — keeps Standard research and reopening on the legacy workflow', async
     const response = await page.request.get(research + '/' + id);
     return (await response.json()).state;
   }, { timeout: 40000 }).toBe('ready');
-  await expect(page.getByRole('button', { name: /Synthetic legacy compatibility campaign/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Standard Research/ })).toBeVisible();
   await page.getByRole('button', { name: 'New research', exact: true }).click();
-  await page.getByRole('button', { name: /Synthetic legacy compatibility campaign/ }).click();
+  await page.getByRole('button', { name: /Standard Research/ }).click();
   await expect(page.getByRole('heading', { name: 'Synthetic legacy compatibility campaign', exact: true })).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`run=${id}`));
   const legacy = await (await page.request.get(research + '/' + id)).json();
