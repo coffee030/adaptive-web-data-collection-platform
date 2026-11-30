@@ -10,9 +10,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend.application.execution import JobExecutor
 from backend.core.evidence import LocalEvidenceStore
 from backend.core.profiles import ProfileError
+from backend.intelligence.agent_runs import AgentRuns
+from backend.intelligence.agent_tools import TOOL_TIMEOUT_SECONDS
+from backend.intelligence.hybrid_acquisition import HybridAcquisition
 from backend.intelligence.indexing import Indexing
 from backend.intelligence.research_runs import ResearchRuns
-from backend.intelligence.store import Config as IntelligenceConfig
+from backend.intelligence.store import Config as IntelligenceConfig, IntelligenceStore
 from backend.marketing.pipeline import Pipeline
 from backend.marketing.store import ResearchSettings
 from backend.persistence.database import (
@@ -24,6 +27,7 @@ from backend.persistence.database import (
 )
 
 from .celery_app import (
+    AGENT_TASK,
     INTELLIGENCE_TASK,
     MARKETING_TASK,
     RESEARCH_TASK,
@@ -37,9 +41,13 @@ LOGGER = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def worker_executor() -> JobExecutor:
+    sessions = session_factory(make_engine(database_url()))
     return JobExecutor(
-        session_factory(make_engine(database_url())),
+        sessions,
         LocalEvidenceStore(evidence_path()),
+        delegation=HybridAcquisition(
+            IntelligenceStore(sessions, IntelligenceConfig.load())
+        ).for_job,
     )
 
 
@@ -127,3 +135,24 @@ def execute_company_research(run_id: str, claim: str) -> None:
         LOGGER.warning("Discarded company research message with an invalid identity")
         return
     company_research().execute(run_uuid, token)
+
+
+@lru_cache(maxsize=1)
+def agent_research():
+    return AgentRuns(
+        IntelligenceStore(worker_executor().sessions, IntelligenceConfig.load())
+    )
+
+
+@app.task(
+    name=AGENT_TASK,
+    soft_time_limit=TOOL_TIMEOUT_SECONDS,
+    time_limit=TOOL_TIMEOUT_SECONDS + 3,
+)
+def execute_agent_research_step(run_id: str, claim: str):
+    try:
+        run_uuid, token = UUID(run_id), UUID(claim)
+    except (ValueError, TypeError, AttributeError):
+        LOGGER.warning("Discarded agent research message with an invalid identity")
+        return
+    agent_research().execute(run_uuid, token)

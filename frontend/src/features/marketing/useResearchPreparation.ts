@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ApiError, getCompanyScope } from '../../lib/api';
+import { startAgent, type AcquisitionConsent, type ResearchMode } from './agentResearchClient';
 import { blankBrief } from './contracts';
 import {
   previewResearch,
@@ -10,10 +11,26 @@ import {
   type ResearchPreview,
 } from './researchClient';
 import { useMarketing, type Draft } from './workspace';
+import { prepareWorkspaceFollowup, startWorkspaceFollowup, workspaceMode, type FollowupPreview, type RunRef } from './researchWorkspaceClient';
 
 interface Approval {
   request: ConfirmedResearchRequest;
+  mode: ResearchMode;
   draft: Draft | null;
+  acquisition?: AcquisitionConsent;
+  followup?: FollowupPreview;
+}
+
+export function confirmedRequest(reviewed: ResearchPreview, requestKey: string = crypto.randomUUID()): ConfirmedResearchRequest {
+  return {
+    ...structuredClone(reviewed.preparation),
+    request_key: requestKey,
+    confirmation: {
+      action: 'confirm',
+      version: reviewed.finalized.version,
+      proposal_fingerprint: reviewed.fingerprint,
+    },
+  };
 }
 
 function companyUnavailable(error?: ApiError) {
@@ -49,12 +66,14 @@ function campaignDraft(brief: BusinessBrief): Draft {
   };
 }
 
-export function useResearchPreparation(onOpen: (id: string) => void, onHistory: () => void) {
+export function useResearchPreparation(onOpen: (id: string, mode: ResearchMode) => void, onHistory: () => void, parent?: RunRef) {
   const { company, saveResearchCampaign } = useMarketing();
   const companyIsCurrent = () => !!company && company.id === getCompanyScope();
   const [reservation] = useState(() => crypto.randomUUID());
   const savedVersion = useRef(0);
   const [proposal, setProposal] = useState<ResearchPreview | null>(null);
+  const [followup, setFollowup] = useState<FollowupPreview | null>(null);
+  const reviewedFollowup = useRef<FollowupPreview | null>(null);
   const [progress, setProgress] = useState<'preview' | 'save' | 'submit' | null>(null);
   const [error, setError] = useState('');
   const [recovery, setRecovery] = useState<'retry' | 'identity' | 'integrity' | 'campaign' | null>(null);
@@ -77,23 +96,28 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
     if (writing.current || approval.current) return;
     advance();
     current.current = null;
+    reviewedFollowup.current = null;
+    setFollowup(null);
     setProposal(null);
     setProgress(null);
     setError('');
     setRecovery(null);
   }
 
-  async function preview(body: ResearchPreparation, message = '') {
+  async function preview(body: ResearchPreparation, message = '', mode: ResearchMode = 'legacy') {
     if (writing.current || approval.current || !companyIsCurrent()) return;
     const generation = advance();
     const controller = new AbortController();
     operation.current.controller = controller;
     current.current = null;
+    reviewedFollowup.current = null;
+    setFollowup(null);
     setProposal(null);
     setError(message);
     setProgress('preview');
     try {
-      const next = await previewResearch(body, controller.signal);
+      const linked = parent ? await prepareWorkspaceFollowup(parent, mode, body, controller.signal) : null;
+      const next = linked?.proposal ?? await previewResearch(body, controller.signal);
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
       if (
         next.preparation?.protocol !== 'confirmed-v1' ||
@@ -102,6 +126,8 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
         !['ready', 'blocked'].includes(next.execution?.status)
       ) throw new ApiError('invalid-response');
       current.current = next;
+      reviewedFollowup.current = linked;
+      setFollowup(linked);
       setProposal(next);
     } catch (cause) {
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
@@ -121,7 +147,7 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
     operation.current.controller = controller;
     setRecovery(null);
     setError('');
-    const { request, draft } = frozen;
+    const { request, draft, mode } = frozen;
     let stage: 'save' | 'submit' = draft ? 'save' : 'submit';
     setProgress(stage);
     try {
@@ -129,15 +155,19 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
         if (!saveResearchCampaign) throw new ApiError('invalid-response');
         savedVersion.current = await saveResearchCampaign(request.campaign_id, savedVersion.current, draft, controller.signal);
         if (generation !== operation.current.generation || !companyIsCurrent()) return;
-        approval.current = { request, draft: null };
+        approval.current = { ...frozen, draft: null };
       }
       stage = 'submit';
       setProgress(stage);
-      const run = await submitConfirmedResearch(request, controller.signal);
+      if (parent && !frozen.followup?.review_token) throw new ApiError('invalid-response');
+      const run = await (parent && frozen.followup?.review_token
+        ? startWorkspaceFollowup(parent, mode, request, frozen.followup.review_token, frozen.acquisition, controller.signal)
+        : mode === 'legacy' ? submitConfirmedResearch(request, controller.signal)
+          : startAgent(request, controller.signal, mode, frozen.acquisition));
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
       approval.current = null;
       current.current = null;
-      onOpen(run.id);
+      onOpen(run.id, mode);
     } catch (cause) {
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
       const problem = cause instanceof ApiError ? cause : undefined;
@@ -150,7 +180,7 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
         const { confirmation: _confirmation, request_key: _key, ...preparation } = request;
         void preview(preparation, prefix + (problem.code === 'research_confirmation_stale'
           ? 'The interpretation changed. Review the current preview and confirm again.'
-          : 'Some criteria need clarification. Review the current preview and resolve the issues.'));
+          : 'Some criteria need clarification. Review the current preview and resolve the issues.'), mode);
         return;
       }
       if (problem?.code === 'research_snapshot_invalid') {
@@ -165,6 +195,15 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
       } else if (problem?.code === 'campaign_changed') {
         setRecovery('campaign');
         setError(prefix + 'A different revision exists for this campaign. Check Company campaigns and choose the intended destination before previewing again.');
+      } else if (problem?.code === 'agent_unavailable') {
+        approval.current = null;
+        setError(prefix + 'Agent Research Mode is currently unavailable. Select Standard research or try again later.');
+      } else if (problem?.code === 'acquisition_authority_changed') {
+        approval.current = null;
+        writing.current = false;
+        const { confirmation: _confirmation, request_key: _key, ...preparation } = request;
+        void preview(preparation, prefix + 'The approved source scope changed. Review the current acquisition options.', mode);
+        return;
       } else if (companyUnavailable(problem)) {
         approval.current = null;
         current.current = null;
@@ -181,7 +220,9 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
         setRecovery('retry');
         setError(prefix + (stage === 'save'
           ? 'The campaign save could not be confirmed. Retry this approval to save under the same campaign ID.'
-          : problem?.code === 'research_capacity'
+          : problem?.code === 'agent_capacity'
+            ? 'An agent run is active for this company. Finish or cancel it, then retry this approval.'
+            : problem?.code === 'research_capacity'
             ? 'Four company runs are active. Finish or cancel one, then retry this approval.'
             : 'The research start could not be confirmed. Retry this approval to recover the same run. Check Recent research before starting a replacement.'));
       }
@@ -193,20 +234,17 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
     }
   }
 
-  function confirm(reviewed: ResearchPreview, createCampaign: boolean) {
+  function confirm(reviewed: ResearchPreview, createCampaign: boolean, mode: ResearchMode, acquisition?: AcquisitionConsent) {
     if (writing.current || approval.current || !companyIsCurrent() || current.current !== reviewed ||
         reviewed.execution.status !== 'ready' || !reviewed.effective_brief ||
         (createCampaign && reviewed.preparation.campaign_id !== reservation)) return;
+    const linked = reviewedFollowup.current;
+    if (parent && (!linked?.review_token || linked.mode !== workspaceMode(mode))) return;
     const frozen: Approval = {
-      request: {
-        ...structuredClone(reviewed.preparation),
-        request_key: crypto.randomUUID(),
-        confirmation: {
-          action: 'confirm',
-          version: reviewed.finalized.version,
-          proposal_fingerprint: reviewed.fingerprint,
-        },
-      },
+      mode,
+      request: confirmedRequest(reviewed, linked?.request_key),
+      followup: linked ?? undefined,
+      acquisition,
       draft: createCampaign ? campaignDraft(reviewed.effective_brief) : null,
     };
     approval.current = frozen;
@@ -214,7 +252,7 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
   }
 
   return {
-    reservation, proposal, progress, error, recovery, preview, invalidate, confirm,
+    reservation, proposal, followup, progress, error, recovery, preview, invalidate, confirm,
     retry: () => {
       if (approval.current) void submit(approval.current);
     },

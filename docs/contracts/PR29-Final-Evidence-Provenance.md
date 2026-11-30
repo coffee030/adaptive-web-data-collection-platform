@@ -1,0 +1,22 @@
+# PR29 Final evidence provenance
+
+The workspace keeps the `workspace-v1` inspection route and selector. The decision engine captures dataset ID and row ID pairs during the original evaluation. These pairs select current authorised records. Values, text similarity and record order never establish a decision link.
+
+| Field | Meaning |
+| --- | --- |
+| `provenance` | `linked` when captured commercial references resolve, `limited` for a known commercial disposition with no complete trusted set, and `no_commercial_assessment` for research leads. |
+| `strategies` | Full and Test creator eligibility, limitations, campaign blockers, plan disposition, selection and placement count. A zero count is an explicit result. Eligibility and placement are reported separately. |
+| `decision_uses` | Strategy and purpose for each actual reference. Roles cover the identity checked, ranked content, specific requirement, historical measure, selected audience and checked or allocated quote. A saved Agent comparison can independently cite the same measurement. |
+| `evidence_role` | Decision basis, comparison basis, additional current evidence, or evidence whose link to a historical decision is unconfirmed. |
+| `measurement_availability` | Missing on linked content with no retained observation, observed when any reported numeric count exists, and unavailable when the observation has no usable numeric count. Each individual count remains nullable and zero remains numeric. Restricted reads withhold the protected projection. |
+| `measurement_compatibility` | Comparable, incompatible, or unknown. Limitations identify window, scope, definition, linkage and insufficient review. |
+| `campaign_applicability` | Scope of the selected evidence or contextual row. The creator's commercial disposition belongs to the corresponding strategy. |
+| `compatible` | Retained v1 indicator for the existing campaign comparison check. New clients use the separate availability, compatibility, applicability and strategy fields. |
+
+The recommendation records the actual selected survey and firm quote, the requirement evidence selected by PR28 and the content linked to its qualifying measurement. It keeps the original ranking support and up to six references from the measurement cohort used for historical ranking. Strategy counts identify additional measures in that cohort. The Inspector prioritises actual references and includes up to 13 contextual citations. It sets `more_citations` when additional observations exist. A read-only comparison has its own bounded references and existing observation counts. The contract does not assert exhaustive attribution for every internal optimiser input or every observed row.
+
+Local Agent and Hybrid retain compact references in the optional recommendation checkpoint field. Full and Test can share identical keys while keeping separate decisions. If optional references would cause the recommendation to exceed the original tool or checkpoint byte limits, the existing commercial assessment is retained and the inspection reports limited provenance. The legacy Agent status and workspace overview omit these internal keys. Standard materialises them only for the selected creator during the same current report analysis that passes its existing pinned policy, result revision and catalog checks. Legacy Standard results without confirmed policy-linked detail retain a limited explanation.
+
+Current rights are applied before lookup. Withdrawn, expired, foreign company and unauthorised records remain unavailable. The Inspector emits current attribution, the safe identifiers, bounded excerpts, observation times and a synthetic indicator. Quote terms, raw captures, private records and external destinations are outside this response. The standalone MCP contract uses the same REST projection and can load its types without database dependencies.
+
+Legacy readback after restriction has an explicit compatibility transition. Agent status retains lifecycle and safe event kinds and timestamps, with protected proposal, usage, budget, acquisition, results and publication nullable. Legacy Agent history uses generic mode labels. Legacy Standard receipts have a `findings: restricted` disposition with protected fields omitted or null; report reads and campaign-specific Creator Explorer readiness reject stale evidence. Existing authorised receipt shapes and confirmation inputs remain available.

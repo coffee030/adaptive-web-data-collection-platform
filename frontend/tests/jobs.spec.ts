@@ -260,7 +260,7 @@ test('list pagination requests one extra result and the status filter resets off
   await page.getByRole('button', { name: 'Next jobs page' }).click();
   await page.getByRole('combobox', { name: 'Order' }).selectOption('newest');
   await expect(ledger(page).getByRole('link').first()).toHaveAccessibleName('Inspect Job 00000020');
-  expect(requests.at(-1)).toBe('limit=21&offset=0&order=newest');
+  await expect.poll(() => requests.at(-1)).toBe('limit=21&offset=0&order=newest');
 });
 
 test('partial job shows lineage, UTC times, counts, API-ordered events, and a generic record', async ({ page }) => {

@@ -181,12 +181,13 @@ function PlatformChoice({ proposal, onDecision }: { proposal: ResearchPreview; o
   );
 }
 
-export function ResearchCriteriaReview({ proposal, destination, createCampaign, onDecision, onConfirm, onClose }: {
+export function ResearchCriteriaReview({ proposal, destination, createCampaign, onDecision, onConfirm, onClose, confirmationDisabled }: {
   proposal: ResearchPreview;
   destination: string;
   createCampaign: boolean;
   onDecision: (decision: ResearchReviewDecisions) => void;
   onConfirm: () => void;
+  confirmationDisabled?: boolean;
   onClose: () => void;
 }) {
   const c = proposal.finalized.criteria;
@@ -279,7 +280,7 @@ export function ResearchCriteriaReview({ proposal, destination, createCampaign, 
         )}
         {decisionEdited && <p role="status">Apply your updated choice and preview again before confirming.</p>}
         <div className="rc-actions">
-          {ready && <button className="studio-primary" type="button" disabled={decisionEdited} onClick={onConfirm}>
+          {ready && <button className="studio-primary" type="button" disabled={decisionEdited || confirmationDisabled} onClick={onConfirm}>
             {createCampaign ? 'Confirm, create campaign and start research' : 'Confirm and start research'}
           </button>}
           <button className="studio-secondary" type="button" onClick={onClose}>Back to brief</button>

@@ -55,6 +55,12 @@ async def exercise():
         tools = (await member.list_tools()).tools
         assert {
             "preview_campaign_research",
+            "list_workspace_research",
+            "get_workspace_research_status",
+            "get_workspace_research_findings",
+            "inspect_workspace_research_evidence",
+            "compare_workspace_research_creators",
+            "get_workspace_research_impact",
             "get_research_findings",
             "get_research_progress",
             "get_campaign_performance",
@@ -68,6 +74,8 @@ async def exercise():
             "shortlist_market_creator",
             "create_saved_campaign",
             "start_campaign_research",
+            "start_workspace_research",
+            "cancel_workspace_research",
         } & {tool.name for tool in tools}
         records = await read(
             member, "search_creators", filters={"language": "yue"}, limit=1
@@ -216,9 +224,62 @@ async def exercise():
         assert (
             await read(editor, "get_research_progress", run_id=started["id"])
         ) == started
+        target = {"id": started["id"], "mode": "standard"}
+        tool_names = {tool.name for tool in (await editor.list_tools()).tools}
+        assert "cancel_workspace_research" in tool_names
+        assert "start_workspace_research" not in tool_names
+        history = await read(editor, "list_workspace_research", limit=1)
+        assert history["runs"][0]["id"] == started["id"]
+        assert history["runs"][0]["title"] == "Standard research"
+        path = "/marketing/companies/research-workspace/standard/" + started["id"]
+        async with httpx2.AsyncClient(
+            cookies={"harbourline_company_session": cookie}, trust_env=False
+        ) as http:
+            response = await http.get(base + path)
+            response.raise_for_status()
+            rest = response.json()
+        status = await read(editor, "get_workspace_research_status", research=target)
+        assert status["run"] == rest["run"] and status["actions"] == rest["actions"]
+        result = await read(editor, "get_workspace_research_findings", research=target)
+        assert result["brief"] == rest["brief"] and result["standard"] is None
+        await denied(
+            editor,
+            "get_workspace_research_status",
+            "404",
+            research=target | {"id": str(uuid4())},
+        )
+        await denied(
+            editor,
+            "inspect_workspace_research_evidence",
+            "409",
+            research=target,
+            selector={"kind": "creator", "id": "a"},
+        )
+        assert (await read(editor, "get_workspace_research_impact", research=target))[
+            "disposition"
+        ] == "not_applicable"
+        await denied(
+            editor,
+            "cancel_workspace_research",
+            "True",
+            research=target,
+            confirm_cancel=False,
+        )
+        assert status == await read(
+            editor, "get_workspace_research_status", research=target
+        )
+        assert target == await read(
+            editor, "cancel_workspace_research", research=target, confirm_cancel=True
+        )
+        assert target == await read(
+            editor, "cancel_workspace_research", research=target, confirm_cancel=True
+        )
         assert (await read(editor, "cancel_campaign_research", run_id=started["id"]))[
             "state"
         ] == "cancelled"
+        print(
+            "Workspace MCP: REST parity, bounded history, scoped reads and cancellation replay."
+        )
 
         creation = dict(
             campaign_id=str(uuid4()),
@@ -301,6 +362,8 @@ async def exercise():
         assert not (await read(other, "search_creators", filters={}))["items"]
         await denied(other, "get_saved_campaign", "404", campaign_id=campaign)
         await denied(other, "get_research_progress", "404", run_id=started["id"])
+        assert not (await read(other, "list_workspace_research"))["runs"]
+        await denied(other, "get_workspace_research_status", "404", research=target)
         await denied(
             other,
             "export_rate_request",
@@ -319,6 +382,7 @@ async def exercise():
                 await http.delete(base + "/marketing/companies/session")
             ).status_code == 204
         await denied(member, "list_saved_campaigns", "401")
+        await denied(member, "list_workspace_research", "401")
         print("Revoked member session: subsequent list rejected.")
 
     if strict_session := os.environ.get("MCP_TEST_STRICT_SESSION"):
@@ -353,8 +417,42 @@ async def exercise():
             assert (
                 "eligible_comparison_creators_required" in rejected["decision_blockers"]
             )
+            research = {"id": os.environ["MCP_TEST_STRICT_RESEARCH"], "mode": "agent"}
+            selector = {"kind": "creator", "id": "a"}
+            inspected = await read(
+                strict,
+                "inspect_workspace_research_evidence",
+                research=research,
+                selector=selector,
+            )
+            async with httpx2.AsyncClient(
+                cookies={"harbourline_company_session": strict_session}, trust_env=False
+            ) as http:
+                response = await http.post(
+                    f"{base}/marketing/companies/research-workspace/agent/{research['id']}/evidence",
+                    json=selector,
+                )
+                response.raise_for_status()
+            assert inspected == response.json()
+            assert inspected["provenance"] == "linked"
+            assert [item["strategy"] for item in inspected["strategies"]] == [
+                "full",
+                "test",
+            ]
+            measure = next(
+                item for item in inspected["citations"] if item["id"] == "a-organic"
+            )
+            assert measure["observation"]["views"] == 0
+            assert measure["measurement_compatibility"] == "comparable"
+            compared = await read(
+                strict,
+                "compare_workspace_research_creators",
+                research=research,
+                selection={"creator_ids": ["a", "b"]},
+            )
+            assert len(compared["comparison"]["creators"]) == 2
             print(
-                "Strict company MCP used the bound policy, kept a research lead, and enforced the separate comparison."
+                "Strict company MCP used the bound policy, matched the REST decision citations and compared the authorised creators."
             )
 
 

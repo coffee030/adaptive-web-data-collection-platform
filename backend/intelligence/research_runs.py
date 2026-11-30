@@ -10,6 +10,7 @@ from backend.application.jobs import database_now
 from backend.marketing.company_models import CompanyCampaignRow, CompanyRow
 from backend.marketing.store import MarketingError
 from . import research_analysis
+from .agent_models import AgentRunRow
 from .research_contracts import BusinessBrief, NewResearch
 from .research_models import ResearchRunRow
 from .research_preparation import (
@@ -19,11 +20,18 @@ from .research_preparation import (
     validate_confirmation,
 )
 from .research_preparation_contracts import ConfirmedCriteriaSnapshot, ConfirmedResearch
-from .store import Config, IntelligenceStore, Scope
+from .store import Config, IntelligenceStore, Scope, lock_scope
 
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE = ("queued", "collecting", "analyzing")
+RESTRICTED_REPORT = {
+    "catalog_changed",
+    "commercial_policy_unavailable",
+    "research_evidence_changed",
+    "research_policy_changed",
+    "research_snapshot_invalid",
+}
 LEASE = timedelta(minutes=4)
 COLLECTION_WAIT = timedelta(minutes=3)
 
@@ -62,6 +70,7 @@ def start(
     body: NewResearch | ConfirmedResearch,
     *,
     config: Config = Config(),
+    parent: tuple[str, UUID] | None = None,
 ):
     session.get(CompanyRow, company_id, with_for_update={"key_share": True})
     if (
@@ -90,13 +99,27 @@ def start(
             == BusinessBrief.model_validate(existing.brief).model_dump(mode="json")
             and body.campaign_id == existing.campaign_id
         )
-        if not exact:
+        existing_parent = (
+            (existing.parent_mode, existing.parent_id) if existing.parent_id else None
+        )
+        if not exact or existing_parent != parent:
             raise MarketingError(
                 409,
                 "research_request_changed",
                 "This request key already belongs to a different brief",
             )
         return receipt(existing)
+    if session.scalar(
+        select(AgentRunRow.id).where(
+            AgentRunRow.company_id == company_id,
+            AgentRunRow.request_key == body.request_key,
+        )
+    ):
+        raise MarketingError(
+            409,
+            "research_request_changed",
+            "This request key belongs to Agent Research Mode",
+        )
     decision_policy = config.policy(session, Scope("partner", company_id))
     proposal = validate_confirmation(company_id, body) if confirmed else None
     active = session.scalar(
@@ -128,6 +151,8 @@ def start(
         company_id=company_id,
         campaign_id=body.campaign_id,
         request_key=body.request_key,
+        parent_mode=parent[0] if parent else None,
+        parent_id=parent[1] if parent else None,
         brief=request,
         criteria_version=snapshot.confirmation.version if snapshot else None,
         confirmed_criteria=snapshot.model_dump(mode="json") if snapshot else None,
@@ -162,6 +187,21 @@ def change(session, company_id, run_id, action, *, config: Config = Config()):
             row.updated_at = database_now(session)
         return receipt(row)
     require_current_policy(row, config.policy(session, Scope("partner", company_id)))
+    for model in (ResearchRunRow, AgentRunRow):
+        if session.scalar(
+            select(model.id)
+            .where(
+                model.company_id == company_id,
+                model.parent_id == row.id,
+                model.parent_mode == "standard",
+            )
+            .limit(1)
+        ):
+            raise MarketingError(
+                409,
+                "research_has_continuation",
+                "Continue this research in a separate run",
+            )
     if row.state in ACTIVE:
         return receipt(row)
     count = session.scalar(
@@ -354,13 +394,45 @@ class ResearchRuns(IntelligenceStore):
                 now + delay,
             )
 
-    def results(self, session, company_id, run_id):
+    def require_readable(self, session, row):
+        if row.state == "ready":
+            self.results(session, row.company_id, row.id)
+        else:
+            require_current_policy(
+                row, self.config.policy(session, Scope("partner", row.company_id))
+            )
+
+    def checked_receipt(self, session, row):
+        try:
+            self.require_readable(session, row)
+            value = receipt(row)
+        except MarketingError as error:
+            if error.code not in RESTRICTED_REPORT:
+                raise
+            return {
+                "id": row.id,
+                "state": row.state,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "findings": "restricted",
+                "campaign_id": None,
+                "brief": None,
+                "sources": [],
+                "last_review": None,
+                "error": None,
+            }
+        if row.state != "ready":
+            value["last_review"] = None
+        return value
+
+    def results(self, session, company_id, run_id, *, decision=None):
         row = owned(session, company_id, run_id)
         if row.state != "ready":
             raise MarketingError(
                 409, "research_pending", "This research run has no finished report yet"
             )
         scope = Scope("partner", company_id)
+        lock_scope(session, scope)
         require_current_policy(row, self.config.policy(session, scope, lock=False))
         snapshot = read_snapshot(row)
         brief = (
@@ -374,6 +446,7 @@ class ResearchRuns(IntelligenceStore):
             brief,
             confirmed=snapshot,
             expected_policy=row.decision_policy,
+            decision=decision,
         )
         if row.revision != revision:
             raise MarketingError(

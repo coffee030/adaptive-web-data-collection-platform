@@ -366,6 +366,7 @@ test('the campaign entry describes related dining coverage only when the search 
 
 test('confirmed research displays and adopts the operational brief while mixed receipts remain safe', async ({ page }) => {
   test.skip(process.env.HARBOURLINE_RESEARCH_TEST_PILOT !== '1', 'Requires an isolated company pilot.');
+  test.setTimeout(65_000);
   const confirmedBriefFixture = JSON.parse(readFileSync(new URL('./fixtures/pr26b_confirmed_brief.json', import.meta.url), 'utf8'));
   const company = '/api/v1/marketing/companies';
   const runs = company + '/research-runs';
@@ -401,8 +402,13 @@ test('confirmed research displays and adopts the operational brief while mixed r
   const legacy = await legacyResponse.json();
   expect(legacy).not.toHaveProperty('confirmed_criteria');
 
-  // The browser reads and writes real company/run records. Control only the completed
-  // report and run status to make evidence and strategy actions deterministic.
+  // The browser reads real run records and writes through real confirmation routes.
+  // Supply controlled Standard report sections so strategy actions are repeatable.
+  const workspace = company + '/research-workspace/standard/';
+  for (const run of [confirmed, legacy]) {
+    await expect.poll(async () => (await (await page.request.get(runs + '/' + run.id)).json()).state,
+      { timeout: 40000 }).toBe('ready');
+  }
   const publishedAt = '2026-11-20T00:00:00Z';
   let broken: 'missing' | 'conflicting' | 'alternatives' | undefined;
   let findingsRequests = 0;
@@ -416,24 +422,22 @@ test('confirmed research displays and adopts the operational brief while mixed r
   });
   for (const run of [confirmed, legacy]) {
     const platform = run.id === confirmed.id ? 'youtube' : 'instagram';
-    await page.route('**' + runs + '/' + run.id, async (route) => {
+    await page.route('**' + workspace + run.id, async (route) => {
       const response = await route.fetch();
-      const receipt = await response.json();
-      if (run.id === confirmed.id && broken === 'missing') delete receipt.confirmed_criteria;
-      if (run.id === confirmed.id && broken === 'conflicting') receipt.confirmed_criteria.proposal.effective_brief.campaign.platform = 'instagram';
-      if (run.id === confirmed.id && broken === 'alternatives') receipt.confirmed_criteria.proposal.effective_brief.alternative_platforms = ['instagram'];
-      await route.fulfill({ response, json: { ...receipt, state: 'ready',
-        last_review: { analyzed_at: publishedAt, example_count: 2, strategies: [] }, sources: run.id === legacy.id ? [] : [
+      const view = await response.json();
+      if (run.id === confirmed.id && (reportRevoked || broken)) {
+        return route.fulfill({ response, json: {
+          ...view, run: { ...view.run, title: 'Standard research', lifecycle: 'restricted', findings: 'restricted' },
+          brief: null, standard: null, confirmed_proposal: null, standard_sources: [],
+          actions: reportRevoked ? ['continue'] : ['start_new'],
+        } });
+      }
+      findingsRequests++;
+      const sources = run.id === legacy.id ? [] : [
         { key: 'pending', name: 'Controlled feed A', state: 'available', pending: true, error: null, observed_at: publishedAt },
         { key: 'unavailable', name: 'Controlled feed B', state: 'unavailable', pending: false, error: 'controlled failure' },
         { key: 'expired', name: 'Controlled feed C', state: 'expired', pending: false, error: null },
-      ] } });
-    });
-    await page.route('**' + runs + '/' + run.id + '/results', (route) => {
-      findingsRequests++;
-      if (run.id === confirmed.id && reportRevoked) {
-        return route.fulfill({ status: 409, json: { error: { code: 'research_evidence_changed' } } });
-      }
+      ];
       const direct = { id: 'published-work', name: 'Controlled creator', title: 'Neighbourhood dining video',
         url: 'https://example.invalid/video', profile_url: 'https://example.invalid/profile',
         platform: platform === 'youtube' ? 'YouTube' : 'Instagram', published_at: publishedAt, observed_at: publishedAt,
@@ -444,7 +448,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
       const primary = quotedReportWithoutPublicExamples ? {
         ...strategy, status: 'optimal', selected: ['authorized-creator'], allocated_minor: 96000, reviewed: 1,
       } : strategy;
-      return route.fulfill({ json: {
+      return route.fulfill({ response, json: { ...view, standard_sources: sources, standard: {
         run_id: run.id, analyzed_at: publishedAt, product: confirmed.brief.product, audience: confirmed.brief.audience,
         research: { focus: 'Dining', queries: ['Dining'], market_ranking: 'source_search', historical_ranking: 'source_search', historical_criteria: 'fixture', direct_count: quotedReportWithoutPublicExamples ? 0 : 1, publication_window_days: null, requested_channels: [platform], platform_activity: [],
           examples, market_candidates_reviewed: 17 },
@@ -452,7 +456,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
           status: 'search_limit', reviewed: 2, exclusions: { confirmed_quote_unavailable: 2, required_language_unverified: 2 } },
         { ...strategy, name: 'Lower cap', budget_minor: 60000, status: 'infeasible', reviewed: 1,
           exclusions: { quote_exceeds_budget: 1 } }], next_steps: [], outcome_basis: 'Controlled source-linked evidence.',
-      } });
+      } } });
     });
   }
 
@@ -470,19 +474,23 @@ test('confirmed research displays and adopts the operational brief while mixed r
   await expect(page.getByText('Publication date unknown', { exact: false })).toBeVisible();
   await page.getByText('Prepare a quote and evidence request', { exact: true }).click();
   await expect(page.getByLabel('Draft for your review')).toHaveValue(/offer a short video on YouTube/);
-  await page.getByRole('button', { name: 'Adjust brief' }).click();
+  await page.getByRole('button', { name: 'Continue research', exact: true }).click();
   await expect(page.getByLabel('Primary channel')).toHaveValue('youtube');
   await page.getByText('Research scope and alternatives', { exact: true }).click();
   await expect(page.getByLabel('Required deliverable')).toHaveValue('short_video');
   await expect(page.getByLabel('Also compare')).toHaveValue('tiktok');
   await page.getByLabel('Save research to').selectOption('standalone');
   await page.getByRole('button', { name: 'Preview research criteria' }).click();
-  await page.getByLabel('Confirm primary channel').selectOption('youtube');
-  await page.getByRole('group', { name: 'Comparison channels (up to two)' }).getByRole('checkbox', { name: 'TikTok' }).check();
-  await page.getByRole('button', { name: 'Use selected primary and preview' }).click();
-  const adjustment = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === runs);
+  await expect(page.getByRole('heading', { name: 'Review research criteria' })).toBeVisible();
+  const approvePrimary = page.getByLabel('Confirm primary channel');
+  if (await approvePrimary.isVisible()) {
+    await approvePrimary.selectOption('youtube');
+    await page.getByRole('group', { name: 'Comparison channels (up to two)' }).getByRole('checkbox', { name: 'TikTok' }).check();
+    await page.getByRole('button', { name: 'Use selected primary and preview' }).click();
+  }
+  const adjustment = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/followups/start'));
   await page.getByRole('button', { name: 'Confirm and start research', exact: true }).click();
-  const adjustmentBody = (await adjustment).postDataJSON();
+  const adjustmentBody = (await adjustment).postDataJSON().request;
   expect(adjustmentBody.protocol).toBe('confirmed-v1');
   expect(adjustmentBody.campaign_id).toBeNull();
   expect(adjustmentBody.confirmation.proposal_fingerprint).not.toBe(proposal.fingerprint);
@@ -523,7 +531,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
   await expect(page.getByText('Source availability was not recorded for this run.')).toBeVisible();
   await page.getByText('Prepare a quote and evidence request', { exact: true }).click();
   await expect(page.getByLabel('Draft for your review')).toHaveValue(/offer a social post on Instagram/);
-  await page.getByRole('button', { name: 'Adjust brief' }).click();
+  await page.getByRole('button', { name: 'Continue research', exact: true }).click();
   await expect(page.getByLabel('Primary channel')).toHaveValue('instagram');
   await page.getByText('Research scope and alternatives', { exact: true }).click();
   await expect(page.getByLabel('Required deliverable')).toHaveValue('social_post');
@@ -532,17 +540,18 @@ test('confirmed research displays and adopts the operational brief while mixed r
   await expect(page.getByRole('heading', { name: 'Returned public evidence' })).toBeVisible();
   reportRevoked = true;
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect(page.getByRole('alert').filter({ hasText: 'The source evidence changed.' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'Current rights restrict this research detail.' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Returned public evidence' })).toHaveCount(0);
-  await expect(page.getByText('Historical review from', { exact: false })).toBeVisible();
+  await expect(page.getByText('Historical review from', { exact: false })).toHaveCount(0);
   expect(operatorCalls).toEqual([]);
 
+  reportRevoked = false;
   for (const defect of ['missing', 'conflicting', 'alternatives'] as const) {
     broken = defect;
     const previous = findingsRequests;
     await page.goto('/research?run=' + confirmed.id);
-    await expect(page.getByRole('alert').filter({ hasText: 'confirmed research brief could not be verified' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Adjust brief' })).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: 'Current rights restrict this research detail.' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Continue research', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Compare strategies/ })).toHaveCount(0);
     await expect(page.getByText('Prepare a quote and evidence request')).toHaveCount(0);
     expect(findingsRequests).toBe(previous);

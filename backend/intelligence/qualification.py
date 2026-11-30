@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal
 
+from .analytics import interactions
 from .contracts import Campaign, Platform
 
 DecisionPolicy = Literal["commercial-v1", "dining-v1", "skincare-v1"]
@@ -94,3 +95,18 @@ def qualifying_posts(creator, posts, campaign: Campaign, pilot: Pilot, as_of):
     elif not qualified:
         blockers.append("linked_reviewed_content_format_required")
     return qualified, blockers
+
+
+def qualifying_measurements(posts, campaign: Campaign, pilot: Pilot):
+    awareness = campaign.objective == "awareness"
+    return [
+        post
+        for post in posts
+        if (measurement := post.organic_performance) is not None
+        and measurement.data.views is not None
+        and (awareness or measurement.data.views > 0)
+        and (
+            (awareness and not pilot.requires_complete_counts)
+            or interactions(measurement.data) is not None
+        )
+    ]

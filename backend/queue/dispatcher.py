@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.application.jobs import ACTIVE_ATTEMPT, Jobs, database_now
 from backend.core.contracts import CollectionError
+from backend.intelligence.agent_runs import LEASE as AGENT_LEASE, AgentRuns
 from backend.intelligence.indexing import INDEX_CLAIM_WINDOW, Indexing
 from backend.intelligence.market_poll import MarketPoll
 from backend.intelligence.research_runs import LEASE as RESEARCH_LEASE, ResearchRuns
@@ -38,7 +39,14 @@ from .acquisition_health import (
     policy_fingerprint,
     queue_client,
 )
-from .celery_app import INTELLIGENCE_TASK, MARKETING_TASK, RESEARCH_TASK, TASK, app
+from .celery_app import (
+    AGENT_TASK,
+    INTELLIGENCE_TASK,
+    MARKETING_TASK,
+    RESEARCH_TASK,
+    TASK,
+    app,
+)
 from .presence import WATCHDOG_SECONDS, detect_offline
 
 LOGGER = logging.getLogger(__name__)
@@ -71,6 +79,15 @@ def publish_research(run_id: UUID, claim: UUID) -> None:
         args=[str(run_id), str(claim)],
         retry=False,
         expires=RESEARCH_LEASE.total_seconds(),
+    )
+
+
+def publish_agent(run_id: UUID, claim: UUID) -> None:
+    app.send_task(
+        AGENT_TASK,
+        args=[str(run_id), str(claim)],
+        retry=False,
+        expires=AGENT_LEASE.total_seconds(),
     )
 
 
@@ -182,6 +199,7 @@ def main() -> None:
     marketing = Pipeline(sessions, ResearchSettings.load())
     intelligence = Indexing(sessions, IntelligenceConfig.load())
     research = ResearchRuns(sessions, intelligence.config)
+    agent = AgentRuns(intelligence)
     partner_directory = os.getenv("MARKETING_PARTNER_REFRESH_DIR")
     market = (
         MarketPoll(sessions)
@@ -201,6 +219,7 @@ def main() -> None:
                 poll(sessions)
             dispatcher.poll()
             research.dispatch(publish_research)
+            agent.dispatch(publish_agent)
             marketing.maintain()
             marketing.dispatch(publish_marketing)
             if partner_directory:
@@ -245,6 +264,7 @@ def main() -> None:
             try:
                 dispatcher.poll()
                 research.dispatch(publish_research)
+                agent.dispatch(publish_agent)
                 if broker is not None and monotonic() >= readiness_due:
                     readiness_due = monotonic() + 5
                     status = {

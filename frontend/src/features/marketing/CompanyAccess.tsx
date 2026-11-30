@@ -67,11 +67,16 @@ export function CompanyGate({ children }: { children: (company: Company) => Reac
     }
     void check();
     const updates = new BroadcastChannel('harbourline-signin');
-    updates.onmessage=check;
+    const changed = () => {
+      setCompanyScope(undefined);
+      setAccount(undefined);
+      void check();
+    };
+    updates.onmessage = changed;
     const timer = window.setInterval(check, 30000);
     window.addEventListener('focus', check);
-    window.addEventListener('company-session', check);
-    return () => { current = false; updates.close(); controller.abort(); window.clearInterval(timer); window.removeEventListener('focus',check); window.removeEventListener('company-session',check); setCompanyScope(undefined); };
+    window.addEventListener('company-session', changed);
+    return () => { current = false; updates.close(); controller.abort(); window.clearInterval(timer); window.removeEventListener('focus',check); window.removeEventListener('company-session',changed); setCompanyScope(undefined); };
   }, [attempt]);
 
   useEffect(() => { if (!account) document.title = 'Company access | Harbourline'; }, [account]);

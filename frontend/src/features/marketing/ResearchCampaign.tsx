@@ -1,321 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router';
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
 import { PageHeader, Panel } from '../../components/studio/Workspace';
-import { ApiError, apiGet, apiPost } from '../../lib/api';
+import { ThemeSelect } from '../../app/ThemeSelect';
+import { ApiError, apiGet } from '../../lib/api';
 import { useResource } from '../../lib/useResource';
-import {
-  amount,
-  campaignFields,
-  date,
-  platformOptions,
-  type CampaignRequest,
-} from './intelligence';
-import { ResearchFindings, type ResearchReport } from './ResearchFindings';
-import { ResearchSourceAvailability } from './ResearchSourceAvailability';
-import {
-  operationalResearchBrief,
-  researchRunsPath as route,
-  type ResearchRun as Run,
-  type ResearchState as State,
-} from './researchClient';
+import { campaignFields, date } from './intelligence';
+import type { ResearchMode } from './agentResearchClient';
 import { BriefForm, type BriefSeed } from './ResearchBriefForm';
+import { lifecycleLabel, ResearchWorkspaceRun } from './ResearchWorkspaceRun';
+import {
+  modeLabel, readWorkspace, readWorkspaceHistory, workspaceMode,
+  type HistoryCursor, type RunRef, type WorkspaceMode,
+} from './researchWorkspaceClient';
 import { useMarketing, type Draft } from './workspace';
 import './research-campaign.css';
-
-const loadHistory = (signal: AbortSignal) => apiGet<Run[]>(route + '?limit=12', signal);
-const phases: Record<State, string> = {
-  queued: 'Queued',
-  collecting: 'Checking sources',
-  analyzing: 'Comparing evidence',
-  ready: 'Processing complete',
-  failed: 'Research interrupted',
-  cancelled: 'Cancelled',
-};
-const active = (state: State) =>
-  state === 'queued' || state === 'collecting' || state === 'analyzing';
-function failure(error: unknown) {
-  if (!(error instanceof ApiError)) return 'Research could not be opened. Try again.';
-  if (error.code === 'research_evidence_changed' || error.code === 'catalog_changed')
-    return 'The source evidence changed. Refresh the research to review current findings.';
-  if (error.code === 'research_capacity')
-    return 'Four company research runs are active. Finish or cancel one to start another.';
-  if (error.code === 'research_policy_changed')
-    return 'The company decision policy changed. Submit a new research run for a current decision.';
-  if (error.code === 'research_snapshot_invalid')
-    return 'The confirmed research brief could not be verified. Reopen the run and contact your workspace administrator if the problem persists.';
-  if (error.status === 404)
-    return 'This research is unavailable to your company. Open a recent brief or start your own.';
-  if (error.status === 401) return 'Sign in to your company to reopen this research.';
-  if (error.kind === 'timeout')
-    return 'The workspace took too long to respond. Your research can continue in the background.';
-  return 'The current research could not be loaded. Try again.';
-}
-
-function RunDetail({
-  id,
-  onRefresh,
-  onAdjust,
-}: {
-  id: string;
-  onRefresh: () => void;
-  onAdjust: (brief: BriefSeed) => void;
-}) {
-  const { path, setDraft, campaignReceipt, openDraft } = useMarketing();
-  const navigate = useNavigate();
-  const [chosen, setChosen] = useState<CampaignRequest | null>(null);
-  const load = useCallback(
-    (s: AbortSignal) => apiGet<Run>(route + '/' + encodeURIComponent(id), s),
-    [id],
-  );
-  const { result, retry } = useResource(load, 0, true);
-  const run = result.state === 'ready' ? result.data : undefined;
-  const brief = run ? operationalResearchBrief(run) : null;
-  useEffect(() => {
-    if (!chosen || !run || !brief || (run.campaign_id && run.campaign_id !== campaignReceipt?.id)) return;
-    setDraft((old) => ({
-      ...old,
-      saved: true,
-      brief: {
-        ...old.brief,
-        name: old.brief.name || brief.product,
-        description: chosen.description,
-        budget: chosen.budget_minor / 100,
-        platform: chosen.platform,
-        deliverable: chosen.deliverable,
-        objective: chosen.objective,
-        ...(run.criteria_version && {
-          language: chosen.language ?? '',
-          requireCantonese: chosen.require_language,
-          market: chosen.market ?? '',
-          minAudience: Number(chosen.minimum_market_share ?? 0) * 100,
-          creatorCount: chosen.minimum_creators,
-          requiredFacts: chosen.required_facts.join(', '),
-          preferredFacts: chosen.preferred_facts.join(', '),
-          categoryLabels: chosen.category_labels?.join(', ') ?? '',
-        }),
-      },
-      evaluation: chosen,
-    }));
-    setChosen(null);
-    navigate(path('plan'));
-  }, [chosen, run, brief, campaignReceipt?.id, setDraft, navigate, path]);
-  const reportLoad = useCallback(
-    (s: AbortSignal) =>
-      apiGet<ResearchReport>(route + '/' + encodeURIComponent(id) + '/results', s, 60000),
-    [id],
-  );
-  const { result: report, retry: readReport } = useResource(
-    reportLoad,
-    run ? Date.parse(run.updated_at) : 0,
-    false,
-    !!brief && run?.state === 'ready',
-  );
-  const [action, setAction] = useState('');
-  const [error, setError] = useState('');
-  const live = useRef<AbortController | null>(null);
-  useEffect(() => {
-    if (run) onRefresh();
-  }, [run?.state, onRefresh]);
-  useEffect(() => () => live.current?.abort(), []);
-  useEffect(() => {
-    if (!run || !active(run.state)) return;
-    const timer = window.setTimeout(retry, 2200);
-    return () => window.clearTimeout(timer);
-  }, [run, retry]);
-  useEffect(() => {
-    if (run?.state !== 'ready') return;
-    const visible = () => {
-      if (document.visibilityState === 'visible') readReport();
-    };
-    const timer = window.setInterval(visible, 60000);
-    window.addEventListener('focus', visible);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', visible);
-    };
-  }, [run?.state, readReport]);
-  async function command(name: 'resume' | 'cancel') {
-    if (live.current) return;
-    const controller = new AbortController();
-    live.current = controller;
-    setAction(name);
-    setError('');
-    try {
-      await apiPost(route + '/' + id + '/' + name, {}, controller.signal);
-      retry();
-      onRefresh();
-    } catch (cause) {
-      if (!controller.signal.aborted) setError(failure(cause));
-    } finally {
-      if (!controller.signal.aborted) {
-        live.current = null;
-        setAction('');
-        if (name === 'resume') readReport();
-      }
-    }
-  }
-  if (result.state === 'error')
-    return (
-      <section className="rc-message">
-        <p role="alert">{failure(result.error)}</p>
-        <button className="studio-secondary" onClick={retry}>
-          Retry
-        </button>
-      </section>
-    );
-  if (!run)
-    return (
-      <p className="rc-message" role="status">
-        Opening your research…
-      </p>
-    );
-  if (!brief)
-    return (
-      <section className="rc-message">
-        <p role="alert">The confirmed research brief could not be verified. Reopen the run and contact your workspace administrator if the problem persists.</p>
-        <button className="studio-secondary" onClick={retry}>Retry</button>
-      </section>
-    );
-  return (
-    <div className="rc-result">
-      <header className="rc-brief-head">
-        <h2>{brief.product}</h2>
-        <p>{brief.campaign.description}</p>
-        <div className="rc-basics">
-          {amount(brief.campaign.budget_minor, brief.campaign.currency)} budget{' '}
-          <span>·</span> {platformOptions[brief.campaign.platform]} <span>·</span>{' '}
-          {brief.campaign.objective === 'awareness' ? 'Awareness' : 'Engagement'} <span>·</span>{' '}
-          {date(run.created_at)}
-        </div>
-      </header>
-      {run.state === 'ready' ? (
-        <>
-          {report.state === 'ready' ? (
-            <ResearchFindings
-              key={run.updated_at}
-              report={report.data}
-              brief={brief}
-              run={run}
-              onRefreshEvidence={() => void command('resume')}
-              refreshing={!!action}
-              onAdjust={() => onAdjust({ ...brief, previous: run })}
-              onUse={(platform, budget_minor) => {
-                if (run.campaign_id && run.campaign_id !== campaignReceipt?.id)
-                  openDraft(run.campaign_id);
-                setChosen({ ...brief.campaign, platform, budget_minor });
-              }}
-            />
-          ) : report.state === 'error' ? (
-            <div role="alert" className="rc-message">
-              {failure(report.error)}{' '}
-              <button className="studio-secondary" onClick={readReport}>
-                Retry reading
-              </button>
-            </div>
-          ) : (
-            <p role="status" className="rc-message">
-              Checking current permissions and opening the findings…
-            </p>
-          )}
-          {report.state !== 'ready' && (
-            <ResearchSourceAvailability sources={run.sources} onRefresh={() => void command('resume')} refreshing={!!action} />
-          )}
-          {run.last_review && report.state === 'error' && (
-            <p className="rc-footnote">
-              Historical review from {date(run.last_review.analyzed_at)} ·{' '}
-              {run.last_review.strategies.length} strategies examined ·{' '}
-              {run.last_review.example_count} returned{' '}
-              {run.last_review.example_count === 1 ? 'example' : 'examples'} at the time.
-            </p>
-          )}
-          <div className="rc-actions">
-            <button className="studio-secondary" onClick={() => onAdjust({ ...brief, previous: run })}>
-              Adjust brief
-            </button>
-            {run.campaign_id && (
-              <Link to={path('campaigns') + '/' + run.campaign_id}>Open saved campaign</Link>
-            )}
-          </div>
-        </>
-      ) : (
-        <Panel
-          title={phases[run.state]}
-          description={
-            active(run.state)
-              ? 'You can leave this page. The company will keep the brief and its progress.'
-              : undefined
-          }
-        >
-          <ol className="rc-steps">
-            {(['queued', 'collecting', 'analyzing', 'ready'] as const).map((step, i) => (
-              <li key={step} aria-current={step === run.state ? 'step' : undefined}>
-                <span>{i + 1}</span>
-                {
-                  [
-                    'Review brief',
-                    'Check eligible sources',
-                    'Analyze and compare',
-                    'Publish findings',
-                  ][i]
-                }
-              </li>
-            ))}
-          </ol>
-          {run.sources.length > 0 && (
-            <details className="rc-method" open={run.state === 'collecting'}>
-              <summary>Source availability</summary>
-              <ul>
-                {run.sources.map((s) => (
-                  <li key={s.key}>
-                    <span>{s.name}</span> ·{' '}
-                    {s.error
-                      ? 'Retry scheduled or source unavailable'
-                      : s.pending
-                        ? 'Collection in progress'
-                        : s.state.replaceAll('_', ' ')}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          <div className="rc-actions">
-            {active(run.state) ? (
-              <button
-                disabled={!!action}
-                className="studio-secondary"
-                onClick={() => void command('cancel')}
-              >
-                Cancel research
-              </button>
-            ) : (
-              <button
-                disabled={!!action}
-                className="studio-primary"
-                onClick={() => void command('resume')}
-              >
-                Resume research
-              </button>
-            )}
-            {run.state === 'failed' && (
-              <p role="alert">The last attempt could not finish. Resume with the saved brief.</p>
-            )}
-          </div>
-          {run.error === 'delivery_delayed' && (
-            <p role="status" className="rc-inset">
-              The research worker is temporarily unavailable. Delivery will retry automatically.
-            </p>
-          )}
-        </Panel>
-      )}
-      {error && (
-        <p className="rc-message" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
-
 function SavedCampaignBrief({
   id,
   onOpen,
@@ -323,7 +21,7 @@ function SavedCampaignBrief({
   onHistory,
 }: {
   id: string;
-  onOpen: (id: string) => void;
+  onOpen: (id: string, mode: ResearchMode) => void;
   onNew: () => void;
   onHistory: () => void;
 }) {
@@ -400,95 +98,114 @@ function SavedCampaignBrief({
   );
 }
 
+function parseMode(value: string | null): WorkspaceMode | null {
+  return value === 'standard' || value === 'agent' || value === 'hybrid' ? value : null;
+}
+
+function ContinuationForm({ parent, onOpen, onBack, onHistory }: {
+  parent: RunRef;
+  onOpen: (id: string, mode: ResearchMode) => void;
+  onBack: () => void;
+  onHistory: () => void;
+}) {
+  const load = useCallback((signal: AbortSignal) => readWorkspace(parent.id, parent.mode, signal), [parent.id, parent.mode]);
+  const { result, retry } = useResource(load, 0, true);
+  useEffect(() => {
+    const check = () => { if (document.visibilityState === 'visible') retry(); };
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    const timer = window.setInterval(check, 60_000);
+    return () => { window.removeEventListener('focus', check); document.removeEventListener('visibilitychange', check); window.clearInterval(timer); };
+  }, [retry]);
+  if (result.state === 'loading') return <p role="status" className="rc-message">Checking the parent research…</p>;
+  if (result.state === 'error' || !result.data.actions.includes('continue')) return <Panel title="Continuation unavailable">
+    <p role="alert">Open the parent and check its current research status.</p>
+    <button className="studio-secondary" onClick={onBack}>Open parent research</button>
+  </Panel>;
+  const { brief, confirmed_proposal, confirmed_at, campaign_id, run } = result.data;
+  const seed: BriefSeed | null = brief ? {
+    ...brief, campaignCurrencySource: 'evaluation',
+    previous: {
+      id: run.id, state: 'ready', created_at: run.created_at, updated_at: run.updated_at,
+      campaign_id, brief, sources: [], error: null,
+      confirmed_criteria: confirmed_proposal && confirmed_at ? {
+        proposal: confirmed_proposal,
+        confirmation: { action: 'confirm', version: confirmed_proposal.finalized.version, proposal_fingerprint: confirmed_proposal.fingerprint },
+        confirmed_at,
+      } : undefined,
+    },
+  } : null;
+  return <>
+    <button className="studio-secondary" onClick={onBack}>Back to parent research</button>
+    {!brief && <p className="rc-message">The earlier brief is restricted. Supply a current brief for this continuation.</p>}
+    <BriefForm key={brief ? 'authorised' : 'restricted'} initial={seed} initialDestination={campaign_id ?? 'standalone'} parent={parent} query="" onOpen={onOpen} onHistory={onHistory} />
+  </>;
+}
+
 export function ResearchCampaign() {
   const { company, path } = useMarketing();
   const [params, setParams] = useSearchParams();
-  const [initial, setInitial] = useState<BriefSeed | null>(null);
-  const { result: history, retry } = useResource(loadHistory, 0, true, !!company);
-  const selected = params.get('run');
+  const [cursor, setCursor] = useState<HistoryCursor | null>(null);
+  const load = useCallback((signal: AbortSignal) => readWorkspaceHistory(signal, cursor), [cursor]);
+  const { result: history, retry: refreshHistory } = useResource(load, 0, true, !!company);
+  const standard = params.get('run');
+  const agent = params.get('agent');
+  const selected = standard ?? agent;
+  const mode = standard ? 'standard' : parseMode(params.get('mode'));
   const campaign = params.get('campaign');
-  const open = useCallback(
-    (id: string) => {
-      setParams({ run: id });
-      retry();
-    },
-    [setParams, retry],
-  );
-  function fresh(brief: BriefSeed | null = null) {
-    setInitial(brief);
-    setParams({});
-  }
-  if (!company)
-    return (
-      <section className="rc-page">
-        <PageHeader
-          title="Campaign research"
-          description="Sign in to a company workspace to run research with permitted sources and save your findings."
-        />
-        <Link className="studio-primary" to={path()}>
-          Open company access
-        </Link>
-      </section>
-    );
-  return (
-    <section className="rc-page">
-      <PageHeader
-        title="Campaign Advisor"
-        actions={
-          selected || campaign ? (
-            <button className="studio-secondary" onClick={() => fresh()}>
-              New research
-            </button>
-          ) : undefined
-        }
-      />
-      <div className="rc-layout">
-        <div>
-          {selected ? (
-            <RunDetail key={selected} id={selected} onAdjust={fresh} onRefresh={retry} />
-          ) : campaign !== null ? (
-            <SavedCampaignBrief key={campaign} id={campaign} onNew={() => fresh()} onOpen={open} onHistory={retry} />
-          ) : (
-            <BriefForm
-              key={company.id + '/' + company.username + '/' + (initial?.previous?.id ?? '') + '/' + (params.get('q') ?? '')}
-              query={params.get('q')?.slice(0, 1000) ?? ''}
-              initial={initial}
-              initialDestination={initial?.previous ? initial.previous.campaign_id ?? 'standalone' : null}
-              onOpen={open}
-              onHistory={retry}
-            />
-          )}
-        </div>
-        <aside className="rc-history" aria-label="Recent research">
-          <h2>Recent research</h2>
-          <p>If a previous start was interrupted, check here before starting a replacement.</p>
-          {history.state === 'error' ? (
-            <button className="studio-secondary" onClick={retry}>
-              Retry history
-            </button>
-          ) : history.state === 'loading' ? (
-            <p>Loading…</p>
-          ) : history.data.length === 0 ? (
-            <p>Your company’s saved research will appear here.</p>
-          ) : (
-            <ul>
-              {history.data.map((run) => (
-                <li key={run.id}>
-                  <button
-                    aria-current={selected === run.id ? 'page' : undefined}
-                    onClick={() => open(run.id)}
-                  >
-                    <strong>{operationalResearchBrief(run)?.product ?? 'Research brief unavailable'}</strong>
-                    <span>
-                      {phases[run.state]} · {date(run.created_at)}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </aside>
+  const parentId = params.get('continue');
+  const parentMode = parseMode(params.get('from'));
+  const parent = parentId && parentMode ? { id: parentId, mode: parentMode } : null;
+  const open = useCallback((ref: RunRef) => {
+    setParams(ref.mode === 'standard' ? { run: ref.id } : { agent: ref.id, mode: ref.mode });
+    refreshHistory();
+  }, [setParams, refreshHistory]);
+  const started = useCallback((id: string, nextMode: ResearchMode) => {
+    setCursor(null);
+    open({ id, mode: workspaceMode(nextMode) });
+  }, [open]);
+
+  if (!company) return <section className="rc-page">
+    <PageHeader title="Campaign research" description="Sign in to a company workspace to run research with permitted sources and save your findings." />
+    <Link className="studio-primary" to={path()}>Open company access</Link>
+  </section>;
+
+  return <section className="rc-page">
+    <PageHeader title="Campaign Advisor" actions={<>
+      <ThemeSelect />
+      {(selected || parent || campaign) && <button className="studio-secondary" onClick={() => setParams({})}>New research</button>}
+    </>} />
+    <div className="rc-layout">
+      <div>
+        {parent ? <ContinuationForm key={company.id + '/' + company.username + '/' + parent.mode + '/' + parent.id}
+          parent={parent} onOpen={started} onBack={() => open(parent)} onHistory={refreshHistory} /> :
+          selected ? <ResearchWorkspaceRun key={company.id + '/' + company.username + '/' + mode + '/' + selected}
+            id={selected} mode={mode} onOpen={open}
+            onContinue={ref => setParams({ continue: ref.id, from: ref.mode })} onRefresh={refreshHistory} /> :
+          campaign !== null ? <SavedCampaignBrief key={campaign} id={campaign}
+            onNew={() => setParams({})} onOpen={started} onHistory={refreshHistory} /> :
+          <BriefForm key={company.id + '/' + company.username + '/' + (params.get('q') ?? '')}
+            query={params.get('q')?.slice(0, 1000) ?? ''} initial={null} initialDestination={null}
+            onOpen={started} onHistory={refreshHistory} />}
       </div>
-    </section>
-  );
+      <aside className="rc-history" aria-label="Research history">
+        <h2>Research history</h2>
+        {history.state === 'error' ? <button className="studio-secondary" onClick={refreshHistory}>Retry history</button> :
+          history.state === 'loading' ? <p role="status">Loading research history…</p> :
+          history.data.runs.length === 0 ? <p>Saved research will appear here.</p> : <>
+            <ul>{history.data.runs.map(run => <li key={run.mode + '/' + run.id}>
+              <button aria-current={selected === run.id ? 'page' : undefined} onClick={() => open(run)}>
+                <strong>{modeLabel[run.mode]}{run.parent ? ' · Continuation' : ''}</strong>
+                <span>{lifecycleLabel(run)} · {date(run.created_at)} · {run.id.slice(0, 8)}</span>
+                {run.findings === 'check_required' && <span>Open to check current findings</span>}
+              </button>
+            </li>)}</ul>
+            <div className="rc-history-pages">
+              {cursor && <button className="studio-secondary" onClick={() => setCursor(null)}>Newest research</button>}
+              {history.data.next_cursor && <button className="studio-secondary" onClick={() => setCursor(history.data.next_cursor)}>Older research</button>}
+            </div>
+          </>}
+      </aside>
+    </div>
+  </section>;
 }

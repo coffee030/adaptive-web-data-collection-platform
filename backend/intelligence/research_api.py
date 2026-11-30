@@ -23,7 +23,6 @@ from .research_runs import (
     ResearchRuns,
     change,
     owned,
-    receipt,
     require_current_policy,
     start,
 )
@@ -49,13 +48,18 @@ def submit_research(
     session: Database,
     request: Request,
 ):
-    return start(session, user.id, body, config=request.app.state.intelligence.config)
+    store = request.app.state.intelligence
+    result = start(session, user.id, body, config=store.config)
+    return ResearchRuns(store.sessions, store.config).checked_receipt(
+        session, owned(session, user.id, result["id"])
+    )
 
 
 @router.get("")
 def recent_research(
     user: User,
     session: Database,
+    request: Request,
     limit: Annotated[int, Query(ge=1, le=26)] = 10,
     offset: Annotated[int, Query(ge=0, le=2147483647)] = 0,
     campaign_id: UUID | None = None,
@@ -68,12 +72,17 @@ def recent_research(
         .offset(offset)
         .limit(limit)
     )
-    return [receipt(row) for row in runs]
+    store = request.app.state.intelligence
+    service = ResearchRuns(store.sessions, store.config)
+    return [service.checked_receipt(session, row) for row in runs]
 
 
 @router.get("/{run_id}")
-def read_research(run_id: UUID, user: User, session: Database):
-    return receipt(owned(session, user.id, run_id))
+def read_research(run_id: UUID, user: User, session: Database, request: Request):
+    store = request.app.state.intelligence
+    return ResearchRuns(store.sessions, store.config).checked_receipt(
+        session, owned(session, user.id, run_id)
+    )
 
 
 @router.get("/{run_id}/results")
@@ -83,15 +92,21 @@ def research_results(run_id: UUID, user: User, session: Database, request: Reque
 
 
 @router.post("/{run_id}/cancel")
-def cancel_research(run_id: UUID, user: User, session: Database):
-    return change(session, user.id, run_id, "cancel")
+def cancel_research(run_id: UUID, user: User, session: Database, request: Request):
+    store = request.app.state.intelligence
+    change(session, user.id, run_id, "cancel")
+    return ResearchRuns(store.sessions, store.config).checked_receipt(
+        session, owned(session, user.id, run_id)
+    )
 
 
 @router.post("/{run_id}/resume")
 def resume_research(run_id: UUID, user: User, session: Database, request: Request):
-    return change(
+    result = change(
         session, user.id, run_id, "resume", config=request.app.state.intelligence.config
     )
+    result["last_review"] = None
+    return result
 
 
 @router.post("/{run_id}/creator-readiness")
@@ -106,6 +121,7 @@ def creator_readiness(
         )
     store = request.app.state.intelligence
     scope = Scope("partner", user.id)
+    ResearchRuns(store.sessions, store.config).require_readable(session, row)
     snapshot = store.snapshot(scope)
     require_current_policy(row, snapshot.decision_policy)
     brief = confirmation.proposal.effective_brief

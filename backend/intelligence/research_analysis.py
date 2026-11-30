@@ -9,6 +9,7 @@ from . import commons_works, market_catalog, public_directory, public_feed, work
 from .catalog import Catalog
 from .qualification import DecisionPolicy, POLICIES
 from .analytics import scenario
+from .decision_evidence import DecisionReview
 from .recommend import recommend
 from .research_contracts import BusinessBrief
 from .research_match import classify, confirmed_evidence_intent, evidence_intent
@@ -350,9 +351,14 @@ def public_examples(store, brief, as_of, *, confirmed=None, lexical_only=False):
     }
 
 
-def strategy(catalog, campaign, model_dir, name, *, expected_cap=None):
+def strategy(catalog, campaign, model_dir, name, *, expected_cap=None, decision=None):
     report = recommend(
-        catalog, campaign, "partner", model_dir, expected_cap=expected_cap
+        catalog,
+        campaign,
+        "partner",
+        model_dir,
+        expected_cap=expected_cap,
+        evidence_ids=frozenset({decision.creator_id}) if decision else frozenset(),
     )
     selected = set(report.plan.selected)
     rows = sorted(
@@ -412,6 +418,25 @@ def strategy(catalog, campaign, model_dir, name, *, expected_cap=None):
         )
     ):
         state = "needs_evidence"
+    if decision:
+        decision.reviews.append(
+            next(
+                (
+                    DecisionReview(
+                        basis=row.decision_basis,
+                        eligible=row.eligible,
+                        selected=row.creator_id in selected,
+                        limitations=row.limitations,
+                        blockers=report.decision_blockers or [],
+                        plan=state,
+                        placements=len(selected),
+                    )
+                    for row in rows[: max(6, len(selected))]
+                    if row.creator_id == decision.creator_id
+                ),
+                None,
+            )
+        )
     decision = report.model_dump(
         mode="json",
         include={
@@ -518,6 +543,7 @@ def analyze(
     *,
     confirmed: ConfirmedCriteriaSnapshot | None = None,
     expected_policy: DecisionPolicy | None,
+    decision=None,
 ):
     scope = Scope("partner", company_id)
     before = publication_version(source_states(store.sessions))
@@ -531,6 +557,10 @@ def analyze(
         )
     catalog = reviewed_catalog(snapshot, brief, confirmed=confirmed)
     pilot = POLICIES[policy] if policy else None
+    if not pilot or confirmed is None:
+        decision = None
+    if decision:
+        decision.revision = snapshot.revision
     examples = public_examples(
         store, brief, snapshot.as_of, confirmed=confirmed, lexical_only=bool(policy)
     )
@@ -542,6 +572,7 @@ def analyze(
             store.config.model_dir,
             "Full budget",
             expected_cap=pilot.full_cap if pilot else None,
+            decision=decision,
         )
     ]
     test = campaign.model_copy(
@@ -554,6 +585,7 @@ def analyze(
             store.config.model_dir,
             f"{brief.test_share}% test budget",
             expected_cap=pilot.test_cap if pilot else None,
+            decision=decision,
         )
     )
     for platform in brief.alternative_platforms:

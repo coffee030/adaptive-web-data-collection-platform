@@ -67,7 +67,7 @@ export function BusinessWorkspace() {
     }
   }, [pathname]);
   return (
-    <div className="studio business-workspace" data-workspace="marketing">
+    <div className={'studio business-workspace' + (pathname === '/research' || pathname === '/research/' ? ' business-research' : '')} data-workspace="marketing">
       <ScrollRestoration />
       <a
         className="skip-link"
