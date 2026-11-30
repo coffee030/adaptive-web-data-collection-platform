@@ -6,11 +6,13 @@ from threading import Event
 
 from hybrid_fixture import KEYWORD, approved_profile, publisher
 from seed_agent_browser_review import main as seed_local
+from test_agent_research import publish_rows
+from test_commercial_evidence import evidence_bundle
 
 from backend.core.evidence import LocalEvidenceStore
 from backend.intelligence.hybrid_acquisition import HybridAcquisition
 from backend.intelligence.hybrid_contracts import CapabilityApproval
-from backend.intelligence.store import Config, IntelligenceStore
+from backend.intelligence.store import Config, IntelligenceStore, Scope
 from backend.marketing.company_api import Credentials, add_member
 from backend.marketing.company_models import CompanyRow
 from backend.persistence.database import (
@@ -28,7 +30,8 @@ def main():
         )
     seed_local()
     sessions = session_factory(make_engine(database_url()))
-    hybrid = HybridAcquisition(IntelligenceStore(sessions, Config.load()))
+    store = IntelligenceStore(sessions, Config.load())
+    hybrid = HybridAcquisition(store)
     password = environ["AGENT_BROWSER_PASSWORD"]
     with publisher(redirect=True) as (origin, _):
         source, profile = approved_profile(
@@ -40,6 +43,7 @@ def main():
                 "hybrid-cancel",
                 "hybrid-blocked",
                 "agent-dining",
+                "agent-rights",
             ):
                 if session.get(CompanyRow, company) is None:
                     session.add(
@@ -56,7 +60,7 @@ def main():
                         Credentials(username=company, password=password),
                         "admin",
                     )
-                if company == "hybrid-blocked":
+                if company in {"hybrid-blocked", "agent-rights"}:
                     continue
                 approved = hybrid.approve(
                     session,
@@ -75,6 +79,12 @@ def main():
                     ),
                 )
                 print(f"Capability for {company} {approved.id}", flush=True)
+        scope = Scope("partner", "agent-rights")
+        first = evidence_bundle("rights-zero")
+        first["performance"]["views"] = 0
+        second = evidence_bundle("rights-missing")
+        del second["performance"]
+        publish_rows(store, scope, [*first.values(), *second.values()])
         print("Synthetic browser publisher ready", flush=True)
         Event().wait()
 

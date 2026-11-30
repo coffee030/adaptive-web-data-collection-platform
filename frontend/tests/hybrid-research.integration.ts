@@ -161,3 +161,69 @@ test('E — cancels an owned linked job and reopens the receipt', async ({ page 
   await expect(page.getByText('Research cancelled', { exact: true }).first()).toBeVisible();
   await screenshot(page, 'E-cancelled');
 });
+
+test('clears an open Inspector and comparison after real catalog withdrawal and discards a signed-out read', async ({ page }) => {
+  const title = 'Synthetic rights and measurement campaign';
+  await prepare(page, 'agent-rights', title, false);
+  await page.getByRole('radio', { name: 'Local Agent Research', exact: true }).check();
+  const started = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === agents);
+  await page.getByRole('button', { name: 'Confirm and start research', exact: true }).click();
+  const submitted = await started;
+  expect(submitted.ok(), await submitted.text()).toBeTruthy();
+  const id = (await submitted.json()).id;
+  await expect(page.getByText('More evidence needed', { exact: true }).first()).toBeVisible({ timeout: 40000 });
+
+  const inspect = async (target: Page) => {
+    await target.getByRole('button', { name: 'Evidence', exact: true }).click();
+    await target.getByRole('button', { name: 'Inspect Fixture rights-zero', exact: true }).click();
+    await expect(target.getByRole('region', { name: 'Evidence inspector' }).getByText(/0 views/).first()).toBeVisible();
+  };
+  await inspect(page);
+  const comparison = await page.context().newPage();
+  await comparison.goto('/research?agent=' + id + '&mode=agent');
+  await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
+  const candidates = comparison.getByRole('group', { name: 'Creators to compare' });
+  await candidates.getByRole('checkbox', { name: 'Fixture rights-zero' }).check();
+  await candidates.getByRole('checkbox', { name: 'Fixture rights-missing' }).check();
+  await comparison.getByRole('button', { name: 'Compare selected creators' }).click();
+  await expect(comparison.getByText("Measurement unavailable", { exact: true }).first()).toBeVisible();
+  await screenshot(comparison, 'H-zero-and-missing-comparison');
+
+  const operatorDataset = base + '/intelligence/operator/partner/datasets/rights-zero-quote';
+  const headers = { Authorization: 'Bearer ' + operator };
+  const query = { company: 'agent-rights' };
+  const existing = await page.request.get(operatorDataset, { headers, params: query });
+  expect(existing.ok()).toBeTruthy();
+  const withdrawn = await page.request.delete(operatorDataset, {
+    headers, params: { ...query, expected_imported_at: (await existing.json()).imported_at },
+  });
+  expect(withdrawn.status(), await withdrawn.text()).toBe(204);
+  for (const target of [page, comparison]) {
+    await target.bringToFront();
+    await target.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(target.getByRole('alert').filter({ hasText: /Current rights restrict/ })).toBeVisible();
+    await expect(target.getByRole('heading', { name: title, exact: true })).toHaveCount(0);
+    await expect(target.getByRole('region', { name: 'Evidence inspector' })).toHaveCount(0);
+    await expect(target.getByText('Fixture rights-zero', { exact: true })).toHaveCount(0);
+  }
+  await screenshot(page, 'H-restricted-inspector');
+  await comparison.close();
+
+  let release!: () => void;
+  let received!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const captured = new Promise<void>(resolve => { received = resolve; });
+  await page.route('**/research-workspace/agent/' + id, async route => {
+    const response = await route.fetch();
+    received();
+    await hold;
+    await route.fulfill({ response }).catch(() => {});
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Check current status' }).click();
+  await captured;
+  expect((await page.request.delete(base + '/companies/session')).status()).toBe(204);
+  await page.evaluate(() => window.dispatchEvent(new Event('company-session')));
+  await expect(page.getByText('Your session ended.', { exact: false })).toBeVisible();
+  release();
+  await expect(page.getByRole('heading', { name: 'Campaign Advisor', exact: true })).toHaveCount(0);
+});
