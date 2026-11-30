@@ -22,6 +22,19 @@ from backend.persistence.models import Base
 class AgentRunRow(Base):
     __tablename__ = "company_agent_runs"
     __table_args__ = (
+        CheckConstraint(
+            "(parent_id IS NULL AND parent_mode IS NULL) OR "
+            "(parent_id IS NOT NULL AND parent_id <> id AND parent_mode IS NOT NULL "
+            "AND parent_mode IN ('standard','agent','hybrid'))",
+            name="workspace_agent_parent_pair",
+        ),
+        Index(
+            "ix_workspace_agent_parent",
+            "company_id",
+            "parent_mode",
+            "parent_id",
+            postgresql_where=text("parent_id IS NOT NULL"),
+        ),
         UniqueConstraint("company_id", "request_key", name="uq_company_agent_request"),
         ForeignKeyConstraint(
             ["company_id", "campaign_id"],
@@ -58,6 +71,8 @@ class AgentRunRow(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True)
     company_id: Mapped[str] = mapped_column(ForeignKey("marketing_companies.id"))
     campaign_id: Mapped[UUID | None]
+    parent_id: Mapped[UUID | None]
+    parent_mode: Mapped[str | None] = mapped_column(String(8))
     request_key: Mapped[UUID]
     request_fingerprint: Mapped[str] = mapped_column(String(64))
     actor: Mapped[str] = mapped_column(String(80))

@@ -54,3 +54,4 @@ class AcquisitionOperationRow(Base):
     bytes_received: Mapped[int] = mapped_column(server_default="0")
     records: Mapped[int] = mapped_column(server_default="0")
     publication: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    workspace_impact: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))

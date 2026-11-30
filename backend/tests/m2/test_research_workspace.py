@@ -1,0 +1,189 @@
+"""Company research workspace on the accepted native PostgreSQL fixture."""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from uuid import uuid4
+
+from sqlalchemy import func, select
+from test_agent_research import (
+    AGENTS,
+    COMPANY,
+    CREDENTIALS,
+    LEGACY,
+    campaign_request,
+    finish,
+    launch,
+    submission,
+)
+from test_agent_research import workspace as workspace
+
+from backend.intelligence.agent_models import AgentRunRow
+from backend.intelligence.research_models import ResearchRunRow
+
+
+WORKSPACE = COMPANY + "/research-workspace"
+
+
+def path(run_id, mode="agent"):
+    return f"{WORKSPACE}/{mode}/{run_id}"
+
+
+def followup(client, parent, *, mode="standard", budget=None, request_key=None):
+    prep = campaign_request()
+    if budget is not None:
+        prep["brief"]["campaign"]["budget_minor"] = budget
+    response = client.post(
+        parent + "/followups/prepare",
+        json={
+            "mode": mode,
+            "preparation": prep,
+            "request_key": request_key or str(uuid4()),
+        },
+    )
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    proposal = preview["proposal"]
+    assert preview["review_token"], preview
+    return preview, {
+        "mode": mode,
+        "review_token": preview["review_token"],
+        "request": {
+            **proposal["preparation"],
+            "request_key": preview["request_key"],
+            "confirmation": {
+                "action": "confirm",
+                "version": proposal["finalized"]["version"],
+                "proposal_fingerprint": proposal["fingerprint"],
+            },
+        },
+    }
+
+
+def test_history_lineage_confirmation_and_replay(workspace, sessions):
+    client, runs, _ = workspace
+    parent = launch(client)
+    parent_path = path(parent["id"])
+    assert client.get(parent_path).json()["run"]["lifecycle"] == "queued"
+    client.post(parent_path + "/cancel").raise_for_status()
+    previous = client.get(parent_path).json()
+    assert previous["run"]["lifecycle"] == "cancelled"
+    preview, body = followup(client, parent_path, budget=1900000)
+    assert {
+        "field": "campaign.budget_minor",
+        "previous": 2000000,
+        "proposed": 1900000,
+    } in preview["changes"]
+    assert previous == client.get(parent_path).json()
+    forged = {**body, "review_token": "1" * 64}
+    assert client.post(parent_path + "/followups/start", json=forged).status_code == 409
+    absent = deepcopy(body)
+    del absent["request"]["confirmation"]
+    assert client.post(parent_path + "/followups/start", json=absent).status_code == 422
+    different_mode = {**body, "mode": "hybrid"}
+    assert (
+        client.post(parent_path + "/followups/start", json=different_mode).status_code
+        == 409
+    )
+    invalid_parent = path(uuid4())
+    assert (
+        client.post(invalid_parent + "/followups/start", json=body).status_code == 404
+    )
+    assert client.get(path(parent["id"], "hybrid")).status_code == 404
+
+    def start():
+        response = client.post(parent_path + "/followups/start", json=body)
+        assert response.status_code == 202, response.text
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        children = list(pool.map(lambda _: start(), range(2)))
+    assert children[0] == children[1]
+    child = children[0]
+    child_view = client.get(path(child["id"], "standard")).json()
+    assert child_view["run"]["parent"] == {"mode": "agent", "id": parent["id"]}
+    assert child_view["brief"]["campaign"]["budget_minor"] == 1900000
+    assert child_view["agent"] is None
+    after = client.get(parent_path).json()
+    assert len(after["children"]) == 1
+    assert after["brief"] == previous["brief"]
+    assert after["confirmed_at"] == previous["confirmed_at"]
+    _, conflict = followup(
+        client, parent_path, budget=1800000, request_key=body["request"]["request_key"]
+    )
+    assert (
+        client.post(parent_path + "/followups/start", json=conflict).status_code == 409
+    )
+    assert client.post(LEGACY, json=body["request"]).status_code == 409
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(ResearchRunRow)) == 1
+        assert session.scalar(select(func.count()).select_from(AgentRunRow)) == 1
+
+    history = client.get(WORKSPACE, params={"limit": 1})
+    history.raise_for_status()
+    assert history.headers["cache-control"] == "no-store"
+    page = history.json()
+    assert page["runs"][0]["id"] == child["id"]
+    assert page["runs"][0]["title"] == "Standard research"
+    cursor = page["next_cursor"]
+    page = client.get(
+        WORKSPACE,
+        params={
+            f"before_{key.removeprefix('created_')}": value
+            for key, value in cursor.items()
+        },
+    ).json()
+    assert page["runs"][0]["id"] == parent["id"]
+    assert page["next_cursor"] is None
+    assert client.get(WORKSPACE, params={"before_id": child["id"]}).status_code == 422
+
+    client.post(
+        COMPANY + "/session",
+        json={"username": "other-member", "password": CREDENTIALS["password"]},
+    ).raise_for_status()
+    assert client.get(WORKSPACE).json()["runs"] == []
+    assert client.get(parent_path).status_code == 404
+    assert client.post(parent_path + "/followups/start", json=body).status_code == 404
+    assert (
+        client.get(WORKSPACE, headers={"X-Harbourline-Company": "review"}).status_code
+        == 409
+    )
+
+
+def test_local_hybrid_child_has_no_inherited_consent_or_activity(workspace):
+    client, runs, _ = workspace
+    parent = launch(client)
+    finish(client, runs, parent)
+    parent_path = path(parent["id"])
+    view = client.get(parent_path).json()
+    assert view["run"]["findings"] == "available"
+    assert view["acquisition"] is None
+    preview, body = followup(client, parent_path, mode="hybrid")
+    assert {
+        "field": "research_mode",
+        "previous": "agent",
+        "proposed": "hybrid",
+    } in preview["changes"]
+    created = client.post(parent_path + "/followups/start", json=body)
+    assert created.status_code == 202, created.text
+    run_id = created.json()["id"]
+    finish(client, runs, {"id": run_id})
+    child = client.get(path(run_id, "hybrid")).json()
+    assert child["run"]["findings"] == "available"
+    assert child["acquisition"] is None
+    assert child["agent"]["evidence"]["acquired_research_leads"] == 0
+    assert child["run"]["parent"]["id"] == parent["id"]
+    assert client.get(AGENTS + "/" + run_id).json()["usage"]["external_requests"] == 0
+
+
+def test_historical_standard_without_confirmation_is_readable(workspace):
+    client, _, _ = workspace
+    request = submission(client)
+    created = client.post(
+        LEGACY, json={"request_key": request["request_key"], "brief": request["brief"]}
+    )
+    created.raise_for_status()
+    view = client.get(path(created.json()["id"], "standard")).json()
+    assert view["run"]["mode"] == "standard"
+    assert view["confirmed_at"] is None
+    assert view["brief"]["product"] == request["brief"]["product"]
+    assert view["run"]["parent"] is None

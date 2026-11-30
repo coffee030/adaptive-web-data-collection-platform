@@ -222,7 +222,9 @@ class AgentRuns:
         self.sessions = store.sessions
         self.hybrid = HybridAcquisition(store)
 
-    def start(self, session, company, actor, reference, body: AgentStart):
+    def start(
+        self, session, company, actor, reference, body: AgentStart, *, parent=None
+    ):
         scope = Scope("partner", company)
         session.get(CompanyRow, company, with_for_update={"key_share": True})
         now = database_now(session)
@@ -259,7 +261,16 @@ class AgentRuns:
                 body.mode,
                 body.acquisition,
             )
-            if existing.request_fingerprint != original or existing.actor != actor:
+            previous_parent = (
+                (existing.parent_mode, existing.parent_id)
+                if existing.parent_id
+                else None
+            )
+            if (
+                existing.request_fingerprint != original
+                or existing.actor != actor
+                or previous_parent != parent
+            ):
                 raise MarketingError(
                     409,
                     "research_request_changed",
@@ -326,6 +337,8 @@ class AgentRuns:
             session_reference=reference,
             authorization_until=expires,
             request_key=body.request_key,
+            parent_mode=parent[0] if parent else None,
+            parent_id=parent[1] if parent else None,
             request_fingerprint=fingerprint,
             campaign_id=body.campaign_id,
             confirmed_criteria=snapshot.model_dump(mode="json"),
@@ -480,7 +493,7 @@ class AgentRuns:
                 self.hybrid.cancel(session, row.id)
         return self.status(session, row, include_findings=False)
 
-    def guard_rights(self, session, row, scope, now):
+    def guard_rights(self, session, row, scope, now, *, pin_revision=True):
         try:
             policy = self.store.config.policy(session, scope)
         except MarketingError:
@@ -496,9 +509,9 @@ class AgentRuns:
         if row.evidence_until is not None and row.evidence_until <= now:
             return "review_required", "evidence_expired"
         revision = self.store.current_revision(session, scope, now, policy)
-        if row.revision is None:
+        if row.revision is None and pin_revision:
             row.revision = revision
-        if row.revision != revision:
+        if row.revision is not None and row.revision != revision:
             return "review_required", "catalog_changed"
         return None
 

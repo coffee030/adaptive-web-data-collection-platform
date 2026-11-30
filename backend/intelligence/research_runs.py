@@ -63,6 +63,7 @@ def start(
     body: NewResearch | ConfirmedResearch,
     *,
     config: Config = Config(),
+    parent: tuple[str, UUID] | None = None,
 ):
     session.get(CompanyRow, company_id, with_for_update={"key_share": True})
     if (
@@ -91,7 +92,10 @@ def start(
             == BusinessBrief.model_validate(existing.brief).model_dump(mode="json")
             and body.campaign_id == existing.campaign_id
         )
-        if not exact:
+        existing_parent = (
+            (existing.parent_mode, existing.parent_id) if existing.parent_id else None
+        )
+        if not exact or existing_parent != parent:
             raise MarketingError(
                 409,
                 "research_request_changed",
@@ -140,6 +144,8 @@ def start(
         company_id=company_id,
         campaign_id=body.campaign_id,
         request_key=body.request_key,
+        parent_mode=parent[0] if parent else None,
+        parent_id=parent[1] if parent else None,
         brief=request,
         criteria_version=snapshot.confirmation.version if snapshot else None,
         confirmed_criteria=snapshot.model_dump(mode="json") if snapshot else None,
