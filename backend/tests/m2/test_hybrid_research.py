@@ -5,7 +5,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -346,6 +346,76 @@ def test_hybrid_local_only_and_precise_missing_scope(hybrid, sessions, complete)
         )
     with sessions() as session:
         assert session.scalars(select(JobRow)).first() is None
+
+
+def test_workspace_child_revalidates_changed_market_and_consent(hybrid, sessions):
+    client, runs, _, evidence, _ = hybrid
+    with publisher() as (origin, requests):
+        source_id, profile_id = approved_profile(sessions, evidence, origin)
+        choice = select_scope(client, approve(client, source_id, profile_id))
+        requests.clear()
+        parent = launch(client, choice)
+        target = f"{COMPANY}/research-workspace/hybrid/{parent['id']}"
+        client.post(target + "/cancel").raise_for_status()
+        preparation = {
+            key: value
+            for key, value in choice.items()
+            if key
+            not in {
+                "request_key",
+                "confirmation",
+                "mode",
+                "acquisition",
+            }
+        }
+        preparation["brief"]["campaign"]["market"] = "TW"
+        request_key = str(uuid4())
+        preview = client.post(
+            target + "/followups/prepare",
+            json={
+                "mode": "hybrid",
+                "request_key": request_key,
+                "preparation": preparation,
+            },
+        )
+        assert preview.status_code == 200, preview.text
+        preview = preview.json()
+        assert {
+            "field": "campaign.market",
+            "previous": "HK",
+            "proposed": "TW",
+        } in preview["changes"]
+        proposal = preview["proposal"]
+        child = {
+            "mode": "hybrid",
+            "review_token": preview["review_token"],
+            "request": {
+                **proposal["preparation"],
+                "request_key": request_key,
+                "confirmation": {
+                    "action": "confirm",
+                    "version": proposal["finalized"]["version"],
+                    "proposal_fingerprint": proposal["fingerprint"],
+                },
+            },
+        }
+        stale = client.post(
+            target + "/followups/start",
+            json={**child, "acquisition": choice["acquisition"]},
+        )
+        assert (
+            stale.status_code == 409
+            and stale.json()["error"]["code"] == "acquisition_authority_changed"
+        )
+        assert client.get(target).json()["children"] == []
+        started = client.post(target + "/followups/start", json=child)
+        assert started.status_code == 202, started.text
+        run = finish(client, runs, started.json())
+        assert run["usage"]["external_requests"] == 0 and requests == []
+        with sessions() as session:
+            assert (
+                session.get(AcquisitionOperationRow, UUID(started.json()["id"])) is None
+            )
 
 
 def test_recovery_preserves_spent_transport_and_recovers_same_job(hybrid, sessions):

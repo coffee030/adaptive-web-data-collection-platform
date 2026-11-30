@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import timedelta
 from uuid import UUID, uuid4
 
+import pytest
 from sqlalchemy import func, select, update
 from test_agent_research import (
     AGENTS,
@@ -21,6 +22,7 @@ from test_agent_research import workspace as workspace
 
 from test_commercial_evidence import DINING
 from test_company_research import advance
+from test_confirmed_research import migrate
 
 from backend.application.jobs import database_now
 
@@ -69,7 +71,7 @@ def followup(client, parent, *, mode="standard", budget=None, request_key=None):
     }
 
 
-def test_history_lineage_confirmation_and_replay(workspace, sessions):
+def test_history_lineage_confirmation_and_replay(workspace, sessions, pg_engine):
     client, runs, _ = workspace
     parent = launch(client)
     parent_path = path(parent["id"])
@@ -145,6 +147,8 @@ def test_history_lineage_confirmation_and_replay(workspace, sessions):
     assert page["runs"][0]["id"] == parent["id"]
     assert page["next_cursor"] is None
     assert client.get(WORKSPACE, params={"before_id": child["id"]}).status_code == 422
+    with pytest.raises(RuntimeError, match="discard research lineage"):
+        migrate(pg_engine, "pr29b_hybrid_research_01", downgrade=True)
 
     client.post(
         COMPANY + "/session",

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { PageHeader, Panel } from '../../components/studio/Workspace';
+import { ThemeSelect } from '../../app/ThemeSelect';
 import { ApiError, apiGet } from '../../lib/api';
 import { useResource } from '../../lib/useResource';
 import { campaignFields, date } from './intelligence';
@@ -169,8 +170,10 @@ export function ResearchCampaign() {
   </section>;
 
   return <section className="rc-page">
-    <PageHeader title="Campaign Advisor" actions={selected || parent || campaign ?
-      <button className="studio-secondary" onClick={() => setParams({})}>New research</button> : undefined} />
+    <PageHeader title="Campaign Advisor" actions={<>
+      <ThemeSelect />
+      {(selected || parent || campaign) && <button className="studio-secondary" onClick={() => setParams({})}>New research</button>}
+    </>} />
     <div className="rc-layout">
       <div>
         {parent ? <ContinuationForm key={company.id + '/' + parent.mode + '/' + parent.id}

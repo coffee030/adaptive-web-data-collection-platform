@@ -545,6 +545,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
   await expect(page.getByText('Historical review from', { exact: false })).toHaveCount(0);
   expect(operatorCalls).toEqual([]);
 
+  reportRevoked = false;
   for (const defect of ['missing', 'conflicting', 'alternatives'] as const) {
     broken = defect;
     const previous = findingsRequests;

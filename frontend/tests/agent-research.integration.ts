@@ -88,6 +88,9 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   expect(run.result?.evidence.recommendation?.full.selected).toEqual(['a', 'b']);
   expect(run.result?.evidence.recommendation?.test.selected).toEqual(['b']);
   expect(run.result?.evidence.leads.map((lead) => lead.evidence.origin)).toEqual(['synthetic', 'synthetic']);
+  const theme = page.getByRole('combobox', { name: 'Theme', exact: true });
+  await theme.selectOption('light');
+  await expect(page.locator('.business-research')).toHaveCSS('color-scheme', 'light');
   await screenshot(page, 'A-complete-desktop');
   await page.getByRole('button', { name: 'Compare', exact: true }).click();
   const candidates = page.getByRole('group', { name: 'Creators to compare' }).getByRole('checkbox');
@@ -105,7 +108,8 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   await screenshot(page, 'A-inspector');
   await page.keyboard.press('Escape');
   await expect(inspect).toBeFocused();
-  await page.evaluate(() => localStorage.setItem('collection-theme', 'dark'));
+  await theme.selectOption('dark');
+  await expect(page.locator('.business-research')).toHaveCSS('color-scheme', 'dark');
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();

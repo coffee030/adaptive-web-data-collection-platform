@@ -551,3 +551,33 @@
   }
 }
 
+
+.studio[data-workspace='marketing'].business-research {
+  color-scheme: inherit;
+}
+.rc-page .theme-control {
+  color: var(--studio-muted);
+}
+.rc-page .theme-control select {
+  min-block-size: 2.5rem;
+  padding-inline: .45rem;
+  border: 1px solid var(--studio-border);
+  border-radius: 5px;
+  background: var(--studio-surface);
+  color: var(--studio-text);
+}
+.rc-result > .studio-panel {
+  margin-block: 1rem;
+}
+.rc-result .studio-panel > :where(.rc-agent-list, p, dl, fieldset, details, .studio-secondary) {
+  margin-inline: clamp(.9rem, 2.5vw, 1.35rem);
+}
+.rc-result .studio-panel > :last-child {
+  margin-block-end: 1rem;
+}
+.rc-result .studio-panel > .rc-agent-list > li {
+  padding: .75rem 0 0;
+  border: 0;
+  border-top: 1px solid var(--studio-border);
+  border-radius: 0;
+}

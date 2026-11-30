@@ -362,6 +362,8 @@ async def exercise():
         assert not (await read(other, "search_creators", filters={}))["items"]
         await denied(other, "get_saved_campaign", "404", campaign_id=campaign)
         await denied(other, "get_research_progress", "404", run_id=started["id"])
+        assert not (await read(other, "list_workspace_research"))["runs"]
+        await denied(other, "get_workspace_research_status", "404", research=target)
         await denied(
             other,
             "export_rate_request",
@@ -380,6 +382,7 @@ async def exercise():
                 await http.delete(base + "/marketing/companies/session")
             ).status_code == 204
         await denied(member, "list_saved_campaigns", "401")
+        await denied(member, "list_workspace_research", "401")
         print("Revoked member session: subsequent list rejected.")
 
     if strict_session := os.environ.get("MCP_TEST_STRICT_SESSION"):
