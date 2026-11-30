@@ -37,6 +37,10 @@ class AgentRunRow(Base):
         CheckConstraint(
             "(phase = 'terminal') = (stop_reason IS NOT NULL)", name="agent_run_stop"
         ),
+        CheckConstraint(
+            "mode IN ('agent','hybrid') AND (mode = 'hybrid' OR hybrid_consent IS NULL)",
+            name="agent_run_mode",
+        ),
         Index(
             "ix_company_agent_due",
             "due_at",
@@ -63,6 +67,8 @@ class AgentRunRow(Base):
     decision_policy: Mapped[str | None] = mapped_column(String(32))
     planner_version: Mapped[str] = mapped_column(String(32))
     tool_version: Mapped[str] = mapped_column(String(32))
+    mode: Mapped[str] = mapped_column(String(8), server_default="agent")
+    hybrid_consent: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     phase: Mapped[str] = mapped_column(String(12))
     stop_reason: Mapped[str | None] = mapped_column(String(40))
     revision: Mapped[str | None] = mapped_column(String(64))

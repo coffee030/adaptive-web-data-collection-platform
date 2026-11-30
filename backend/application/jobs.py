@@ -8,6 +8,7 @@ from threading import Event, Thread
 from typing import Literal
 from uuid import UUID, uuid4
 
+from pydantic import Field
 from sqlalchemy import and_, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -84,6 +85,7 @@ class Job(Contract):
     last_dispatched_at: datetime | None
     dispatch_attempts: int
     dispatch_error_code: str | None
+    delegated: bool = Field(default=False, exclude=True)
 
 
 class JobDetail(Job):
@@ -126,6 +128,7 @@ def job_from_row(row: JobRow) -> Job:
         last_dispatched_at=row.last_dispatched_at,
         dispatch_attempts=row.dispatch_attempts,
         dispatch_error_code=row.dispatch_error_code,
+        delegated=row.delegated,
     )
 
 
@@ -137,6 +140,7 @@ def stage_job(
     entry: Entry,
     *,
     request_key: UUID | None = None,
+    delegated: bool = False,
 ) -> JobRow:
     """Stage the Job and dispatch intent inside its caller's transaction."""
     data = entry.model_dump(mode="json")
@@ -146,6 +150,7 @@ def stage_job(
         profile_version_id=version_id,
         config_hash=config_hash,
         request_key=request_key,
+        delegated=delegated,
         input_hash=hashlib.sha256(canonical_json(data)).hexdigest(),
         input_payload=data,
         dispatch_due_at=database_now(session),
@@ -219,13 +224,8 @@ class Jobs:
                     "invalid_job_transition", "A finished job cannot be changed"
                 )
             if action == "cancel":
-                row.status = "cancelled"
-                row.finished_at = database_now(session)
-                row.input_payload = None
-                row.lease_expires_at = None
-                row.next_attempt_at = None
-                row.dispatch_due_at = None
-                kind = "CANCELLED"
+                self.cancel_staged(session, row)
+                return job_from_row(row)
             elif action == "pause":
                 if row.status in {"paused", "pausing"}:
                     return job_from_row(row)
@@ -244,6 +244,19 @@ class Jobs:
                 kind = "RESUMED"
             self._add_event(session, row, kind)
             return job_from_row(row)
+
+    @staticmethod
+    def cancel_staged(session: Session, row: JobRow) -> None:
+        """Cancel a locked, exclusively owned job in its caller's transaction."""
+        if row.status in TERMINAL:
+            return
+        row.status = "cancelled"
+        row.finished_at = database_now(session)
+        row.input_payload = None
+        row.lease_expires_at = None
+        row.next_attempt_at = None
+        row.dispatch_due_at = None
+        Jobs._add_event(session, row, "CANCELLED")
 
     def detail(self, job_id: UUID) -> JobDetail:
         query = (

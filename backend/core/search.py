@@ -16,6 +16,7 @@ from .rendering import require_render_origin
 from .web_adapter import (
     MAX_ITEMS,
     SearchRequests,
+    TransportAllowance,
     _decode_html,
     _same_origin_link,
     capture_html,
@@ -72,12 +73,15 @@ class SearchTraversal:
         config: ExtractionConfiguration,
         rate: OriginRate,
         check_access: Callable[[], object],
+        allowance: TransportAllowance | None = None,
     ):
         assert config.search is not None
         self.source = source
         self.config = config
         self.search = config.search
-        self.requests = SearchRequests(source, self.search, rate, check_access)
+        self.requests = SearchRequests(
+            source, self.search, rate, check_access, allowance=allowance
+        )
         self.failure: InputError | None = None
 
     def _links(self, document: CapturedInput) -> Iterator[WebInput]:

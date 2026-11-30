@@ -6,6 +6,7 @@ from .agent_contracts import (
     MAX_BATCH,
     MAX_COMPARISON,
     Action,
+    Alternatives,
     Budget,
     Compare,
     ContentHistory,
@@ -18,6 +19,7 @@ from .agent_contracts import (
     Stop,
     Usage,
 )
+from .hybrid_contracts import GapType
 
 
 @dataclass(frozen=True)
@@ -28,8 +30,14 @@ class Decision:
 
 
 def plan(
-    state: EvidenceState, query_count: int, budget: Budget, usage: Usage
+    state: EvidenceState,
+    query_count: int,
+    budget: Budget,
+    usage: Usage,
+    *,
+    has_alternatives: bool = False,
 ) -> Decision:
+    alternative_pending = has_alternatives and state.alternatives is None
     searched = len(state.searches)
     can_search = searched < query_count and (
         not searched or usage.query_expansions < budget.query_expansions
@@ -42,6 +50,12 @@ def plan(
     if not state.leads:
         if state.coverage is None:
             return Decision(Coverage(), code="check_local_coverage")
+        if alternative_pending:
+            return Decision(Alternatives(), code="check_confirmed_alternative_channels")
+        if state.acquired_research_leads:
+            return Decision(
+                stop="needs_evidence", code="research_leads_require_independent_review"
+            )
         return Decision(stop="no_relevant_results", code="local_search_exhausted")
 
     known = [item.id for item in state.inspected]
@@ -70,7 +84,9 @@ def plan(
         return Decision(Evaluate(creator_ids=known), code="evaluate_confirmed_campaign")
 
     result = state.recommendation
-    if result.full.status == "optimal":
+    if alternative_pending and remaining >= 1:
+        return Decision(Alternatives(), code="check_confirmed_alternative_channels")
+    if objectives_supported(result):
         return Decision(stop="completed", code="supported_bounded_recommendation")
     if state.history is None and remaining >= 2:
         measurement_gap = next(
@@ -85,11 +101,77 @@ def plan(
             return Decision(
                 ContentHistory(creator_id=measurement_gap), code="check_measurement_gap"
             )
-    if can_search and not pending and not state.search_limited and remaining >= 3:
+    if (
+        can_search
+        and not pending
+        and not state.search_limited
+        and remaining >= 3
+        and useful_local_search(result)
+    ):
         return Decision(
             Search(query_index=searched), code="look_for_additional_relevant_leads"
         )
     return Decision(stop="needs_evidence", code="local_evidence_insufficient")
+
+
+def objectives_supported(result):
+    comparisons = result.comparison_required_creators
+    return (
+        result.full.status == "optimal"
+        and result.test.status == "optimal"
+        and not result.blockers
+        and not result.test_blockers
+        and (
+            comparisons is None
+            or (result.comparison_eligible_creators or 0) >= comparisons
+        )
+        and (
+            bool(result.full.selected)
+            or any(creator.eligible for creator in result.creators)
+        )
+    )
+
+
+def useful_local_search(result):
+    blocked_policies = {
+        "bound_policy_required",
+        "campaign_outside_bound_policy",
+        "campaign_cap_outside_bound_policy",
+    }
+    if blocked_policies.intersection(result.blockers) or blocked_policies.intersection(
+        result.test_blockers
+    ):
+        return False
+    # A complete comparison with only cost constraints already explains the budget outcome.
+    return not (
+        result.full.status == "optimal"
+        and not result.blockers
+        and not result.test_blockers
+        and all(
+            set(creator.limitations) <= {"quote_exceeds_budget"}
+            for creator in result.creators
+        )
+    )
+
+
+def acquisition_gap(state: EvidenceState) -> GapType | None:
+    if not state.leads and not state.acquired_research_leads:
+        return "relevant_research_leads"
+    if (
+        state.recommendation
+        and state.recommendation.creators
+        and all(
+            set(creator.limitations)
+            & {
+                "reviewed_relevant_recent_content_required",
+                "insufficient_relevant_content",
+            }
+            for creator in state.recommendation.creators
+        )
+        and useful_local_search(state.recommendation)
+    ):
+        return "additional_research_context"
+    return None
 
 
 GAP_STEPS = {
@@ -178,6 +260,22 @@ def result_gaps(state: EvidenceState, stop: Stop) -> list[Gap]:
                     next_step="Review the available quotes against the confirmed budget and creator-count limits.",
                 )
             )
+        if result.test.status != "optimal" and not result.test_blockers:
+            gaps.append(
+                Gap(
+                    code="test_budget_no_feasible_allocation",
+                    disposition="outside_scope",
+                    next_step="Review the current qualified quotes against the confirmed test cap and placement minimum.",
+                )
+            )
+    if state.acquired_research_leads and not state.recommendation:
+        gaps.append(
+            Gap(
+                code="independent_commercial_review_required",
+                disposition="unverified",
+                next_step="Obtain verified account linkage, reviewed organic performance and audience evidence, and a current firm quote before considering allocation.",
+            )
+        )
     if not state.leads and stop == "no_relevant_results":
         gaps.append(
             Gap(

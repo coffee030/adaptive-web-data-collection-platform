@@ -1,6 +1,8 @@
 """Synchronous application entry point for a claimed collection job."""
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from uuid import UUID
 
 from pydantic import TypeAdapter
@@ -13,6 +15,7 @@ from backend.core.contracts import CollectionError, CollectionRunResult
 from backend.core.evidence import EvidenceError, LocalEvidenceStore
 from backend.core.profiles import ProfileError, ProfileRepository
 from backend.core.runner import CollectionRunner
+from backend.core.web_adapter import TransportAllowance
 from backend.persistence.models import JobRow, ProfileRow, SourceRow
 from backend.persistence.profiles import source_from_row
 from backend.persistence.results import publish_results
@@ -26,12 +29,27 @@ LOGGER = logging.getLogger(__name__)
 ENTRY = TypeAdapter(Entry)
 
 
+@dataclass(frozen=True)
+class DelegatedExecution:
+    allowance: TransportAllowance
+    max_records: int
+    reserve_records: Callable[[int], None]
+    check: Callable[[Session], object]
+
+
 class JobExecutor:
-    def __init__(self, sessions: sessionmaker[Session], evidence: LocalEvidenceStore):
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        evidence: LocalEvidenceStore,
+        *,
+        delegation: Callable[[Job], DelegatedExecution] | None = None,
+    ):
         self.sessions = sessions
         self.jobs = Jobs(sessions)
         self.profiles = Profiles(sessions)
         self.evidence = evidence
+        self.delegation = delegation
 
     def execute(self, job_id: UUID, *, worker_instance_id: UUID | None = None) -> Job:
         job, entry = self.jobs.claim(job_id, worker_instance_id=worker_instance_id)
@@ -42,7 +60,16 @@ class JobExecutor:
 
     def _execute_claim(self, job: Job, entry: dict) -> Job:
         try:
-            result = self._run(job, entry)
+            guard = None
+            if job.delegated:
+                if self.delegation is None:
+                    raise ProfileError(
+                        "delegation_unavailable", "Delegated collection is unavailable"
+                    )
+                guard = self.delegation(job)
+                with self.sessions.begin() as session:
+                    guard.check(session)
+            result = self._run(job, entry, guard)
         except ProfileError as error:
             return self._fail(job, CollectionError(code=error.code, message=str(error)))
         except (DBAPIError, PoolTimeoutError) as error:
@@ -58,7 +85,9 @@ class JobExecutor:
                 ),
             )
         try:
-            return self._publish(job, result)
+            return self._publish(job, result, guard)
+        except ProfileError as error:
+            return self._fail(job, CollectionError(code=error.code, message=str(error)))
         except EvidenceError as error:
             return self._fail(job, CollectionError(code=error.code, message=str(error)))
         except SQLAlchemyError as error:
@@ -69,7 +98,9 @@ class JobExecutor:
             )
             return self._fail(job, self._database_error(error))
 
-    def _run(self, job: Job, entry: dict) -> CollectionRunResult:
+    def _run(
+        self, job: Job, entry: dict, guard: DelegatedExecution | None
+    ) -> CollectionRunResult:
         def active_source(source_id: str):
             with self.sessions() as session:
                 source = session.scalar(
@@ -98,13 +129,30 @@ class JobExecutor:
         repo = ProfileRepository.from_snapshot(
             source, version, check_source_access=active_source
         )
-        return CollectionRunner(repo, self.evidence, rate=self.profiles.rate).run(
+        return CollectionRunner(
+            repo,
+            self.evidence,
+            rate=self.profiles.rate,
+            **(
+                {
+                    "allowance": guard.allowance,
+                    "max_records": guard.max_records,
+                    "reserve_records": guard.reserve_records,
+                }
+                if guard
+                else {}
+            ),
+        ).run(
             version.profile_version_id, ENTRY.validate_python(entry).collection_input()
         )
 
-    def _publish(self, job: Job, result: CollectionRunResult) -> Job:
+    def _publish(
+        self, job: Job, result: CollectionRunResult, guard: DelegatedExecution | None
+    ) -> Job:
         status = "succeeded" if result.status == "completed" else result.status
         with self.sessions.begin() as session:
+            if guard:
+                guard.check(session)
             row = self.jobs._get_row(session, job.job_id, lock=True)
             if not self.jobs.owns_attempt(session, row, job.execution_attempt):
                 return job_from_row(row)

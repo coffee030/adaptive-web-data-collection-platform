@@ -14,7 +14,9 @@ from redis.exceptions import RedisError
 from sqlalchemy import exists, func, select, text
 from sqlalchemy.exc import OperationalError
 
-from backend.application.jobs import database_now
+from backend.application.jobs import TERMINAL, database_now
+from backend.core.inputs import InputError
+from backend.core.profiles import ProfileError
 from backend.marketing.company_models import (
     CompanyCampaignRow,
     CompanyRow,
@@ -23,6 +25,7 @@ from backend.marketing.company_models import (
 )
 from backend.marketing.store import MarketingError
 from backend.persistence.database import settings
+from backend.persistence.models import JobRow
 
 from .agent_contracts import (
     PLANNER_VERSION,
@@ -31,16 +34,18 @@ from .agent_contracts import (
     AgentStart,
     AgentStatus,
     AgentSummary,
+    Alternatives,
     Attempt,
     Budget,
     Event,
     EvidenceState,
+    Gap,
     Search,
     Stop,
     Usage,
 )
 from .agent_models import AgentRunRow
-from .agent_planner import plan, result_gaps
+from .agent_planner import acquisition_gap, plan, result_gaps
 from .agent_tools import (
     ACTION,
     MAX_CATALOG_BYTES,
@@ -54,6 +59,9 @@ from .agent_tools import (
     queries,
     signature,
 )
+from .hybrid_acquisition import POLL_DELAY, HybridAcquisition
+from .hybrid_contracts import MAX_REQUESTS, HybridConsent
+from .hybrid_models import AcquisitionOperationRow
 from .research_models import ResearchRunRow
 from .research_preparation import (
     read_snapshot,
@@ -83,10 +91,19 @@ def enabled() -> bool:
 
 
 def agent_fingerprint(
-    body: ConfirmedResearch, planner_version: str, tool_version: str
+    body: ConfirmedResearch,
+    planner_version: str,
+    tool_version: str,
+    mode="agent",
+    consent: HybridConsent | None = None,
 ) -> str:
+    context = (
+        f":hybrid:{consent.model_dump_json() if consent is not None else 'local-only'}"
+        if mode == "hybrid"
+        else ""
+    )
     return sha256(
-        f"agent:deterministic:{planner_version}:{tool_version}:{request_fingerprint(body)}".encode()
+        f"agent:deterministic:{planner_version}:{tool_version}:{request_fingerprint(body)}{context}".encode()
     ).hexdigest()
 
 
@@ -114,8 +131,25 @@ def confirmed(row: AgentRunRow) -> ConfirmedCriteriaSnapshot:
         request_key=row.request_key,
         confirmation=snapshot.confirmation,
     )
-    if row.request_fingerprint != agent_fingerprint(
-        body, row.planner_version, row.tool_version
+    try:
+        consent = (
+            HybridConsent.model_validate(row.hybrid_consent)
+            if row.hybrid_consent is not None
+            else None
+        )
+    except ValidationError:
+        raise MarketingError(
+            409,
+            "research_snapshot_invalid",
+            "The acquisition consent could not be verified",
+        ) from None
+    if (
+        row.request_fingerprint
+        != agent_fingerprint(
+            body, row.planner_version, row.tool_version, row.mode, consent
+        )
+        or row.mode not in {"agent", "hybrid"}
+        or (row.mode == "agent" and consent is not None)
     ):
         raise MarketingError(
             409,
@@ -186,6 +220,7 @@ class AgentRuns:
     def __init__(self, store: IntelligenceStore):
         self.store = store
         self.sessions = store.sessions
+        self.hybrid = HybridAcquisition(store)
 
     def start(self, session, company, actor, reference, body: AgentStart):
         scope = Scope("partner", company)
@@ -204,10 +239,12 @@ class AgentRuns:
                 404, "campaign_unavailable", "Campaign unavailable in this company"
             )
         request = ConfirmedResearch.model_validate(
-            body.model_dump(exclude={"mode", "planner"})
+            body.model_dump(exclude={"mode", "planner", "acquisition"})
         )
         snapshot_fingerprint = request_fingerprint(request)
-        fingerprint = agent_fingerprint(request, PLANNER_VERSION, TOOL_VERSION)
+        fingerprint = agent_fingerprint(
+            request, PLANNER_VERSION, TOOL_VERSION, body.mode, body.acquisition
+        )
         existing = session.scalar(
             select(AgentRunRow).where(
                 AgentRunRow.company_id == company,
@@ -215,7 +252,14 @@ class AgentRuns:
             )
         )
         if existing is not None:
-            if existing.request_fingerprint != fingerprint or existing.actor != actor:
+            original = agent_fingerprint(
+                request,
+                existing.planner_version,
+                existing.tool_version,
+                body.mode,
+                body.acquisition,
+            )
+            if existing.request_fingerprint != original or existing.actor != actor:
                 raise MarketingError(
                     409,
                     "research_request_changed",
@@ -258,6 +302,23 @@ class AgentRuns:
             request_fingerprint=snapshot_fingerprint,
         )
         budget = Budget()
+        if body.mode == "hybrid":
+            requests = 0
+            if body.acquisition is not None:
+                try:
+                    _, cap, _, _ = self.hybrid.consent(
+                        session, company, snapshot, body.acquisition, now
+                    )
+                    requests = min(MAX_REQUESTS, cap.limits.requests)
+                except (ProfileError, InputError, ValidationError) as error:
+                    raise MarketingError(
+                        409,
+                        "acquisition_authority_changed",
+                        "Review the current approved acquisition scope before starting",
+                    ) from error
+            budget = Budget(
+                planner_decisions=16, external_requests=requests, deadline_seconds=900
+            )
         row = AgentRunRow(
             id=uuid4(),
             company_id=company,
@@ -271,6 +332,10 @@ class AgentRuns:
             decision_policy=policy,
             planner_version=PLANNER_VERSION,
             tool_version=TOOL_VERSION,
+            mode=body.mode,
+            hybrid_consent=body.acquisition.model_dump(mode="json")
+            if body.acquisition
+            else None,
             phase="queued",
             budget=budget.model_dump(),
             usage=Usage().model_dump(),
@@ -306,6 +371,7 @@ class AgentRuns:
                 phase=row.phase,
                 stop_reason=row.stop_reason,
                 objective=confirmed(row).proposal.effective_brief.product,
+                mode=row.mode,
             )
             for row in rows
         ]
@@ -314,6 +380,16 @@ class AgentRuns:
         snapshot = confirmed(row)
         availability = "pending" if row.phase != "terminal" else "unavailable"
         result = None
+        publication = None
+        acquisition = None
+        op = (
+            session.get(AcquisitionOperationRow, row.id)
+            if row.mode == "hybrid"
+            else None
+        )
+        if op is not None:
+            job = session.get(JobRow, op.job_id)
+            acquisition = self.hybrid.status(op, job)
         if (
             include_findings
             and row.stop_reason in PUBLIC_RESULTS
@@ -323,18 +399,48 @@ class AgentRuns:
             lock_scope(session, scope)
             now = database_now(session)
             reason = self.guard_rights(session, row, scope, now)
+            if op is not None and op.publication is not None:
+                try:
+                    receipt = self.hybrid.current_publication(session, row, op, now)
+                except (ProfileError, InputError, ValidationError):
+                    reason = reason or ("review_required", "acquisition_rights_changed")
+                    receipt = None
+            else:
+                receipt = None
             if reason is None and (
                 viewer is None or authority(session, scope, *viewer, now)
             ):
                 state = EvidenceState.model_validate(row.evidence)
-                result = AgentResult(
-                    evidence=state, gaps=result_gaps(state, row.stop_reason)
-                )
+                gaps = result_gaps(state, row.stop_reason)
+                if (
+                    row.mode == "hybrid"
+                    and acquisition_gap(state)
+                    and not state.acquired_research_leads
+                ):
+                    if op is None:
+                        gaps.append(
+                            Gap(
+                                code="approved_source_required",
+                                disposition="restricted",
+                                next_step="Select a matching reviewed capability or ask Data Operations to approve the required source and research purpose.",
+                            )
+                        )
+                    elif op.state != "evidence_available":
+                        gaps.append(
+                            Gap(
+                                code="acquisition_gap_unresolved",
+                                disposition="missing",
+                                next_step="Review the linked collection outcome for this topic and platform.",
+                            )
+                        )
+                result = AgentResult(evidence=state, gaps=gaps)
+                publication = receipt
                 availability = "available"
             else:
                 availability = "restricted"
         return AgentStatus(
             id=row.id,
+            mode=row.mode,
             campaign_id=row.campaign_id,
             planner_version=row.planner_version,
             tool_version=row.tool_version,
@@ -346,11 +452,15 @@ class AgentRuns:
             updated_at=row.updated_at,
             deadline=row.deadline,
             budget=row.budget,
-            usage=row.usage,
+            usage={**row.usage, "external_requests": acquisition.requests}
+            if acquisition
+            else row.usage,
             events=row.events,
             proposal=snapshot.proposal,
             current_findings=availability,
             result=result,
+            acquisition=acquisition,
+            publication=publication,
         )
 
     def cancel(self, session, company, run_id, viewer):
@@ -366,6 +476,8 @@ class AgentRuns:
             )
         if row.phase != "terminal":
             stop(row, now, "cancelled")
+            if row.mode == "hybrid":
+                self.hybrid.cancel(session, row.id)
         return self.status(session, row, include_findings=False)
 
     def guard_rights(self, session, row, scope, now):
@@ -393,6 +505,8 @@ class AgentRuns:
     def guard_execution(self, session, row, now):
         if row.deadline <= now:
             stop(row, now, "deadline_exceeded")
+            if row.mode == "hybrid":
+                self.hybrid.cancel(session, row.id)
             return False
         if row.planner_version != PLANNER_VERSION or row.tool_version != TOOL_VERSION:
             stop(row, now, "review_required", "execution_version_changed")
@@ -400,9 +514,13 @@ class AgentRuns:
         reason = self.guard_rights(session, row, Scope("partner", row.company_id), now)
         if reason:
             stop(row, now, *reason)
+            if row.mode == "hybrid":
+                self.hybrid.cancel(session, row.id)
             return False
         if row.deadline <= (current := database_now(session)):
             stop(row, current, "deadline_exceeded")
+            if row.mode == "hybrid":
+                self.hybrid.cancel(session, row.id)
             return False
         return True
 
@@ -433,6 +551,8 @@ class AgentRuns:
             )
             if row is not None:
                 stop(row, now, "deadline_exceeded")
+                if row.mode == "hybrid":
+                    self.hybrid.cancel(session, row.id)
                 return True
             busy = session.scalar(
                 select(
@@ -460,7 +580,12 @@ class AgentRuns:
                 audit(row, now, "action_retry", attempt, "worker_interrupted")
             row.claim, row.phase, row.due_at = uuid4(), "planning", now + LEASE
             run_id, claim = row.id, row.claim
-            audit(row, now, "planning")
+            if (
+                row.mode != "hybrid"
+                or not row.events
+                or row.events[-1]["kind"] != "planning"
+            ):
+                audit(row, now, "planning")
         try:
             publish(run_id, claim)
         except (BrokerError, RedisError, OSError):
@@ -494,13 +619,29 @@ class AgentRuns:
                 stop(row, now, "review_required", "invalid_checkpoint")
                 return None
             if prior is None:
+                if row.mode == "hybrid" and self.advance_acquisition(
+                    session, row, state, now
+                ):
+                    return None
                 if usage.planner_decisions >= budget.planner_decisions:
                     stop(row, now, "budget_exhausted", "planner_budget_exhausted")
                     return None
                 usage.planner_decisions += 1
                 row.usage = usage.model_dump()
-                decision = plan(state, len(queries(snapshot)), budget, usage)
+                args = (state, len(queries(snapshot)), budget, usage)
+                decision = (
+                    plan(*args, has_alternatives=True)
+                    if row.mode == "hybrid"
+                    and snapshot.proposal.effective_brief.alternative_platforms
+                    else plan(*args)
+                )
                 if decision.stop:
+                    if (
+                        row.mode == "hybrid"
+                        and decision.stop in {"needs_evidence", "no_relevant_results"}
+                        and self.propose_acquisition(session, row, snapshot, state, now)
+                    ):
+                        return None
                     stop(row, now, decision.stop, decision.code)
                     return None
                 proposal, purpose = decision.action, decision.code
@@ -512,6 +653,8 @@ class AgentRuns:
                     if hasattr(proposal, "model_dump")
                     else proposal
                 )
+                if isinstance(action, Alternatives) and row.mode != "hybrid":
+                    raise RejectedAction("alternative_outside_agent_mode")
                 authorize(action, state, snapshot)
                 action_key = signature(action)
                 if action_key in row.accepted_actions:
@@ -656,6 +799,118 @@ class AgentRuns:
                 type(error).__name__,
             )
             self.checkpoint(run_id, claim, attempt, reason="tool_failed")
+
+    @staticmethod
+    def wait_for_acquisition(row, now, delay=POLL_DELAY):
+        row.phase, row.claim, row.due_at = "queued", None, now + delay
+
+    def propose_acquisition(self, session, row, snapshot, state, now):
+        gap = acquisition_gap(state)
+        if (
+            gap is None
+            or snapshot.proposal.effective_brief.campaign.shortlist
+            or session.get(AcquisitionOperationRow, row.id) is not None
+        ):
+            return False
+        if row.hybrid_consent is None:
+            audit(row, now, "evidence_gap", code=gap)
+            audit(row, now, "publication_rejected", code="approved_source_required")
+            return False
+        try:
+            self.hybrid.stage(session, row, snapshot, now, gap)
+        except ProfileError as error:
+            if error.code == "acquisition_capacity":
+                usage = Usage.model_validate(row.usage)
+                usage.planner_decisions -= 1
+                row.usage = usage.model_dump()
+                self.wait_for_acquisition(row, now)
+                return True
+            stop(row, now, "authorization_changed", "acquisition_authority_changed")
+            return True
+        except (InputError, ValidationError):
+            stop(row, now, "authorization_changed", "acquisition_authority_changed")
+            return True
+        audit(row, now, "evidence_gap", code=gap)
+        audit(row, now, "acquisition_authorized", code="confirmed_static_keyword_scope")
+        audit(row, now, "collection_queued", code="linked_core_job_staged")
+        self.wait_for_acquisition(row, now)
+        return True
+
+    def advance_acquisition(self, session, row, state, now):
+        op = session.get(AcquisitionOperationRow, row.id, with_for_update=True)
+        if op is None:
+            return False
+        try:
+            if op.publication is not None:
+                receipt = self.hybrid.current_publication(session, row, op, now)
+                if op.state == "evidence_available":
+                    state.acquired_research_leads = len(receipt.records)
+                    row.evidence = state.model_dump(mode="json")
+                    op.state = "replanned"
+                    audit(
+                        row,
+                        now,
+                        "replanned",
+                        code="new_research_leads_require_independent_review",
+                    )
+                    self.wait_for_acquisition(row, now, timedelta())
+                    return True
+                return False
+            if op.state in {"collection_failed", "cancelled"}:
+                return False
+            grant, _, _ = self.hybrid._current(session, row, op, now, execution=True)
+            job = session.get(JobRow, op.job_id)
+            if not self.hybrid._job_matches(job, op, grant):
+                raise ProfileError(
+                    "acquisition_lineage_invalid",
+                    "The linked job did not match its authorization",
+                )
+            if job.execution_attempt and op.state == "collection_queued":
+                op.state = "collection_running"
+                audit(row, now, "collection_running", code="worker_attempt_recorded")
+            if job.status not in TERMINAL:
+                self.wait_for_acquisition(row, now)
+                return True
+            if job.status not in {"succeeded", "partial"}:
+                op.state = "collection_failed"
+                audit(
+                    row,
+                    now,
+                    "publication_rejected",
+                    code=job.error["code"] if job.error else job.status,
+                )
+                return False
+            if op.state != "publication_pending":
+                op.state = "publication_pending"
+                audit(row, now, "publication_pending", code="validate_core_records")
+                self.wait_for_acquisition(row, now, timedelta())
+                return True
+            receipt = self.hybrid.publication(session, row, op, job, now)
+            if receipt.records:
+                audit(row, now, "evidence_available", code="validated_research_records")
+                audit(
+                    row,
+                    now,
+                    "revision_transition",
+                    code="attributed_run_research_publication",
+                )
+            else:
+                audit(
+                    row, now, "replanned", code="acquisition_added_no_relevant_evidence"
+                )
+            self.wait_for_acquisition(row, now, timedelta())
+            return True
+        except (ProfileError, InputError, ValidationError, MarketingError):
+            self.hybrid.cancel(session, row.id)
+            op.state = "publication_rejected"
+            audit(
+                row,
+                now,
+                "publication_rejected",
+                code="acquisition_authority_or_lineage_changed",
+            )
+            stop(row, now, "review_required", "acquisition_rights_changed")
+            return True
 
     def checkpoint(
         self,

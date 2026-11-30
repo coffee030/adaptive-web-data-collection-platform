@@ -4,15 +4,16 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .analytics import Historical
 from .contracts import Currency, Platform, Ref, StrictModel
+from .hybrid_contracts import AcquisitionStatus, HybridConsent, Mode, Publication
 from .optimizer import Plan
 from .research_preparation_contracts import ConfirmedResearch, ResearchProposal
 
-PLANNER_VERSION = "adaptive-local-v1"
-TOOL_VERSION = "local-tools-v1"
+PLANNER_VERSION = "adaptive-research-v2"
+TOOL_VERSION = "local-tools-v2"
 MAX_LEADS = 20
 MAX_BATCH = 8
 MAX_COMPARISON = 4
@@ -32,15 +33,22 @@ Stop = Literal[
 
 
 class AgentStart(ConfirmedResearch):
-    mode: Literal["agent"]
+    mode: Mode
     planner: Literal["deterministic"] = "deterministic"
+    acquisition: HybridConsent | None = None
+
+    @model_validator(mode="after")
+    def mode_matches_consent(self):
+        if self.mode == "agent" and self.acquisition is not None:
+            raise ValueError("Acquisition consent requires Hybrid Research")
+        return self
 
 
 class Budget(StrictModel):
     tool_attempts: int = 12
     planner_decisions: int = 8
     query_expansions: int = 2
-    external_requests: Literal[0] = 0
+    external_requests: int = 0
     model_requests: Literal[0] = 0
     deadline_seconds: int = 180
 
@@ -50,7 +58,7 @@ class Usage(StrictModel):
     planner_decisions: int = 0
     query_expansions: int = 0
     accepted_results: int = 0
-    external_requests: Literal[0] = 0
+    external_requests: int = 0
     model_requests: Literal[0] = 0
 
 
@@ -83,8 +91,12 @@ class Coverage(StrictModel):
     tool: Literal["inspect_catalog_coverage"] = "inspect_catalog_coverage"
 
 
+class Alternatives(StrictModel):
+    tool: Literal["inspect_alternative_channels"] = "inspect_alternative_channels"
+
+
 Action = Annotated[
-    Search | Inspect | ContentHistory | Compare | Evaluate | Coverage,
+    Search | Inspect | ContentHistory | Compare | Evaluate | Coverage | Alternatives,
     Field(discriminator="tool"),
 ]
 Tool = Literal[
@@ -94,6 +106,7 @@ Tool = Literal[
     "compare_creators",
     "evaluate_campaign",
     "inspect_catalog_coverage",
+    "inspect_alternative_channels",
 ]
 
 
@@ -101,6 +114,8 @@ class Reference(StrictModel):
     dataset_id: Ref
     row_id: Ref
     origin: str
+    attribution: str | None = None
+    observed_at: datetime | None = None
 
 
 class Lead(StrictModel):
@@ -125,6 +140,9 @@ class History(StrictModel):
     creator_id: Ref
     posts: list[Reference] = Field(max_length=CONTENT_LIMIT)
     comparable_count: int
+    organic_observation_count: int = 0
+    compatible_organic_count: int = 0
+    verified_linked_count: int = 0
 
 
 class Compared(StrictModel):
@@ -168,6 +186,11 @@ class CatalogCoverage(StrictModel):
     direct_content_profiles: int
 
 
+class AlternativeFindings(StrictModel):
+    platform: Platform
+    leads: list[Lead] = Field(max_length=MAX_BATCH)
+
+
 class EvidenceState(StrictModel):
     searches: list[int] = Field(default_factory=list, max_length=3)
     leads: list[Lead] = Field(default_factory=list, max_length=MAX_LEADS)
@@ -178,6 +201,8 @@ class EvidenceState(StrictModel):
     coverage: CatalogCoverage | None = None
     search_limited: bool = False
     evaluated_ids: list[Ref] = Field(default_factory=list, max_length=MAX_LEADS)
+    alternatives: list[AlternativeFindings] | None = None
+    acquired_research_leads: int = 0
 
 
 class Attempt(StrictModel):
@@ -197,6 +222,15 @@ class Event(StrictModel):
         "action_retry",
         "proposal_rejected",
         "stopped",
+        "evidence_gap",
+        "acquisition_authorized",
+        "collection_queued",
+        "collection_running",
+        "publication_pending",
+        "publication_rejected",
+        "evidence_available",
+        "revision_transition",
+        "replanned",
     ]
     tool: Tool | None = None
     attempt: int | None = None
@@ -228,7 +262,7 @@ class AgentResult(StrictModel):
 class AgentStatus(StrictModel):
     id: UUID
     campaign_id: UUID | None
-    mode: Literal["agent"] = "agent"
+    mode: Mode = "agent"
     planner: Literal["deterministic"] = "deterministic"
     planner_version: str
     tool_version: str
@@ -245,6 +279,8 @@ class AgentStatus(StrictModel):
     proposal: ResearchProposal
     current_findings: Literal["pending", "available", "restricted", "unavailable"]
     result: AgentResult | None = None
+    acquisition: AcquisitionStatus | None = None
+    publication: Publication | None = None
 
 
 class AgentSummary(StrictModel):
@@ -254,3 +290,4 @@ class AgentSummary(StrictModel):
     phase: Literal["queued", "planning", "executing", "terminal"]
     stop_reason: Stop | None
     objective: str
+    mode: Mode = "agent"

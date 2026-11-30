@@ -3,10 +3,11 @@ import { Link } from 'react-router';
 import { Panel } from '../../components/studio/Workspace';
 import { useResource } from '../../lib/useResource';
 import { briefOptions, date, deliverableOptions, languageOptions, platformOptions, type CampaignRequest } from './intelligence';
-import type { ResearchMode } from './agentResearchClient';
+import type { AcquisitionConsent, ResearchMode } from './agentResearchClient';
+import { HybridConsent } from './HybridConsent';
 import { CriteriaSummary, ResearchCriteriaReview } from './ResearchCriteriaReview';
 import { ScenarioCurrencyReview, type ScenarioChoice } from './ResearchScenarioCurrency';
-import type { BusinessBrief, Provenance, ResearchReviewDecisions, ResearchRun } from './researchClient';
+import type { BusinessBrief, Provenance, ResearchPreview, ResearchReviewDecisions, ResearchRun } from './researchClient';
 import { ScenarioFields, readScenario } from './ScenarioFields';
 import { useResearchPreparation } from './useResearchPreparation';
 import { useMarketing } from './workspace';
@@ -45,6 +46,8 @@ export function BriefForm({
   const previewButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState('');
   const [mode, setMode] = useState<ResearchMode>('legacy');
+  const [acquisitionChoice, setAcquisitionChoice] = useState<{ proposal: ResearchPreview; scope: AcquisitionConsent | null } | null>(null);
+  const reviewedChoice = acquisitionChoice?.proposal === session.proposal ? acquisitionChoice : null;
   const [touched, setTouched] = useState(new Set<keyof Provenance>());
   const [languageRemoved, setLanguageRemoved] = useState(false);
   function mark(...keys: (keyof Provenance)[]) {
@@ -721,8 +724,14 @@ export function BriefForm({
             <legend>Research mode</legend>
             <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'legacy'} onChange={() => setMode('legacy')} /> Standard research</label>
             <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'agent'} onChange={() => setMode('agent')} /> Agent Research Mode</label>
-            {mode === 'agent' && <p>Search and evaluate evidence already available to this company.</p>}
+            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'hybrid'} onChange={() => { setAcquisitionChoice(null); setMode('hybrid'); }} /> Hybrid Research</label>
+            {mode === 'agent' && <p>Search and evaluate company evidence locally.</p>}
           </fieldset>}
+          {mode === 'hybrid' && session.proposal.execution.status === 'ready' && <HybridConsent
+            key={session.proposal.fingerprint}
+            proposal={session.proposal}
+            onChoice={scope => setAcquisitionChoice({ proposal: session.proposal!, scope })}
+          />}
           <ResearchCriteriaReview
             key={session.proposal.fingerprint}
             proposal={session.proposal}
@@ -732,7 +741,8 @@ export function BriefForm({
               const preparation = session.proposal!.preparation;
               void session.preview({ ...preparation, decisions: { ...preparation.decisions, ...decision } });
             }}
-            onConfirm={() => session.confirm(session.proposal!, createCampaign, mode)}
+            confirmationDisabled={mode === 'hybrid' && reviewedChoice === null}
+            onConfirm={() => session.confirm(session.proposal!, createCampaign, mode, mode === 'hybrid' ? reviewedChoice?.scope ?? undefined : undefined)}
             onClose={() => { invalidate(); previewButton.current?.focus(); }}
           />
         </div>

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ApiError, getCompanyScope } from '../../lib/api';
-import { startAgent, type ResearchMode } from './agentResearchClient';
+import { startAgent, type AcquisitionConsent, type ResearchMode } from './agentResearchClient';
 import { blankBrief } from './contracts';
 import {
   previewResearch,
@@ -16,6 +16,19 @@ interface Approval {
   request: ConfirmedResearchRequest;
   mode: ResearchMode;
   draft: Draft | null;
+  acquisition?: AcquisitionConsent;
+}
+
+export function confirmedRequest(reviewed: ResearchPreview, requestKey = crypto.randomUUID()): ConfirmedResearchRequest {
+  return {
+    ...structuredClone(reviewed.preparation),
+    request_key: requestKey,
+    confirmation: {
+      action: 'confirm',
+      version: reviewed.finalized.version,
+      proposal_fingerprint: reviewed.fingerprint,
+    },
+  };
 }
 
 function companyUnavailable(error?: ApiError) {
@@ -131,11 +144,13 @@ export function useResearchPreparation(onOpen: (id: string, mode: ResearchMode) 
         if (!saveResearchCampaign) throw new ApiError('invalid-response');
         savedVersion.current = await saveResearchCampaign(request.campaign_id, savedVersion.current, draft, controller.signal);
         if (generation !== operation.current.generation || !companyIsCurrent()) return;
-        approval.current = { request, mode, draft: null };
+        approval.current = { ...frozen, draft: null };
       }
       stage = 'submit';
       setProgress(stage);
-      const run = await (mode === 'agent' ? startAgent : submitConfirmedResearch)(request, controller.signal);
+      const run = await (mode === 'legacy'
+        ? submitConfirmedResearch(request, controller.signal)
+        : startAgent(request, controller.signal, mode, frozen.acquisition));
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
       approval.current = null;
       current.current = null;
@@ -170,6 +185,12 @@ export function useResearchPreparation(onOpen: (id: string, mode: ResearchMode) 
       } else if (problem?.code === 'agent_unavailable') {
         approval.current = null;
         setError(prefix + 'Agent Research Mode is currently unavailable. Select Standard research or try again later.');
+      } else if (problem?.code === 'acquisition_authority_changed') {
+        approval.current = null;
+        writing.current = false;
+        const { confirmation: _confirmation, request_key: _key, ...preparation } = request;
+        void preview(preparation, prefix + 'The approved source scope changed. Review the current acquisition options.');
+        return;
       } else if (companyUnavailable(problem)) {
         approval.current = null;
         current.current = null;
@@ -200,21 +221,14 @@ export function useResearchPreparation(onOpen: (id: string, mode: ResearchMode) 
     }
   }
 
-  function confirm(reviewed: ResearchPreview, createCampaign: boolean, mode: ResearchMode) {
+  function confirm(reviewed: ResearchPreview, createCampaign: boolean, mode: ResearchMode, acquisition?: AcquisitionConsent) {
     if (writing.current || approval.current || !companyIsCurrent() || current.current !== reviewed ||
         reviewed.execution.status !== 'ready' || !reviewed.effective_brief ||
         (createCampaign && reviewed.preparation.campaign_id !== reservation)) return;
     const frozen: Approval = {
       mode,
-      request: {
-        ...structuredClone(reviewed.preparation),
-        request_key: crypto.randomUUID(),
-        confirmation: {
-          action: 'confirm',
-          version: reviewed.finalized.version,
-          proposal_fingerprint: reviewed.fingerprint,
-        },
-      },
+      request: confirmedRequest(reviewed),
+      acquisition,
       draft: createCampaign ? campaignDraft(reviewed.effective_brief) : null,
     };
     approval.current = frozen;

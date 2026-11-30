@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { Loading, Status, Timestamp } from '../../components/feedback';
 import { getOperatorCredential, ApiError, apiLocal } from '../../lib/api';
 import { CompanyRegistry } from './CompanyRegistry';
+import { AcquisitionCapabilities } from './AcquisitionCapabilities';
 import { FirstPartyEvidence } from './FirstPartyEvidence';
 import { getMarketingCapability } from '../marketing/api';
 import { useResource } from '../../lib/useResource';
@@ -129,6 +130,7 @@ export function IntelligenceDatasets() {
         setDirectory(undefined);setMore(false);setResult(undefined);setNotice('');setError('');
       }}/>
       {company && getOperatorCredential() && <FirstPartyEvidence key={company} company={company}/>}
+      {company && getOperatorCredential() && <AcquisitionCapabilities key={company} company={company}/>}
       <form className="operator-dataset-form" onSubmit={submit} onChange={event => {
         request.current?.abort(); request.current = undefined; setPending(false);
         setNotice(''); setError('');

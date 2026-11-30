@@ -414,8 +414,8 @@ export function ResearchCampaign() {
   const campaign = params.get('campaign');
   const open = useCallback(
     (id: string, mode: ResearchMode = 'legacy') => {
-      setParams(mode === 'agent' ? { agent: id } : { run: id });
-      if (mode === 'agent') retryAgents();
+      setParams(mode === 'legacy' ? { run: id } : { agent: id });
+      if (mode !== 'legacy') retryAgents();
       else retry();
     },
     [setParams, retry, retryAgents],
@@ -498,9 +498,9 @@ export function ResearchCampaign() {
           {agents.state === 'ready' && agents.data.length > 0 && <>
             <h3>Agent runs</h3>
             <ul>{agents.data.map((run) => <li key={run.id}>
-              <button aria-current={agent === run.id ? 'page' : undefined} onClick={() => open(run.id, 'agent')}>
+              <button aria-current={agent === run.id ? 'page' : undefined} onClick={() => open(run.id, run.mode ?? 'agent')}>
                 <strong>{run.objective}</strong>
-                <span>{agentHeadline(run)} · {date(run.created_at)}</span>
+                <span>{run.mode === 'hybrid' ? 'Hybrid Research · ' : ''}{agentHeadline(run)} · {date(run.created_at)}</span>
               </button>
             </li>)}</ul>
           </>}

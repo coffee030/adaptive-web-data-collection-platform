@@ -11,11 +11,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .analytics import Historical, Measure, calculated, history, interactions
+from .analytics import Historical, Measure, calculated, history
 from .catalog import Catalog, Creator, EligibleContent, Evidence, Observed, PostDetail
 from .contracts import Audience, Campaign, Mode, Quote
 from .optimizer import Item, Plan, optimize
-from .qualification import DecisionPolicy, POLICIES, Pilot, qualifying_posts
+from .qualification import (
+    DecisionPolicy,
+    POLICIES,
+    Pilot,
+    qualifying_measurements,
+    qualifying_posts,
+)
 from .retrieval import (
     TOPICS,
     evidence_match,
@@ -227,20 +233,7 @@ def _assess(
         for fact in sorted(set(campaign.required_facts) - facts.keys())
     )
     if pilot is not None:
-        basis = next(
-            (
-                post
-                for post in posts
-                if (measurement := post.organic_performance) is not None
-                and measurement.data.views is not None
-                and (awareness or measurement.data.views > 0)
-                and (
-                    (awareness and not pilot.requires_complete_counts)
-                    or interactions(measurement.data) is not None
-                )
-            ),
-            None,
-        )
+        basis = next(iter(qualifying_measurements(posts, campaign, pilot)), None)
         if basis is None:
             limitations.append("comparable_organic_performance_required")
         else:

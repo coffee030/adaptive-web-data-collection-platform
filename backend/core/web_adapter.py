@@ -9,6 +9,7 @@ from email.message import Message
 from email.utils import parsedate_to_datetime
 from math import ceil
 from time import monotonic
+from typing import Protocol
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
@@ -139,7 +140,9 @@ def capture_html(
         if visited is not None:
             visited.add(url_key(current))
         document, location, challenged = (
-            requests.get(origin, current) if requests is not None else _get(current)
+            requests.get(origin, current, new_page=hop == 0)
+            if requests is not None
+            else _get(current)
         )
         document = replace(document, requested_location=requested)
         if _is_access_block(document, challenged):
@@ -352,6 +355,14 @@ class RequestLimits:
     min_interval_ms: int = 0
 
 
+class TransportAllowance(Protocol):
+    def reserve(self, url: str, *, robots: bool, new_page: bool) -> int:
+        """Charge this attempt and return the maximum response body size."""
+        ...
+
+    def received(self, size: int, reservation: int) -> None: ...
+
+
 class SearchRequests:
     def __init__(
         self,
@@ -361,6 +372,7 @@ class SearchRequests:
         check_access: Callable[[], object],
         *,
         observe: Callable[[bool, str], None] | None = None,
+        allowance: TransportAllowance | None = None,
     ):
         self.config = config
         self.rate = rate
@@ -372,6 +384,7 @@ class SearchRequests:
             config.min_interval_ms if isinstance(config, RequestLimits) else 0,
         )
         self.observe = observe
+        self.allowance = allowance
         self.policy: RobotsPolicy | None = None
 
     def robots(self, origin: str) -> RobotsPolicy:
@@ -381,7 +394,7 @@ class SearchRequests:
         return self.policy
 
     def get(
-        self, origin: str, url: str, *, robots: bool = False
+        self, origin: str, url: str, *, robots: bool = False, new_page: bool = False
     ) -> tuple[CapturedInput, str | None, bool]:
         if not self.remaining:
             raise InputError(
@@ -406,13 +419,19 @@ class SearchRequests:
                     addresses = resolve_public(
                         urlsplit(origin).netloc, self._time_left(deadline)
                     )
+                max_body = self.config.max_body_bytes
+                if self.allowance is not None:
+                    max_body = min(
+                        max_body,
+                        self.allowance.reserve(url, robots=robots, new_page=new_page),
+                    )
                 timeout = self._time_left(deadline)
                 if self.observe is not None:
                     self.observe(robots, "transport_attempt")
                 document, location, challenge = _get(
                     url,
                     timeout=timeout,
-                    max_body=self.config.max_body_bytes,
+                    max_body=max_body,
                     addresses=addresses,
                 )
                 blocked = _is_access_block(document, challenge)
@@ -426,6 +445,8 @@ class SearchRequests:
                     self.policy = self._read_policy(document)
                     self.interval_ms = max(self.interval_ms, self.policy.interval_ms)
                     cooldown.interval_ms = self.interval_ms
+                if self.allowance is not None:
+                    self.allowance.received(len(document.body), max_body)
         except InputError as error:
             if (
                 error.error.code != "origin_rate_unavailable"
@@ -557,7 +578,10 @@ def _decode_html(document: CapturedInput) -> str:
 
 
 def html_candidates(
-    document: CapturedInput, config: ExtractionConfiguration
+    document: CapturedInput,
+    config: ExtractionConfiguration,
+    *,
+    max_items: int = MAX_ITEMS,
 ) -> list[CandidateRecord]:
     html = (
         _decode_html(document)
@@ -580,7 +604,7 @@ def html_candidates(
             html,
             document.location,
             rules_config,
-            max_records=MAX_ITEMS,
+            max_records=max_items,
             max_value_bytes=MAX_EXTRACTED_VALUE_BYTES,
         )
     except ExtractionSizeLimit as error:
@@ -588,7 +612,9 @@ def html_candidates(
             "extraction_size_limit", "HTML extracted values exceed the 1 MiB limit"
         ) from error
     except OverflowError as error:
-        raise InputError("row_limit", "HTML exceeds the 10,000 item limit") from error
+        raise InputError(
+            "row_limit", "HTML exceeds the configured item limit"
+        ) from error
     except (SelectorSyntaxError, XPathError, TypeError, ValueError) as error:
         raise InputError(
             "invalid_selector", "Configured selectors could not select HTML nodes"

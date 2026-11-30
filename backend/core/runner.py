@@ -1,7 +1,7 @@
 """Synchronous preview, validation, and controlled collection."""
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from os import environ
@@ -26,7 +26,14 @@ from .origin_rate import OriginRate
 from .profiles import ProfileError, ProfileRepository
 from .rendering import render_document
 from .search import SearchTraversal, initial_input
-from .web_adapter import capture_html, html_candidates, next_page, url_key
+from .web_adapter import (
+    MAX_ITEMS,
+    TransportAllowance,
+    capture_html,
+    html_candidates,
+    next_page,
+    url_key,
+)
 
 CollectionInput = WebInput | KeywordInput | CsvInput
 
@@ -38,10 +45,16 @@ class CollectionRunner:
         evidence: LocalEvidenceStore,
         *,
         rate: OriginRate | None = None,
+        allowance: TransportAllowance | None = None,
+        max_records: int = MAX_ITEMS,
+        reserve_records: Callable[[int], None] | None = None,
     ) -> None:
         self.profiles = profiles
         self.evidence = evidence
         self.rate = rate
+        self.allowance = allowance
+        self.max_records = max_records
+        self.reserve_records = reserve_records
 
     def preview(
         self, profile_version_id: str, entry: CollectionInput
@@ -99,6 +112,11 @@ class CollectionRunner:
             profile, source = self.profiles.approved_for_run(profile_version_id)
             config = profile.configuration
             search = self._search(source, config)
+            if self.allowance is not None and (not search or config.rendering):
+                raise InputError(
+                    "delegated_adapter_denied",
+                    "Delegated jobs require static keyword collection",
+                )
             if isinstance(config, ExtractionConfiguration):
                 if isinstance(entry, CsvInput):
                     raise InputError(
@@ -183,6 +201,7 @@ class CollectionRunner:
             config,
             rate,
             lambda: self.profiles.require_authorized(source.source_id),
+            allowance=self.allowance,
         )
 
     def _sample(
@@ -253,13 +272,12 @@ class CollectionRunner:
             "Input type does not match the approved source adapter",
         )
 
-    @staticmethod
     def _candidates(
-        profile: SourceProfileVersion, document: CapturedInput
+        self, profile: SourceProfileVersion, document: CapturedInput
     ) -> list[CandidateRecord]:
         configuration = profile.configuration
         if isinstance(configuration, ExtractionConfiguration):
-            return html_candidates(document, configuration)
+            return html_candidates(document, configuration, max_items=self.max_records)
         if isinstance(configuration, CsvMappingConfiguration):
             return csv_candidates(document, configuration)
         raise InputError("input_adapter_mismatch", "Profile has an unsupported adapter")
@@ -277,8 +295,11 @@ class CollectionRunner:
             if isinstance(configuration, ExtractionConfiguration)
             else None
         )
+        candidates = self._candidates(profile, document)
+        if self.reserve_records is not None:
+            self.reserve_records(len(candidates))
         return ingest(
-            self._candidates(profile, document),
+            candidates,
             configuration.record_schema,
             profile.source_id,
             seen=seen,

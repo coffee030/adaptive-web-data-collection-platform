@@ -12,6 +12,7 @@ from backend.core.evidence import LocalEvidenceStore
 from backend.core.profiles import ProfileError
 from backend.intelligence.agent_runs import AgentRuns
 from backend.intelligence.agent_tools import TOOL_TIMEOUT_SECONDS
+from backend.intelligence.hybrid_acquisition import HybridAcquisition
 from backend.intelligence.indexing import Indexing
 from backend.intelligence.research_runs import ResearchRuns
 from backend.intelligence.store import Config as IntelligenceConfig, IntelligenceStore
@@ -40,9 +41,13 @@ LOGGER = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def worker_executor() -> JobExecutor:
+    sessions = session_factory(make_engine(database_url()))
     return JobExecutor(
-        session_factory(make_engine(database_url())),
+        sessions,
         LocalEvidenceStore(evidence_path()),
+        delegation=HybridAcquisition(
+            IntelligenceStore(sessions, IntelligenceConfig.load())
+        ).for_job,
     )
 
 

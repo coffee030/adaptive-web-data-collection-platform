@@ -9,8 +9,11 @@ from pydantic import TypeAdapter
 
 from .agent_contracts import (
     CONTENT_LIMIT,
+    MAX_BATCH,
     MAX_LEADS,
     Action,
+    AlternativeFindings,
+    Alternatives,
     CatalogCoverage,
     Compare,
     Compared,
@@ -38,7 +41,7 @@ from .catalog import (
 from .contracts import DiscoveryFilter
 from .discovery import discover
 from .optimizer import Plan
-from .qualification import POLICIES
+from .qualification import POLICIES, Pilot, qualifying_measurements, qualifying_posts
 from .recommend import recommend
 from .research_analysis import discovery_queries, reviewed_catalog
 from .research_preparation_contracts import ConfirmedCriteriaSnapshot
@@ -80,6 +83,11 @@ def authorize(
         raise RejectedAction("tool_unavailable")
     if isinstance(action, Search) and action.query_index >= len(queries(confirmation)):
         raise RejectedAction("query_outside_confirmed_scope")
+    if (
+        isinstance(action, Alternatives)
+        and not confirmation.proposal.effective_brief.alternative_platforms
+    ):
+        raise RejectedAction("alternative_outside_confirmed_scope")
     candidates = {lead.id for lead in state.leads}
     inspected = {item.id for item in state.inspected}
     if isinstance(action, (Inspect, Compare, Evaluate)):
@@ -93,7 +101,11 @@ def authorize(
 
 def reference(evidence: Evidence) -> Reference:
     return Reference(
-        dataset_id=evidence.dataset_id, row_id=evidence.row_id, origin=evidence.origin
+        dataset_id=evidence.dataset_id,
+        row_id=evidence.row_id,
+        origin=evidence.origin,
+        attribution=evidence.attribution,
+        observed_at=evidence.observed_at,
     )
 
 
@@ -112,14 +124,24 @@ class ToolContext:
             if post.record.data.platform == self.campaign.platform
         ]
 
-    def comparable_posts(self, creator):
+    def verified_posts(self, creator, posts):
         verified = creator.verified_accounts(self.campaign.platform)
         return [
             post
-            for post in self.posts(creator)
+            for post in posts
             if (self.campaign.platform, post.record.data.account_id) in verified
-            and post.organic_performance is not None
         ]
+
+    def comparable_posts(self, creator, posts=None):
+        posts = self.posts(creator) if posts is None else posts
+        pilot = POLICIES.get(self.snapshot.decision_policy)
+        if pilot:
+            posts, _ = qualifying_posts(
+                creator, posts, self.campaign, pilot, self.snapshot.as_of
+            )
+        else:
+            posts = self.verified_posts(creator, posts)
+        return qualifying_measurements(posts, self.campaign, pilot or Pilot())
 
     def valid_until(self):
         """Conservatively invalidate a projection at the next evidence time boundary."""
@@ -132,7 +154,7 @@ class ToolContext:
             if self.snapshot.decision_policy:
                 boundaries.extend(
                     end
-                    for post in self.posts(creator)
+                    for post in creator.posts
                     if (end := post.record.data.published_at + timedelta(days=90))
                     > self.snapshot.as_of
                 )
@@ -144,7 +166,7 @@ class ToolContext:
                         time(),
                         UTC,
                     )
-                    for post in self.posts(creator)
+                    for post in creator.posts
                 )
         return min(boundaries, default=None)
 
@@ -223,15 +245,27 @@ def inspect(
 def content_history(
     context: ToolContext, action: ContentHistory, state: EvidenceState
 ) -> EvidenceState:
-    posts = context.posts(context.catalog.creators[action.creator_id])[:CONTENT_LIMIT]
+    creator = context.catalog.creators[action.creator_id]
+    posts = context.posts(creator)[:CONTENT_LIMIT]
     return state.model_copy(
         update={
             "history": History(
                 creator_id=action.creator_id,
                 posts=[reference(post.record.evidence) for post in posts],
-                comparable_count=sum(
+                comparable_count=len(context.comparable_posts(creator, posts)),
+                compatible_organic_count=sum(
                     post.organic_performance is not None for post in posts
                 ),
+                organic_observation_count=sum(
+                    post.organic_performance is not None
+                    or any(
+                        item.observation.data.measurement
+                        and item.observation.data.measurement.scope == "organic"
+                        for item in post.non_comparable
+                    )
+                    for post in posts
+                ),
+                verified_linked_count=len(context.verified_posts(creator, posts)),
             )
         }
     )
@@ -351,6 +385,39 @@ def coverage(
     )
 
 
+def alternatives(context: ToolContext, action: Alternatives, state: EvidenceState):
+    findings = []
+    for platform in context.brief.alternative_platforms:
+        leads = []
+        for creator in context.catalog.creators.values():
+            if (
+                context.campaign.shortlist
+                and creator.id not in context.campaign.shortlist
+            ):
+                continue
+            post = next(
+                (
+                    post
+                    for post in creator.posts
+                    if post.record.data.platform == platform
+                ),
+                None,
+            )
+            if post is not None:
+                leads.append(
+                    Lead(
+                        id=creator.id,
+                        name=creator.record.data.name,
+                        basis="confirmed_alternative",
+                        evidence=reference(post.record.evidence),
+                    )
+                )
+                if len(leads) == MAX_BATCH:
+                    break
+        findings.append(AlternativeFindings(platform=platform, leads=leads))
+    return state.model_copy(update={"alternatives": findings})
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     input: type
@@ -372,4 +439,7 @@ TOOLS = {
         Evaluate, "apply_authoritative_campaign_qualification", evaluate
     ),
     "inspect_catalog_coverage": ToolSpec(Coverage, "explain_local_coverage", coverage),
+    "inspect_alternative_channels": ToolSpec(
+        Alternatives, "inspect_confirmed_alternative_channels", alternatives
+    ),
 }
