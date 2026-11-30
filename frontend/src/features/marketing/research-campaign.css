@@ -552,9 +552,6 @@
 }
 
 
-.studio[data-workspace='marketing'].business-research {
-  color-scheme: inherit;
-}
 .rc-page .theme-control {
   color: var(--studio-muted);
 }

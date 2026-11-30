@@ -91,6 +91,7 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   const theme = page.getByRole('combobox', { name: 'Theme', exact: true });
   await theme.selectOption('light');
   await expect(page.locator('.business-research')).toHaveCSS('color-scheme', 'light');
+  await expect(page.locator('.business-research')).toHaveCSS('background-color', 'rgb(243, 245, 249)');
   await screenshot(page, 'A-complete-desktop');
   await page.getByRole('button', { name: 'Compare', exact: true }).click();
   const candidates = page.getByRole('group', { name: 'Creators to compare' }).getByRole('checkbox');
@@ -110,6 +111,7 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   await expect(inspect).toBeFocused();
   await theme.selectOption('dark');
   await expect(page.locator('.business-research')).toHaveCSS('color-scheme', 'dark');
+  await expect(page.locator('.business-research')).toHaveCSS('background-color', 'rgb(16, 21, 29)');
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();

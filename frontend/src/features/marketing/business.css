@@ -1,5 +1,7 @@
-.studio[data-workspace='marketing'] {
+.studio[data-workspace='marketing']:not(.business-research) {
   color-scheme: dark;
+}
+.studio[data-workspace='marketing'] {
   --hl-paper: var(--studio-surface);
   --hl-ink: var(--studio-text);
   --hl-line: var(--studio-border);
