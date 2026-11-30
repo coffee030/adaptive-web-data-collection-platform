@@ -107,6 +107,7 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   await expect(inspect).toBeFocused();
   await page.evaluate(() => localStorage.setItem('collection-theme', 'dark'));
   await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
   await screenshot(page, 'A-dark');
   await page.getByRole('button', { name: 'New research', exact: true }).click();
@@ -134,11 +135,30 @@ test('A and F — supports a funded dining recommendation, reopens, and remains 
   await page.getByRole('button', { name: 'Confirm and start research', exact: true }).click();
   const child = await childResponse;
   expect(child.status(), await child.text()).toBe(202);
+  const childRun = await child.json();
   await expect(page.getByRole('button', { name: /Open parent research/ })).toBeVisible();
   await screenshot(page, 'A-parent-link');
   await page.getByRole('button', { name: /Open parent research/ }).click();
   await expect(page).toHaveURL(new RegExp(id));
   await expect(page.getByRole('button', { name: /Open continuation/ })).toBeVisible();
+
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const childPath = '**/research-workspace/agent/' + childRun.id;
+  await page.route(childPath, async route => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response }).catch(() => {});
+  });
+  await page.getByRole('button', { name: /Open continuation/ }).click();
+  await expect(page.getByText('Checking current research access…', { exact: true })).toBeVisible();
+  await page.getByRole('complementary', { name: 'Research history' })
+    .getByRole('button', { name: new RegExp(id.slice(0, 8)) }).click();
+  release();
+  await expect(page).toHaveURL(new RegExp('agent=' + id));
+  await expect(page.getByRole('button', { name: /Open continuation/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Open parent research/ })).toHaveCount(0);
+  await page.unroute(childPath);
 });
 
 test('B — shows useful leads when target-market evidence is missing', async ({ page }) => {

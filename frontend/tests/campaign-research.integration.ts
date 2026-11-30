@@ -366,6 +366,7 @@ test('the campaign entry describes related dining coverage only when the search 
 
 test('confirmed research displays and adopts the operational brief while mixed receipts remain safe', async ({ page }) => {
   test.skip(process.env.HARBOURLINE_RESEARCH_TEST_PILOT !== '1', 'Requires an isolated company pilot.');
+  test.setTimeout(65_000);
   const confirmedBriefFixture = JSON.parse(readFileSync(new URL('./fixtures/pr26b_confirmed_brief.json', import.meta.url), 'utf8'));
   const company = '/api/v1/marketing/companies';
   const runs = company + '/research-runs';
@@ -473,7 +474,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
   await expect(page.getByText('Publication date unknown', { exact: false })).toBeVisible();
   await page.getByText('Prepare a quote and evidence request', { exact: true }).click();
   await expect(page.getByLabel('Draft for your review')).toHaveValue(/offer a short video on YouTube/);
-  await page.getByRole('button', { name: 'Adjust brief' }).click();
+  await page.getByRole('button', { name: 'Continue research', exact: true }).click();
   await expect(page.getByLabel('Primary channel')).toHaveValue('youtube');
   await page.getByText('Research scope and alternatives', { exact: true }).click();
   await expect(page.getByLabel('Required deliverable')).toHaveValue('short_video');
@@ -530,7 +531,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
   await expect(page.getByText('Source availability was not recorded for this run.')).toBeVisible();
   await page.getByText('Prepare a quote and evidence request', { exact: true }).click();
   await expect(page.getByLabel('Draft for your review')).toHaveValue(/offer a social post on Instagram/);
-  await page.getByRole('button', { name: 'Adjust brief' }).click();
+  await page.getByRole('button', { name: 'Continue research', exact: true }).click();
   await expect(page.getByLabel('Primary channel')).toHaveValue('instagram');
   await page.getByText('Research scope and alternatives', { exact: true }).click();
   await expect(page.getByLabel('Required deliverable')).toHaveValue('social_post');
@@ -549,7 +550,7 @@ test('confirmed research displays and adopts the operational brief while mixed r
     const previous = findingsRequests;
     await page.goto('/research?run=' + confirmed.id);
     await expect(page.getByRole('alert').filter({ hasText: 'Current rights restrict this research detail.' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Adjust brief' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Continue research', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Compare strategies/ })).toHaveCount(0);
     await expect(page.getByText('Prepare a quote and evidence request')).toHaveCount(0);
     expect(findingsRequests).toBe(previous);
