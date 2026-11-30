@@ -102,6 +102,13 @@ class ResearchEvidence(StrictModel):
     synthetic: bool
 
 
+class AcquisitionBaseline(StrictModel):
+    version: Literal["workspace-impact-v1"] = "workspace-impact-v1"
+    receipt_id: UUID
+    local_leads: int
+    gap: GapType | None
+
+
 class Publication(StrictModel):
     id: UUID
     operation_id: UUID

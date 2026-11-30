@@ -4,17 +4,18 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, JsonValue, model_validator
+from pydantic import AwareDatetime, Field, JsonValue, StringConstraints, model_validator
 
-from .agent_contracts import AgentResult, Stop
-from .contracts import StrictModel
-from .hybrid_contracts import AcquisitionLimits, HybridConsent
+from .agent_contracts import AgentResult, Comparison, Gap, Stop
+from .contracts import Platform, Ref, StrictModel
+from .hybrid_contracts import AcquisitionLimits, GapType, HybridConsent
 from .research_contracts import BusinessBrief
 from .research_preparation_contracts import (
     ConfirmedResearch,
     Fingerprint,
     ResearchPreparation,
     ResearchPreview,
+    ResearchProposal,
 )
 
 Mode = Literal["standard", "agent", "hybrid"]
@@ -31,7 +32,9 @@ Lifecycle = Literal[
     "failed",
     "restricted",
 ]
-Action = Literal["inspect", "compare", "impact", "continue", "start_new", "cancel"]
+Action = Literal[
+    "inspect", "compare", "impact", "continue", "start_new", "cancel", "refresh"
+]
 
 
 class RunRef(StrictModel):
@@ -106,12 +109,24 @@ class Acquisition(StrictModel):
     approved_at: datetime
 
 
+class AcquiredLead(StrictModel):
+    id: UUID
+    title: str
+    source_name: str
+    captured_at: datetime
+    published_at: datetime
+    valid_until: datetime
+    platform: Platform
+    synthetic: bool
+
+
 class WorkspaceRun(StrictModel):
     version: Literal["workspace-v1"] = "workspace-v1"
     run: RunSummary
     brief: BusinessBrief | None = None
     confirmed_at: datetime | None = None
     criteria_version: str | None = None
+    confirmed_proposal: ResearchProposal | None = None
     campaign_id: UUID | None = None
     decision_policy: str | None = None
     catalog_revision: str | None = None
@@ -126,6 +141,7 @@ class WorkspaceRun(StrictModel):
     standard: StandardFindings | None = None
     acquisition: Acquisition | None = None
     activity: list[Milestone] = Field(default_factory=list)
+    acquired_leads: list[AcquiredLead] = Field(default_factory=list)
 
 
 class FollowupPreparation(StrictModel):
@@ -163,4 +179,115 @@ class FollowupStart(StrictModel):
         return self
 
 
-BoundedLimit = Annotated[int, Field(ge=1, le=20)]
+class CreatorEvidence(StrictModel):
+    kind: Literal["creator"]
+    id: Ref
+
+
+class AcquiredEvidence(StrictModel):
+    kind: Literal["acquired_lead"]
+    id: UUID
+
+
+class PublicEvidence(StrictModel):
+    kind: Literal["public_finding"]
+    id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
+class AlternativeEvidence(StrictModel):
+    kind: Literal["alternative_lead"]
+    id: Ref
+    platform: Platform
+
+
+EvidenceSelector = Annotated[
+    CreatorEvidence | AcquiredEvidence | PublicEvidence | AlternativeEvidence,
+    Field(discriminator="kind"),
+]
+
+
+class Observation(StrictModel):
+    views: int | None
+    likes: int | None
+    comments: int | None
+    window_end: datetime
+    scope: str | None
+
+
+class EvidenceCitation(StrictModel):
+    id: str
+    dataset_id: str | None = None
+    category: Literal[
+        "identity",
+        "creator_content",
+        "performance",
+        "audience",
+        "firm_quote",
+        "public_observation",
+        "acquired_research_lead",
+    ]
+    attribution: str | None = None
+    observed_at: datetime | None = None
+    captured_at: datetime | None = None
+    published_at: datetime | None = None
+    valid_until: datetime | None = None
+    validity: Literal["current"] = "current"
+    synthetic: bool | None = None
+    verified_linkage: bool | None = None
+    compatible: bool | None = None
+    observation: Observation | None = None
+    excerpt: str | None = None
+    limitations: list[str] = Field(default_factory=list)
+
+
+class EvidenceInspection(StrictModel):
+    version: Literal["workspace-v1"] = "workspace-v1"
+    title: str
+    creator_id: Ref | None = None
+    qualification: Literal["qualified", "excluded", "research_lead"]
+    verified_linkage: bool | None = None
+    limitations: list[str]
+    citations: list[EvidenceCitation]
+
+
+class CreatorSelection(StrictModel):
+    creator_ids: list[Ref] = Field(min_length=2, max_length=4)
+
+    @model_validator(mode="after")
+    def distinct_creators(self):
+        if len(set(self.creator_ids)) != len(self.creator_ids):
+            raise ValueError("Choose distinct creators")
+        return self
+
+
+class WorkspaceComparison(StrictModel):
+    version: Literal["workspace-v1"] = "workspace-v1"
+    comparison: Comparison
+    unavailable: dict[Ref, Literal["missing", "incompatible"]]
+
+
+class Impact(StrictModel):
+    version: Literal["workspace-v1"] = "workspace-v1"
+    disposition: Literal[
+        "available",
+        "not_applicable",
+        "unavailable",
+        "restricted",
+        "historical_baseline_unavailable",
+    ]
+    receipt_id: UUID | None = None
+    published_at: datetime | None = None
+    valid_until: datetime | None = None
+    prior_track_a: str | None = None
+    resulting_track_a: str | None = None
+    prior_track_b: str | None = None
+    resulting_track_b: str | None = None
+    prior_local_leads: int | None = None
+    resulting_local_leads: int | None = None
+    new_research_leads: list[AcquiredLead] = Field(default_factory=list)
+    duplicates: int | None = None
+    irrelevant: int | None = None
+    charged_requests: int | None = None
+    acquisition_state: str | None = None
+    resolved_research_gap: GapType | None = None
+    remaining_gaps: list[Gap] = Field(default_factory=list)

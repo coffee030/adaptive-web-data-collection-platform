@@ -13,11 +13,15 @@ from test_agent_research import (
     campaign_request,
     finish,
     launch,
+    seed,
     submission,
 )
 from test_agent_research import workspace as workspace
 
+from test_commercial_evidence import DINING
+
 from backend.intelligence.agent_models import AgentRunRow
+from backend.intelligence.hybrid_models import AcquisitionOperationRow
 from backend.intelligence.research_models import ResearchRunRow
 
 
@@ -187,3 +191,71 @@ def test_historical_standard_without_confirmation_is_readable(workspace):
     assert view["confirmed_at"] is None
     assert view["brief"]["product"] == request["brief"]["product"]
     assert view["run"]["parent"] is None
+
+
+def test_evidence_comparison_and_withdrawal_are_run_scoped(workspace, sessions):
+    client, runs, scope = workspace
+    seed(runs.store, scope, {"a": DINING}, "complete")
+    seed(runs.store, scope, {"b": DINING}, "non_comparable")
+    parent = launch(client)
+    finish(client, runs, parent)
+    target = path(parent["id"])
+
+    def create_counts(session):
+        return tuple(
+            session.scalar(select(func.count()).select_from(table))
+            for table in (ResearchRunRow, AgentRunRow, AcquisitionOperationRow)
+        )
+
+    with sessions() as session:
+        before = create_counts(session)
+    evidence = client.post(target + "/evidence", json={"kind": "creator", "id": "a"})
+    assert evidence.status_code == 200, evidence.text
+    data = evidence.json()
+    assert data["verified_linkage"] is True and data["qualification"] == "qualified"
+    assert all("source_url" not in citation for citation in data["citations"])
+    compared = client.post(target + "/compare", json={"creator_ids": ["a", "b"]})
+    assert compared.status_code == 200, compared.text
+    assert compared.json()["unavailable"] == {"b": "incompatible"}
+    assert (
+        compared.json()["comparison"]["creators"][1]["historical"]["median_views"][
+            "value"
+        ]
+        is None
+    )
+    assert (
+        client.post(target + "/compare", json={"creator_ids": ["a", "a"]}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            target + "/evidence", json={"kind": "creator", "id": "other"}
+        ).status_code
+        == 404
+    )
+    with sessions() as session:
+        assert before == create_counts(session)
+
+    dataset_id = next(
+        item["dataset_id"]
+        for item in data["citations"]
+        if item["category"] == "creator_content"
+    )
+    runs.store.withdraw(
+        scope, dataset_id, runs.store.status(scope, dataset_id).imported_at
+    )
+    denied = client.get(target).json()
+    assert denied["run"]["findings"] == "restricted"
+    assert denied["brief"] is denied["agent"] is None
+    assert (
+        client.post(
+            target + "/evidence", json={"kind": "creator", "id": "a"}
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(target + "/compare", json={"creator_ids": ["a", "b"]}).status_code
+        == 409
+    )
+    preview, _ = followup(client, target)
+    assert preview["changes"] is None

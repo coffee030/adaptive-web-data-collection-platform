@@ -10,6 +10,7 @@ from sqlalchemy import String, cast, literal, select, tuple_, union_all
 from backend.application.jobs import database_now
 from backend.core.inputs import InputError
 from backend.core.profiles import ProfileError
+from backend.marketing.company_models import CompanyRow
 from backend.marketing.store import MarketingError
 from backend.persistence.models import JobRow
 
@@ -23,6 +24,7 @@ from .research_preparation import prepare, read_snapshot
 from .research_runs import ACTIVE, ResearchRuns, change, owned as standard_owned, start
 from .store import Scope, lock_scope
 from .workspace_contracts import (
+    AcquiredLead,
     Acquisition,
     CriteriaChange,
     Cursor,
@@ -274,11 +276,17 @@ class Workspace:
         else:
             view.actions.append("start_new")
             try:
-                self.store.config.policy(self.session, self.scope)
+                policy = self.store.config.policy(self.session, self.scope)
             except MarketingError:
                 pass
             else:
                 view.actions.append("continue")
+                if (
+                    ref.mode == "standard"
+                    and not related
+                    and row.decision_policy == policy
+                ):
+                    view.actions.append("refresh")
         try:
             if ref.mode == "standard":
                 self.standard_view(row, view)
@@ -313,7 +321,9 @@ class Workspace:
                 minimize(jsonable_encoder(result))
             )
             view.run.findings = "available"
-            view.actions.extend(("inspect", "compare"))
+            view.actions.append("inspect")
+            if snapshot is not None:
+                view.actions.append("compare")
             view.result_revision = row.revision
         self.show_brief(view, row, snapshot)
 
@@ -383,6 +393,16 @@ class Workspace:
             )
         if publication is not None and view.run.findings == "available":
             view.track_a_revision = publication.revision
+            view.acquired_leads = [
+                AcquiredLead(
+                    **record.model_dump(
+                        exclude={"record_id", "source_url", "category"}
+                    ),
+                    id=record.record_id,
+                    valid_until=publication.evidence_until,
+                )
+                for record in publication.records
+            ]
             view.actions.append("impact")
 
     @staticmethod
@@ -394,6 +414,7 @@ class Workspace:
         )
         view.run.title = view.brief.product
         view.confirmed_at = snapshot.confirmed_at if snapshot else None
+        view.confirmed_proposal = snapshot.proposal if snapshot else None
         view.criteria_version = snapshot.confirmation.version if snapshot else None
         view.campaign_id = row.campaign_id
         view.decision_policy = row.decision_policy
@@ -444,6 +465,7 @@ class Workspace:
 
     def start(self, ref, body):
         self.now()
+        self.session.get(CompanyRow, self.company, with_for_update={"key_share": True})
         self.continuation_parent(ref)
         request = body.request
         expected = preview_token(
@@ -481,6 +503,17 @@ class Workspace:
             )
             run_id = result.id
         return RunRef(id=run_id, mode=body.mode)
+
+    def refresh(self, ref):
+        self.now()
+        if ref.mode != "standard":
+            raise MarketingError(
+                409,
+                "research_action_unsupported",
+                "This mode requires a new continuation",
+            )
+        change(self.session, self.company, ref.id, "resume", config=self.store.config)
+        return ref
 
     def cancel(self, ref):
         self.now()

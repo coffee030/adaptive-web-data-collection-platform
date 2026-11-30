@@ -226,6 +226,41 @@ def test_actual_static_hybrid_lifecycle(
             assert [gap["code"] for gap in result["result"]["gaps"]] == [
                 "independent_commercial_review_required"
             ]
+            workspace_path = f"{COMPANY}/research-workspace/hybrid/{created['id']}"
+            impact = client.get(workspace_path + "/impact").json()
+            assert impact["disposition"] == "available", impact
+            assert impact["prior_track_a"] != impact["resulting_track_a"]
+            assert (
+                impact["prior_track_b"]
+                == impact["resulting_track_b"]
+                == ready["catalog_revision"]
+            )
+            assert impact["prior_local_leads"] == impact["resulting_local_leads"] == 0
+            assert impact["charged_requests"] == 4 and impact["duplicates"] == 1
+            assert impact["resolved_research_gap"] == "relevant_research_leads"
+            record = impact["new_research_leads"][0]
+            assert "source_url" not in record and record["synthetic"]
+            selector = {"kind": "acquired_lead", "id": record["id"]}
+            inspector = client.post(workspace_path + "/evidence", json=selector)
+            assert inspector.status_code == 200, inspector.text
+            assert inspector.json()["qualification"] == "research_lead"
+            assert inspector.json()["citations"][0]["captured_at"]
+            with sessions.begin() as session:
+                op = session.get(AcquisitionOperationRow, UUID(created["id"]))
+                op.workspace_impact = None
+            assert (
+                client.get(workspace_path + "/impact").json()["disposition"]
+                == "historical_baseline_unavailable"
+            )
+            if output := os.environ.get("PR29C_CONTROLLED_TRACE"):
+                Path(output).write_text(
+                    json.dumps(
+                        {"impact": impact, "inspection": inspector.json()},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
             if output := os.environ.get("PR29B_CONTROLLED_TRACE"):
                 compact = {
                     "scenario": "controlled synthetic dining publisher",
@@ -259,6 +294,17 @@ def test_actual_static_hybrid_lifecycle(
             restricted = current(client, created)
             assert restricted["current_findings"] == "restricted"
             assert restricted["publication"] is None and restricted["result"] is None
+            denied = client.get(workspace_path).json()
+            assert denied["run"]["findings"] == "restricted", denied
+            assert denied["brief"] is denied["acquisition"] is None
+            assert not denied["acquired_leads"] and not denied["activity"]
+            denied_impact = client.get(workspace_path + "/impact").json()
+            assert denied_impact["disposition"] == "restricted"
+            assert denied_impact["charged_requests"] is None
+            assert (
+                client.post(workspace_path + "/evidence", json=selector).status_code
+                == 409
+            )
         elif outcome == "irrelevant":
             assert result["publication"]["records"] == []
             assert (

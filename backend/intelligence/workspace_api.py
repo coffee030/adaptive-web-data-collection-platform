@@ -10,15 +10,23 @@ from backend.marketing.api import NonCacheableRoute
 from backend.marketing.company_api import Database, User, session_digest
 from backend.marketing.store import MarketingError
 
+from . import workspace_evidence
 from .workspace import Workspace
+from .agent_models import AgentRunRow
+from .agent_runs import owned as agent_owned
 from .workspace_contracts import (
+    CreatorSelection,
     Cursor,
+    EvidenceInspection,
+    EvidenceSelector,
     FollowupPreparation,
     FollowupPreview,
     FollowupStart,
     HistoryPage,
+    Impact,
     Mode,
     RunRef,
+    WorkspaceComparison,
     WorkspaceRun,
 )
 
@@ -86,3 +94,34 @@ def start_followup(
 @router.post("/{mode}/{run_id}/cancel")
 def cancel(mode: Mode, run_id: UUID, service: Service) -> RunRef:
     return service.cancel(RunRef(mode=mode, id=run_id))
+
+
+@router.get("/{run_id}")
+def open_legacy_agent(run_id: UUID, service: Service) -> WorkspaceRun:
+    service.now()
+    row: AgentRunRow = agent_owned(service.session, service.company, run_id)
+    return service.overview(RunRef(mode=row.mode, id=run_id))
+
+
+@router.post("/{mode}/{run_id}/refresh")
+def refresh(mode: Mode, run_id: UUID, service: Service) -> RunRef:
+    return service.refresh(RunRef(mode=mode, id=run_id))
+
+
+@router.post("/{mode}/{run_id}/evidence")
+def evidence(
+    mode: Mode, run_id: UUID, body: EvidenceSelector, service: Service
+) -> EvidenceInspection:
+    return workspace_evidence.evidence(service, RunRef(mode=mode, id=run_id), body)
+
+
+@router.post("/{mode}/{run_id}/compare")
+def compare(
+    mode: Mode, run_id: UUID, body: CreatorSelection, service: Service
+) -> WorkspaceComparison:
+    return workspace_evidence.compare(service, RunRef(mode=mode, id=run_id), body)
+
+
+@router.get("/{mode}/{run_id}/impact")
+def impact(mode: Mode, run_id: UUID, service: Service) -> Impact:
+    return workspace_evidence.impact(service, RunRef(mode=mode, id=run_id))

@@ -180,6 +180,21 @@ def change(session, company_id, run_id, action, *, config: Config = Config()):
             row.updated_at = database_now(session)
         return receipt(row)
     require_current_policy(row, config.policy(session, Scope("partner", company_id)))
+    for model in (ResearchRunRow, AgentRunRow):
+        if session.scalar(
+            select(model.id)
+            .where(
+                model.company_id == company_id,
+                model.parent_id == row.id,
+                model.parent_mode == "standard",
+            )
+            .limit(1)
+        ):
+            raise MarketingError(
+                409,
+                "research_has_continuation",
+                "Continue this research in a separate run",
+            )
     if row.state in ACTIVE:
         return receipt(row)
     count = session.scalar(

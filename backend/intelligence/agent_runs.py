@@ -60,7 +60,7 @@ from .agent_tools import (
     signature,
 )
 from .hybrid_acquisition import POLL_DELAY, HybridAcquisition
-from .hybrid_contracts import MAX_REQUESTS, HybridConsent
+from .hybrid_contracts import MAX_REQUESTS, AcquisitionBaseline, HybridConsent
 from .hybrid_models import AcquisitionOperationRow
 from .research_models import ResearchRunRow
 from .research_preparation import (
@@ -899,6 +899,11 @@ class AgentRuns:
                 self.wait_for_acquisition(row, now, timedelta())
                 return True
             receipt = self.hybrid.publication(session, row, op, job, now)
+            op.workspace_impact = AcquisitionBaseline(
+                receipt_id=receipt.id,
+                local_leads=len(state.leads),
+                gap=acquisition_gap(state),
+            ).model_dump(mode="json")
             if receipt.records:
                 audit(row, now, "evidence_available", code="validated_research_records")
                 audit(
