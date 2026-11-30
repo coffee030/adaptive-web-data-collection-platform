@@ -99,8 +99,13 @@ class JobExecutor:
             return self._fail(job, self._database_error(error))
 
     def _run(
-        self, job: Job, entry: dict, guard: DelegatedExecution | None
+        self, job: Job, entry: dict, guard: DelegatedExecution | None = None
     ) -> CollectionRunResult:
+        if job.delegated and guard is None:
+            raise ProfileError(
+                "delegation_unavailable", "Delegated collection is unavailable"
+            )
+
         def active_source(source_id: str):
             with self.sessions() as session:
                 source = session.scalar(
@@ -147,8 +152,15 @@ class JobExecutor:
         )
 
     def _publish(
-        self, job: Job, result: CollectionRunResult, guard: DelegatedExecution | None
+        self,
+        job: Job,
+        result: CollectionRunResult,
+        guard: DelegatedExecution | None = None,
     ) -> Job:
+        if job.delegated and guard is None:
+            raise ProfileError(
+                "delegation_unavailable", "Delegated collection is unavailable"
+            )
         status = "succeeded" if result.status == "completed" else result.status
         with self.sessions.begin() as session:
             if guard:
