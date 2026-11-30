@@ -656,6 +656,7 @@ def test_publication_boundary_and_duplicate_delivery(
         job_id = UUID(ready["acquisition"]["job_id"])
         assert executor.execute(job_id).status == "succeeded"
         monkeypatch.setattr(tasks, "worker_executor", lambda: executor)
+        monkeypatch.setattr(tasks, "worker_instance_id", uuid4)
         tasks.execute_job.run(str(job_id))
         assert len(requests) == 3
         advance(runs, sessions, created["id"])

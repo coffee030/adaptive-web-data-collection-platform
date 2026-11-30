@@ -448,7 +448,7 @@ async def exercise():
                 strict,
                 "compare_workspace_research_creators",
                 research=research,
-                creator_ids=["a", "b"],
+                selection={"creator_ids": ["a", "b"]},
             )
             assert len(compared["comparison"]["creators"]) == 2
             print(
