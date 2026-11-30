@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { Panel } from '../../components/studio/Workspace';
 import { useResource } from '../../lib/useResource';
 import { briefOptions, date, deliverableOptions, languageOptions, platformOptions, type CampaignRequest } from './intelligence';
+import type { ResearchMode } from './agentResearchClient';
 import { CriteriaSummary, ResearchCriteriaReview } from './ResearchCriteriaReview';
 import { ScenarioCurrencyReview, type ScenarioChoice } from './ResearchScenarioCurrency';
 import type { BusinessBrief, Provenance, ResearchReviewDecisions, ResearchRun } from './researchClient';
@@ -34,7 +35,7 @@ export function BriefForm({
   initial: BriefSeed | null;
   query: string;
   initialDestination: string | null;
-  onOpen: (id: string) => void;
+  onOpen: (id: string, mode: ResearchMode) => void;
   onHistory: () => void;
 }) {
   const { draft, campaignReceipt, otherDrafts, path } = useMarketing();
@@ -43,6 +44,7 @@ export function BriefForm({
   const errorRegion = useRef<HTMLParagraphElement>(null);
   const previewButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState('');
+  const [mode, setMode] = useState<ResearchMode>('legacy');
   const [touched, setTouched] = useState(new Set<keyof Provenance>());
   const [languageRemoved, setLanguageRemoved] = useState(false);
   function mark(...keys: (keyof Provenance)[]) {
@@ -715,6 +717,12 @@ export function BriefForm({
       </Panel>
       {session.proposal && !locked && (
         <div ref={review} tabIndex={-1} aria-label="Research criteria preview">
+          {session.proposal.execution.status === 'ready' && <fieldset className="rc-agent-mode">
+            <legend>Research mode</legend>
+            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'legacy'} onChange={() => setMode('legacy')} /> Standard research</label>
+            <label className="rc-check"><input type="radio" name="research-mode" checked={mode === 'agent'} onChange={() => setMode('agent')} /> Agent Research Mode</label>
+            {mode === 'agent' && <p>Search and evaluate evidence already available to this company.</p>}
+          </fieldset>}
           <ResearchCriteriaReview
             key={session.proposal.fingerprint}
             proposal={session.proposal}
@@ -724,7 +732,7 @@ export function BriefForm({
               const preparation = session.proposal!.preparation;
               void session.preview({ ...preparation, decisions: { ...preparation.decisions, ...decision } });
             }}
-            onConfirm={() => session.confirm(session.proposal!, createCampaign)}
+            onConfirm={() => session.confirm(session.proposal!, createCampaign, mode)}
             onClose={() => { invalidate(); previewButton.current?.focus(); }}
           />
         </div>

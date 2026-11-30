@@ -10,8 +10,9 @@ from secrets import compare_digest
 from uuid import uuid4
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from sqlalchemy import column, func, select, true
+from sqlalchemy import Text, column, func, select, true
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import load_only
 
 from backend.application.jobs import database_now
 from backend.marketing.company_models import CompanyRow
@@ -676,40 +677,78 @@ class IntelligenceStore:
 
     def snapshot(self, scope: Scope) -> Snapshot:
         with self.sessions() as session:
-            now = database_now(session)
-            policy = self.config.policy(session, scope)
-            datasets = []
-            revisions = []
-            for row in session.scalars(
-                active(scope, now).order_by(DatasetRow.dataset_id)
-            ):
-                grant = Grant.model_validate(row.payload["grant"])
-                if not self.config.allows(scope, grant, policy):
-                    continue
-                body = ImportDataset.model_validate(row.payload)
-                vectors = (
-                    row.vectors
-                    if row.model_version == INDEX_VERSION
-                    and self.config.allows_vectors(scope, grant, policy)
-                    else {}
-                )
-                datasets.append(
-                    Dataset(
-                        row.dataset_id,
-                        body,
-                        row.grams or {},
-                        vectors or {},
-                        row.state,
-                        row.imported_at,
-                    )
-                )
-                revisions.append(f"{row.dataset_id}:{row.digest}")
-            return Snapshot(
-                now,
-                datasets,
-                sha256("\n".join(revisions).encode()).hexdigest(),
-                policy,
+            return self.snapshot_in(session, scope)
+
+    def snapshot_in(
+        self, session, scope: Scope, *, lexical_limits: tuple[int, int] | None = None
+    ) -> Snapshot:
+        now = database_now(session)
+        policy = self.config.policy(session, scope, lock=lexical_limits is None)
+        query = active(scope, now).order_by(DatasetRow.dataset_id)
+        if lexical_limits is not None:
+            metadata = query.with_only_columns(
+                DatasetRow.dataset_id,
+                DatasetRow.payload["grant"].label("grant"),
+                func.jsonb_array_length(DatasetRow.payload["records"]).label("records"),
+                func.coalesce(func.pg_column_size(DatasetRow.grams), 0).label(
+                    "grams_bytes"
+                ),
+                func.octet_length(DatasetRow.payload.cast(Text)).label("payload_bytes"),
             )
+            ids = []
+            records = size = 0
+            for row in session.execute(metadata):
+                if not self.config.allows(
+                    scope, Grant.model_validate(row.grant), policy
+                ):
+                    continue
+                records += row.records
+                size += row.payload_bytes + row.grams_bytes
+                if records > lexical_limits[0] or size > lexical_limits[1]:
+                    raise MarketingError(
+                        409,
+                        "agent_catalog_limit",
+                        "Local catalog exceeds the agent's processing limit",
+                    )
+                ids.append(row.dataset_id)
+            query = query.where(DatasetRow.dataset_id.in_(ids)).options(
+                load_only(
+                    DatasetRow.dataset_id,
+                    DatasetRow.digest,
+                    DatasetRow.payload,
+                    DatasetRow.grams,
+                    DatasetRow.state,
+                    DatasetRow.imported_at,
+                )
+            )
+        datasets = []
+        revisions = []
+        for row in session.scalars(query):
+            grant = Grant.model_validate(row.payload["grant"])
+            if not self.config.allows(scope, grant, policy):
+                continue
+            body = ImportDataset.model_validate(row.payload)
+            vectors = (
+                row.vectors
+                if lexical_limits is None
+                and row.model_version == INDEX_VERSION
+                and self.config.allows_vectors(scope, grant, policy)
+                else {}
+            )
+            datasets.append(
+                Dataset(
+                    row.dataset_id,
+                    body,
+                    row.grams or {},
+                    vectors,
+                    row.state,
+                    row.imported_at,
+                )
+            )
+            revisions.append(f"{row.dataset_id}:{row.digest}")
+        return Snapshot(
+            now, datasets, sha256("\n".join(revisions).encode()).hexdigest(), policy
+        )
 
     def authorized_revisions(self, session, scope: Scope, now: datetime, policy):
         query = active(scope, now).with_only_columns(
@@ -749,21 +788,23 @@ class IntelligenceStore:
                 policy,
             )
 
+    def current_revision(self, session, scope: Scope, now: datetime, policy) -> str:
+        revisions = (
+            f"{row.dataset_id}:{row.digest}"
+            for row, _ in self.authorized_revisions(session, scope, now, policy)
+        )
+        return sha256("\n".join(revisions).encode()).hexdigest()
+
     def assert_current(
         self, scope: Scope, revision: str, policy: DecisionPolicy | None
     ) -> None:
         with self.sessions() as session:
             now = database_now(session)
             current_policy = self.config.policy(session, scope)
-            current = (
-                f"{row.dataset_id}:{row.digest}"
-                for row, _ in self.authorized_revisions(
-                    session, scope, now, current_policy
-                )
-            )
             if (
                 current_policy != policy
-                or sha256("\n".join(current).encode()).hexdigest() != revision
+                or self.current_revision(session, scope, now, current_policy)
+                != revision
             ):
                 raise MarketingError(
                     409,

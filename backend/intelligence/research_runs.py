@@ -10,6 +10,7 @@ from backend.application.jobs import database_now
 from backend.marketing.company_models import CompanyCampaignRow, CompanyRow
 from backend.marketing.store import MarketingError
 from . import research_analysis
+from .agent_models import AgentRunRow
 from .research_contracts import BusinessBrief, NewResearch
 from .research_models import ResearchRunRow
 from .research_preparation import (
@@ -97,6 +98,17 @@ def start(
                 "This request key already belongs to a different brief",
             )
         return receipt(existing)
+    if session.scalar(
+        select(AgentRunRow.id).where(
+            AgentRunRow.company_id == company_id,
+            AgentRunRow.request_key == body.request_key,
+        )
+    ):
+        raise MarketingError(
+            409,
+            "research_request_changed",
+            "This request key belongs to Agent Research Mode",
+        )
     decision_policy = config.policy(session, Scope("partner", company_id))
     proposal = validate_confirmation(company_id, body) if confirmed else None
     active = session.scalar(

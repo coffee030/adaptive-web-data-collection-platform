@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ApiError, getCompanyScope } from '../../lib/api';
+import { startAgent, type ResearchMode } from './agentResearchClient';
 import { blankBrief } from './contracts';
 import {
   previewResearch,
@@ -13,6 +14,7 @@ import { useMarketing, type Draft } from './workspace';
 
 interface Approval {
   request: ConfirmedResearchRequest;
+  mode: ResearchMode;
   draft: Draft | null;
 }
 
@@ -49,7 +51,7 @@ function campaignDraft(brief: BusinessBrief): Draft {
   };
 }
 
-export function useResearchPreparation(onOpen: (id: string) => void, onHistory: () => void) {
+export function useResearchPreparation(onOpen: (id: string, mode: ResearchMode) => void, onHistory: () => void) {
   const { company, saveResearchCampaign } = useMarketing();
   const companyIsCurrent = () => !!company && company.id === getCompanyScope();
   const [reservation] = useState(() => crypto.randomUUID());
@@ -121,7 +123,7 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
     operation.current.controller = controller;
     setRecovery(null);
     setError('');
-    const { request, draft } = frozen;
+    const { request, draft, mode } = frozen;
     let stage: 'save' | 'submit' = draft ? 'save' : 'submit';
     setProgress(stage);
     try {
@@ -129,15 +131,15 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
         if (!saveResearchCampaign) throw new ApiError('invalid-response');
         savedVersion.current = await saveResearchCampaign(request.campaign_id, savedVersion.current, draft, controller.signal);
         if (generation !== operation.current.generation || !companyIsCurrent()) return;
-        approval.current = { request, draft: null };
+        approval.current = { request, mode, draft: null };
       }
       stage = 'submit';
       setProgress(stage);
-      const run = await submitConfirmedResearch(request, controller.signal);
+      const run = await (mode === 'agent' ? startAgent : submitConfirmedResearch)(request, controller.signal);
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
       approval.current = null;
       current.current = null;
-      onOpen(run.id);
+      onOpen(run.id, mode);
     } catch (cause) {
       if (generation !== operation.current.generation || !companyIsCurrent()) return;
       const problem = cause instanceof ApiError ? cause : undefined;
@@ -165,6 +167,9 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
       } else if (problem?.code === 'campaign_changed') {
         setRecovery('campaign');
         setError(prefix + 'A different revision exists for this campaign. Check Company campaigns and choose the intended destination before previewing again.');
+      } else if (problem?.code === 'agent_unavailable') {
+        approval.current = null;
+        setError(prefix + 'Agent Research Mode is currently unavailable. Select Standard research or try again later.');
       } else if (companyUnavailable(problem)) {
         approval.current = null;
         current.current = null;
@@ -181,7 +186,9 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
         setRecovery('retry');
         setError(prefix + (stage === 'save'
           ? 'The campaign save could not be confirmed. Retry this approval to save under the same campaign ID.'
-          : problem?.code === 'research_capacity'
+          : problem?.code === 'agent_capacity'
+            ? 'An agent run is active for this company. Finish or cancel it, then retry this approval.'
+            : problem?.code === 'research_capacity'
             ? 'Four company runs are active. Finish or cancel one, then retry this approval.'
             : 'The research start could not be confirmed. Retry this approval to recover the same run. Check Recent research before starting a replacement.'));
       }
@@ -193,11 +200,12 @@ export function useResearchPreparation(onOpen: (id: string) => void, onHistory: 
     }
   }
 
-  function confirm(reviewed: ResearchPreview, createCampaign: boolean) {
+  function confirm(reviewed: ResearchPreview, createCampaign: boolean, mode: ResearchMode) {
     if (writing.current || approval.current || !companyIsCurrent() || current.current !== reviewed ||
         reviewed.execution.status !== 'ready' || !reviewed.effective_brief ||
         (createCampaign && reviewed.preparation.campaign_id !== reservation)) return;
     const frozen: Approval = {
+      mode,
       request: {
         ...structuredClone(reviewed.preparation),
         request_key: crypto.randomUUID(),

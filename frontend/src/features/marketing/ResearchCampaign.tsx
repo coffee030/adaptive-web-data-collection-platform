@@ -10,6 +10,8 @@ import {
   platformOptions,
   type CampaignRequest,
 } from './intelligence';
+import { AgentResearch, agentHeadline } from './AgentResearch';
+import { recentAgents, type ResearchMode } from './agentResearchClient';
 import { ResearchFindings, type ResearchReport } from './ResearchFindings';
 import { ResearchSourceAvailability } from './ResearchSourceAvailability';
 import {
@@ -323,7 +325,7 @@ function SavedCampaignBrief({
   onHistory,
 }: {
   id: string;
-  onOpen: (id: string) => void;
+  onOpen: (id: string, mode: ResearchMode) => void;
   onNew: () => void;
   onHistory: () => void;
 }) {
@@ -405,14 +407,18 @@ export function ResearchCampaign() {
   const [params, setParams] = useSearchParams();
   const [initial, setInitial] = useState<BriefSeed | null>(null);
   const { result: history, retry } = useResource(loadHistory, 0, true, !!company);
+  const { result: agents, retry: retryAgents } = useResource(recentAgents, 0, true, !!company);
+  const refreshHistory = useCallback(() => { retry(); retryAgents(); }, [retry, retryAgents]);
   const selected = params.get('run');
+  const agent = params.get('agent');
   const campaign = params.get('campaign');
   const open = useCallback(
-    (id: string) => {
-      setParams({ run: id });
-      retry();
+    (id: string, mode: ResearchMode = 'legacy') => {
+      setParams(mode === 'agent' ? { agent: id } : { run: id });
+      if (mode === 'agent') retryAgents();
+      else retry();
     },
-    [setParams, retry],
+    [setParams, retry, retryAgents],
   );
   function fresh(brief: BriefSeed | null = null) {
     setInitial(brief);
@@ -435,7 +441,7 @@ export function ResearchCampaign() {
       <PageHeader
         title="Campaign Advisor"
         actions={
-          selected || campaign ? (
+          selected || agent || campaign ? (
             <button className="studio-secondary" onClick={() => fresh()}>
               New research
             </button>
@@ -444,10 +450,12 @@ export function ResearchCampaign() {
       />
       <div className="rc-layout">
         <div>
-          {selected ? (
+          {agent ? (
+            <AgentResearch key={company.id + '/' + company.username + '/' + agent} id={agent} onRefresh={retryAgents} />
+          ) : selected ? (
             <RunDetail key={selected} id={selected} onAdjust={fresh} onRefresh={retry} />
           ) : campaign !== null ? (
-            <SavedCampaignBrief key={campaign} id={campaign} onNew={() => fresh()} onOpen={open} onHistory={retry} />
+            <SavedCampaignBrief key={campaign} id={campaign} onNew={() => fresh()} onOpen={open} onHistory={refreshHistory} />
           ) : (
             <BriefForm
               key={company.id + '/' + company.username + '/' + (initial?.previous?.id ?? '') + '/' + (params.get('q') ?? '')}
@@ -455,7 +463,7 @@ export function ResearchCampaign() {
               initial={initial}
               initialDestination={initial?.previous ? initial.previous.campaign_id ?? 'standalone' : null}
               onOpen={open}
-              onHistory={retry}
+              onHistory={refreshHistory}
             />
           )}
         </div>
@@ -487,6 +495,16 @@ export function ResearchCampaign() {
               ))}
             </ul>
           )}
+          {agents.state === 'ready' && agents.data.length > 0 && <>
+            <h3>Agent runs</h3>
+            <ul>{agents.data.map((run) => <li key={run.id}>
+              <button aria-current={agent === run.id ? 'page' : undefined} onClick={() => open(run.id, 'agent')}>
+                <strong>{run.objective}</strong>
+                <span>{agentHeadline(run)} · {date(run.created_at)}</span>
+              </button>
+            </li>)}</ul>
+          </>}
+          {agent && agents.state === 'error' && <button className="studio-secondary" onClick={retryAgents}>Retry agent history</button>}
         </aside>
       </div>
     </section>

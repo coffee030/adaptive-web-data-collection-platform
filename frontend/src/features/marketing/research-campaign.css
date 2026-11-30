@@ -464,3 +464,17 @@
     width: 33%;
   }
 }
+
+.rc-agent-mode {
+  border: 1px solid var(--studio-border, #d2d9dc);
+  border-radius: 0.75rem;
+  display: grid;
+  gap: 0.5rem;
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+}
+
+.rc-agent-mode legend { font-weight: 600; padding-inline: 0.25rem; }
+.rc-agent-list { display: grid; gap: 0.7rem; list-style: none; margin-block: 0.75rem; padding: 0; }
+.rc-agent-list li { border: 1px solid var(--studio-border, #d2d9dc); border-radius: 0.5rem; padding: 0.7rem; overflow-wrap: anywhere; }
+.rc-agent-list p { margin: 0.35rem 0 0; }

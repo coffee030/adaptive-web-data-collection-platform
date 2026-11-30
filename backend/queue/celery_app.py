@@ -16,6 +16,7 @@ QUEUE = "collection"
 TASK = "collection.execute_job"
 MARKETING_TASK = "marketing.execute_youtube_run"
 INTELLIGENCE_TASK = "marketing.index_intelligence_dataset"
+AGENT_TASK = "marketing.execute_agent_research_step"
 RESEARCH_TASK = "marketing.execute_company_research"
 TASK_TIME_LIMIT = 60
 VISIBILITY_TIMEOUT = 180
