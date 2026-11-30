@@ -417,8 +417,42 @@ async def exercise():
             assert (
                 "eligible_comparison_creators_required" in rejected["decision_blockers"]
             )
+            research = {"id": os.environ["MCP_TEST_STRICT_RESEARCH"], "mode": "agent"}
+            selector = {"kind": "creator", "id": "a"}
+            inspected = await read(
+                strict,
+                "inspect_workspace_research_evidence",
+                research=research,
+                selector=selector,
+            )
+            async with httpx2.AsyncClient(
+                cookies={"harbourline_company_session": strict_session}, trust_env=False
+            ) as http:
+                response = await http.post(
+                    f"{base}/marketing/companies/research-workspace/agent/{research['id']}/evidence",
+                    json=selector,
+                )
+                response.raise_for_status()
+            assert inspected == response.json()
+            assert inspected["provenance"] == "linked"
+            assert [item["strategy"] for item in inspected["strategies"]] == [
+                "full",
+                "test",
+            ]
+            measure = next(
+                item for item in inspected["citations"] if item["id"] == "a-organic"
+            )
+            assert measure["observation"]["views"] == 0
+            assert measure["measurement_compatibility"] == "comparable"
+            compared = await read(
+                strict,
+                "compare_workspace_research_creators",
+                research=research,
+                creator_ids=["a", "b"],
+            )
+            assert len(compared["comparison"]["creators"]) == 2
             print(
-                "Strict company MCP used the bound policy, kept a research lead, and enforced the separate comparison."
+                "Strict company MCP used the bound policy, matched the REST decision citations and compared the authorised creators."
             )
 
 

@@ -507,12 +507,23 @@ def test_child_transaction_rollback_and_exact_retry(workspace, sessions, monkeyp
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(ResearchRunRow)) == 0
     assert client.get(target).json() == parent_before
-    headers = {"json": body}
-    accepted = client.post(target + "/followups/start", **headers)
-    assert accepted.status_code == 202, accepted.text
-    assert client.post(target + "/followups/start", **headers).json() == accepted.json()
     _, changed = followup(
         client, target, budget=1_800_000, request_key=body["request"]["request_key"]
     )
-    assert client.post(target + "/followups/start", json=changed).status_code == 409
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client.post, target + "/followups/start", json=body)
+        second = pool.submit(client.post, target + "/followups/start", json=changed)
+        accepted = [first.result(), second.result()]
+    assert sorted(response.status_code for response in accepted) == [202, 409]
+    winner = next(
+        index for index, item in enumerate(accepted) if item.status_code == 202
+    )
+    winner_body = (body, changed)[winner]
+    original = accepted[winner].json()
+    assert client.post(target + "/followups/start", json=winner_body).json() == original
+    assert len(client.get(target).json()["children"]) == 1
+    client.post(COMPANY + "/session", json=CREDENTIALS).raise_for_status()
+    stale = client.post(target + "/followups/start", json=winner_body)
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "research_confirmation_stale"
     assert len(client.get(target).json()["children"]) == 1

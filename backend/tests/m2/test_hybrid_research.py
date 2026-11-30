@@ -823,3 +823,51 @@ def test_two_companies_share_one_delegated_slot(hybrid, sessions):
         print(
             f"Two synthetic company starts at concurrency 2, six loopback requests, elapsed {monotonic() - started:.3f}s"
         )
+
+
+@pytest.mark.parametrize("during", ["execution", "recovery"])
+@pytest.mark.parametrize("action", ["cancel", "revoke"])
+def test_current_authority_fences_the_charged_job(hybrid, sessions, during, action):
+    client, runs, _, evidence, executor = hybrid
+    with publisher() as (origin, requests):
+        source_id, profile_id = approved_profile(sessions, evidence, origin)
+        capability = approve(client, source_id, profile_id)
+        requests.clear()
+        created = launch(client, select_scope(client, capability))
+        ready = until(
+            client,
+            runs,
+            sessions,
+            created,
+            lambda value: value["acquisition"] is not None,
+        )
+        job_id = UUID(ready["acquisition"]["job_id"])
+        job, _ = Jobs(sessions).claim(job_id)
+        guard = executor.delegation(job)
+        charged_url = f"{origin}/robots.txt"
+        assert guard.allowance.reserve(charged_url, robots=True, new_page=False) > 0
+        if during == "recovery":
+            with sessions.begin() as session:
+                row = session.get(JobRow, job_id, with_for_update=True)
+                row.lease_expires_at = database_now(session) - timedelta(seconds=6)
+        if action == "cancel":
+            client.post(f"{AGENTS}/{created['id']}/cancel").raise_for_status()
+        else:
+            client.post(
+                f"{OPERATOR_API}/{capability}/revoke", headers=HEADERS
+            ).raise_for_status()
+        with pytest.raises(ValueError, match="scope is unavailable"):
+            guard.allowance.reserve(charged_url, robots=True, new_page=False)
+        if during == "recovery" and action == "revoke":
+            assert Dispatcher(sessions).recover_one()
+            assert (
+                executor.execute(job_id).error.code == "acquisition_authority_changed"
+            )
+        result = until(
+            client, runs, sessions, created, lambda value: value["phase"] == "terminal"
+        )
+        assert result["publication"] is None and not requests
+        with sessions() as session:
+            op = session.get(AcquisitionOperationRow, UUID(created["id"]))
+            assert op.publication is op.workspace_impact is None
+            assert op.requests == 1

@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from conftest import ROOT
 from sqlalchemy import select
+from test_agent_research import finish, launch, submission
 from test_commercial_evidence import dataset, evidence_bundle
 from test_company_workspaces import BASE, DRAFT
 from test_intelligence import (
@@ -26,6 +27,7 @@ from test_process_restart import child_environment, server
 from backend.application.execution import JobExecutor
 from backend.core.evidence import LocalEvidenceStore
 from backend.intelligence import market_collection
+from backend.intelligence.agent_runs import AgentRuns
 from backend.intelligence.contracts import ORIGINS, ImportDataset
 from backend.intelligence.store import Config, IntelligenceStore, Scope
 from backend.intelligence.market_models import MarketBatch
@@ -175,6 +177,15 @@ def test_company_marketing_mcp(sessions, pg_url, pg_schema, tmp_path, monkeypatc
                     json=dataset(row).model_dump(mode="json"),
                 )
                 assert stored.status_code == 200, stored.text
+        strict_store = IntelligenceStore(
+            sessions, Config(commercial_policies=((WORKSPACE, "dining-v1"),))
+        )
+        research = launch(http, submission(http))
+        assert (
+            finish(http, AgentRuns(strict_store), research)["current_findings"]
+            == "available"
+        )
+
         client_env = os.environ.copy()
         command = [python, "-m", "mcp_access.tests.company_client"]
         if os.name == "nt":
@@ -210,6 +221,7 @@ exit $LASTEXITCODE
                 "MCP_TEST_OTHER_SESSION": beta_session,
                 "MCP_TEST_STRICT_COMPANY": WORKSPACE,
                 "MCP_TEST_STRICT_SESSION": strict_session,
+                "MCP_TEST_STRICT_RESEARCH": research["id"],
             },
             capture_output=True,
             text=True,
