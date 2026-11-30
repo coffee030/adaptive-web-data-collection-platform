@@ -8,7 +8,7 @@ The enhanced Initial Report dated 29 November 2026 and original proposal supply 
 
 | Reusable capability | Workspace extension |
 | --- | --- |
-| PR26 immutable PR26 confirmation and replay | Bind a separate continuation preview to the member session, parent, mode, key and proposal. Preserve existing REST contracts. |
+| PR26 immutable confirmation and replay | Bind a separate continuation preview to the member session, parent, mode, key and proposal. Preserve existing REST contracts. |
 | Standard queued, collecting, analyzing and ready states | Read existing reports and reopen historical runs. Preserve existing source refresh and campaign workflows. |
 | Agent queued, planning, executing and terminal states | Use current-rights readback and claim-fenced cancellation. Project business activity. |
 | Company policy, evidence grants and agent authority | Use existing guards. Keep history to safe lifecycle metadata. Revalidate Hybrid source, capability and profile before disclosure. |
@@ -27,4 +27,3 @@ The enhanced Initial Report dated 29 November 2026 and original proposal supply 
 - **C3** integrates mode selection, evidence, comparison, activity and related runs in Campaign Advisor. Verify desktop, phone, keyboard and theme in Chromium.
 - **C4** exposes company-session lifecycle reads through REST and records the approval boundary.
 - **C5** verifies migration, regression and native application behavior, and reproduces and checks the review package.
-
