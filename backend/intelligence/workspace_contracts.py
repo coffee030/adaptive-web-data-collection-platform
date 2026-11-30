@@ -19,6 +19,7 @@ from .research_preparation_contracts import (
 )
 
 Mode = Literal["standard", "agent", "hybrid"]
+BoundedLimit = Annotated[int, Field(ge=1, le=20)]
 Availability = Literal[
     "pending", "available", "restricted", "unavailable", "check_required"
 ]

@@ -15,6 +15,7 @@ from .workspace import Workspace
 from .agent_models import AgentRunRow
 from .agent_runs import owned as agent_owned
 from .workspace_contracts import (
+    BoundedLimit,
     CreatorSelection,
     Cursor,
     EvidenceInspection,
@@ -49,7 +50,7 @@ Service = Annotated[Workspace, Depends(workspace)]
 @router.get("")
 def history(
     service: Service,
-    limit: Annotated[int, Query(ge=1, le=20)] = 12,
+    limit: Annotated[BoundedLimit, Query()] = 12,
     before_at: AwareDatetime | None = None,
     before_id: UUID | None = None,
     before_mode: Mode | None = None,
