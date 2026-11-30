@@ -10,7 +10,15 @@ from sqlalchemy import exists, func, select, text
 
 from backend.application.execution import DelegatedExecution
 from backend.application.inputs import WebEntry, check_entry
-from backend.application.jobs import TERMINAL, Job, Jobs, database_now, stage_job
+from backend.application.jobs import (
+    TERMINAL,
+    Job,
+    Jobs,
+    database_now,
+    delegated_input,
+    is_delegated_input,
+    stage_job,
+)
 from backend.core.contracts import ExtractionConfiguration, canonical_json
 from backend.core.inputs import InputError
 from backend.core.profiles import ProfileError, ProfileRepository
@@ -260,7 +268,12 @@ class HybridAcquisition:
         if not session.scalar(
             select(func.pg_try_advisory_xact_lock(DELEGATED_SLOT))
         ) or session.scalar(
-            select(exists().where(JobRow.delegated, JobRow.status.not_in(TERMINAL)))
+            select(
+                exists().where(
+                    AcquisitionOperationRow.job_id == JobRow.id,
+                    JobRow.status.not_in(TERMINAL),
+                )
+            )
         ):
             raise _denied("acquisition_capacity")
         choice = HybridConsent.model_validate(run.hybrid_consent)
@@ -355,13 +368,15 @@ class HybridAcquisition:
         payload = _fixed_entry(grant.capability.keyword).model_dump(mode="json")
         return (
             job is not None
-            and job.delegated
             and job.id == op.job_id
             and job.request_key == op.id
             and (job.source_id, job.profile_version_id, job.config_hash)
             == (grant.source_id, grant.profile_id, grant.profile_hash)
             and job.input_hash == digest(payload)
-            and (job.input_payload is None or job.input_payload == payload)
+            and (
+                job.input_payload == delegated_input(payload)
+                or (job.status in TERMINAL and job.input_payload is None)
+            )
         )
 
     def for_job(self, job: Job) -> DelegatedExecution:
@@ -567,7 +582,7 @@ class HybridAcquisition:
             job = session.get(JobRow, op.job_id, with_for_update=True)
             if (
                 job
-                and job.delegated
+                and is_delegated_input(job.input_payload)
                 and job.request_key == op.id
                 and job.status not in TERMINAL
             ):

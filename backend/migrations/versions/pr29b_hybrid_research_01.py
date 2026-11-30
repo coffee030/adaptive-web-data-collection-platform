@@ -23,10 +23,6 @@ def upgrade():
         "company_agent_runs",
         "mode IN ('agent','hybrid') AND (mode = 'hybrid' OR hybrid_consent IS NULL)",
     )
-    op.add_column(
-        "collection_jobs",
-        sa.Column("delegated", sa.Boolean(), nullable=False, server_default=sa.false()),
-    )
     op.create_table(
         "agent_acquisition_capabilities",
         sa.Column("id", sa.Uuid(), primary_key=True),
@@ -108,13 +104,12 @@ def downgrade():
         sa.text(
             "SELECT EXISTS (SELECT 1 FROM company_agent_runs WHERE mode = 'hybrid') OR "
             "EXISTS (SELECT 1 FROM agent_acquisition_capabilities) OR "
-            "EXISTS (SELECT 1 FROM collection_jobs WHERE delegated)"
+            "EXISTS (SELECT 1 FROM collection_jobs WHERE input_payload ->> '_delegated' = 'true')"
         )
     ):
         raise RuntimeError("Hybrid Research audit data prevents automatic downgrade")
     op.drop_table("agent_acquisition_operations")
     op.drop_table("agent_acquisition_capabilities")
-    op.drop_column("collection_jobs", "delegated")
     op.drop_constraint("agent_run_mode", "company_agent_runs", type_="check")
     op.drop_column("company_agent_runs", "hybrid_consent")
     op.drop_column("company_agent_runs", "mode")

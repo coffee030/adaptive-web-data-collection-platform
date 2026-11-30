@@ -8,7 +8,6 @@ from time import monotonic, sleep
 from uuid import UUID
 
 import pytest
-from celery.contrib.testing.worker import start_worker
 from fastapi.testclient import TestClient
 from hybrid_fixture import KEYWORD, OPERATOR, approved_profile, publisher
 from sqlalchemy import select
@@ -25,6 +24,8 @@ from test_agent_research import (
     workspace as workspace,
 )
 from test_confirmed_research import migrate
+from test_m3_broker import broker_url as broker_url, worker
+from test_process_restart import child_environment
 
 from backend.application.execution import JobExecutor
 from backend.application.jobs import Jobs, database_now
@@ -35,8 +36,6 @@ from backend.intelligence.hybrid_models import (
     AcquisitionOperationRow,
 )
 from backend.persistence.models import JobRow
-from backend.queue import tasks
-from backend.queue.celery_app import app
 from backend.queue.dispatcher import Dispatcher
 
 OPERATOR_API = "/api/v1/marketing/operator/agent-acquisition/capabilities"
@@ -102,10 +101,11 @@ def until(client, runs, sessions, created, predicate):
 
 
 @pytest.fixture
-def hybrid(workspace, sessions, tmp_path, monkeypatch):
+def hybrid(workspace, sessions, tmp_path, monkeypatch, broker_url):
     client, runs, scope = workspace
     monkeypatch.setenv("MARKETING_HYBRID_TEST_FIXTURES", "1")
     monkeypatch.setenv("MARKETING_OPERATOR_TOKEN", OPERATOR)
+    monkeypatch.setenv("CELERY_BROKER_URL", broker_url)
     evidence = LocalEvidenceStore(tmp_path / "captures")
     executor = JobExecutor(sessions, evidence, delegation=runs.hybrid.for_job)
     return client, runs, scope, evidence, executor
@@ -115,7 +115,9 @@ def hybrid(workspace, sessions, tmp_path, monkeypatch):
     "outcome",
     ["useful", "irrelevant", "request_cap", "revoke", "cancel", "unrelated_revision"],
 )
-def test_actual_static_hybrid_lifecycle(hybrid, sessions, monkeypatch, outcome):
+def test_actual_static_hybrid_lifecycle(
+    hybrid, sessions, pg_url, pg_schema, tmp_path, outcome
+):
     client, runs, scope, evidence, executor = hybrid
     with publisher(
         irrelevant=outcome == "irrelevant",
@@ -156,10 +158,8 @@ def test_actual_static_hybrid_lifecycle(hybrid, sessions, monkeypatch, outcome):
             return
 
         if outcome == "useful":
-            monkeypatch.setattr(tasks, "worker_executor", lambda: executor)
-            with start_worker(
-                app, pool="solo", perform_ping_check=False, shutdown_timeout=12
-            ):
+            env = child_environment(pg_url, pg_schema, evidence.root)
+            with worker(env, tmp_path / "hybrid-worker.log", name="hybrid-test"):
                 dispatcher = Dispatcher(sessions)
                 assert dispatcher.dispatch_one()
                 wait_until = monotonic() + 18
@@ -280,9 +280,7 @@ def test_actual_static_hybrid_lifecycle(hybrid, sessions, monkeypatch, outcome):
             if outcome == "revoke":
                 assert requests == []
         with sessions() as session:
-            assert (
-                len(session.scalars(select(JobRow).where(JobRow.delegated)).all()) == 1
-            )
+            assert len(session.scalars(select(JobRow)).all()) == 1
             assert len(session.scalars(select(AcquisitionOperationRow)).all()) == 1
 
 
@@ -301,7 +299,7 @@ def test_hybrid_local_only_and_precise_missing_scope(hybrid, sessions, complete)
             for gap in result["result"]["gaps"]
         )
     with sessions() as session:
-        assert session.scalars(select(JobRow).where(JobRow.delegated)).first() is None
+        assert session.scalars(select(JobRow)).first() is None
 
 
 def test_recovery_preserves_spent_transport_and_recovers_same_job(hybrid, sessions):

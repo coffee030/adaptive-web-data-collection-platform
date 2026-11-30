@@ -176,7 +176,6 @@ class JobRow(Base):
     request_key: Mapped[UUID | None]
     input_hash: Mapped[str] = mapped_column(sa.String(64))
     input_payload: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
-    delegated: Mapped[bool] = mapped_column(server_default=sa.false())
     status: Mapped[str] = mapped_column(sa.String(9), server_default="pending")
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now()

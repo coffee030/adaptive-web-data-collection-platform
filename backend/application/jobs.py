@@ -58,6 +58,7 @@ LEASE_DURATION = timedelta(seconds=90)
 WORKER_LEASE = timedelta(seconds=30)
 RENEWAL_SECONDS = 10
 MAX_ATTEMPTS = MAX_JOB_ATTEMPTS
+DELEGATED_INPUT = "_delegated"
 LOGGER = logging.getLogger(__name__)
 
 
@@ -128,7 +129,7 @@ def job_from_row(row: JobRow) -> Job:
         last_dispatched_at=row.last_dispatched_at,
         dispatch_attempts=row.dispatch_attempts,
         dispatch_error_code=row.dispatch_error_code,
-        delegated=row.delegated,
+        delegated=is_delegated_input(row.input_payload),
     )
 
 
@@ -150,15 +151,22 @@ def stage_job(
         profile_version_id=version_id,
         config_hash=config_hash,
         request_key=request_key,
-        delegated=delegated,
         input_hash=hashlib.sha256(canonical_json(data)).hexdigest(),
-        input_payload=data,
+        input_payload=delegated_input(data) if delegated else data,
         dispatch_due_at=database_now(session),
     )
     session.add(row)
     session.flush()
     Jobs._add_event(session, row, "JOB_CREATED")
     return row
+
+
+def delegated_input(entry: dict) -> dict:
+    return {**entry, DELEGATED_INPUT: True}
+
+
+def is_delegated_input(entry: dict | None) -> bool:
+    return bool(entry and entry.get(DELEGATED_INPUT) is True)
 
 
 class Jobs:
@@ -381,7 +389,11 @@ class Jobs:
             claim.execution_origin = (
                 "direct" if worker_instance_id is None else "worker"
             )
-            return job_from_row(row), row.input_payload
+            return job_from_row(row), {
+                key: value
+                for key, value in row.input_payload.items()
+                if key != DELEGATED_INPUT
+            }
 
     def renew(self, job_id: UUID, attempt: int) -> bool:
         with self.sessions.begin() as session:
