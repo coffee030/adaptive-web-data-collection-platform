@@ -737,8 +737,12 @@ def test_persisted_policy_cannot_downgrade_on_api_or_worker_restart(
             json={"username": "pilot-member", "password": "controlled-member-password"},
         )
         assert login.status_code == 200
-        assert restarted.get(path).json() == failed
-        assert restarted.post(runs, json=request).json() == failed
+        restricted = restarted.get(path).json()
+        assert restricted["id"] == failed["id"] and restricted["state"] == "failed"
+        assert restricted["findings"] == "restricted"
+        assert restricted["brief"] is restricted["last_review"] is None
+        assert "confirmed_criteria" not in restricted
+        assert restarted.post(runs, json=request).json() == restricted
         for response in (
             restarted.post(runs, json={**request, "request_key": str(uuid4())}),
             restarted.post(path + "/resume"),
@@ -783,7 +787,13 @@ def test_persisted_policy_cannot_downgrade_on_api_or_worker_restart(
         assign_policy(client, expected="dining-v1", policy="skincare-v1").status_code
         == 200
     )
-    assert client.get(path).json()["decision_policy"] == "dining-v1"
+    changed = client.get(path).json()
+    assert changed["findings"] == "restricted" and changed["brief"] is None
+    with sessions() as session:
+        assert (
+            owned(session, scope.workspace, original["id"]).decision_policy
+            == "dining-v1"
+        )
 
 
 @pytest.mark.parametrize("pg_engine", ["0035"], indirect=True)

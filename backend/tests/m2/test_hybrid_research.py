@@ -37,6 +37,7 @@ from backend.intelligence.hybrid_models import (
     AcquisitionOperationRow,
 )
 from backend.persistence.models import JobRow
+from backend.queue import tasks
 from backend.queue.dispatcher import Dispatcher
 
 OPERATOR_API = "/api/v1/marketing/operator/agent-acquisition/capabilities"
@@ -654,7 +655,8 @@ def test_publication_boundary_and_duplicate_delivery(
         )
         job_id = UUID(ready["acquisition"]["job_id"])
         assert executor.execute(job_id).status == "succeeded"
-        executor.execute(job_id)
+        monkeypatch.setattr(tasks, "worker_executor", lambda: executor)
+        tasks.execute_job.run(str(job_id))
         assert len(requests) == 3
         advance(runs, sessions, created["id"])
 
@@ -815,7 +817,8 @@ def test_two_companies_share_one_delegated_slot(hybrid, sessions):
         with sessions() as session:
             for run_id, company in ((first_id, "review"), (second_id, "other")):
                 op = session.get(AcquisitionOperationRow, run_id)
-                assert op.company_id == company
+                assert op.grant["company_id"] == company
+                assert session.get(AgentRunRow, run_id).company_id == company
                 assert len(op.publication["records"]) == 1
         print(
             f"Two synthetic company starts at concurrency 2, six loopback requests, elapsed {monotonic() - started:.3f}s"
