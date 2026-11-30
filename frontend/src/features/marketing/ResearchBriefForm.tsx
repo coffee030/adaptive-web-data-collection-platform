@@ -258,18 +258,27 @@ export function BriefForm({
             ? 'explicit' : 'legacy';
         }
       } else if (structured[key] != null) {
-        if (touched.has(key)) provenance[key] = 'explicit';
+        if (touched.has(key) || (parent && prior?.fields[key]?.origin === 'explicit')) provenance[key] = 'explicit';
         else if (initialCampaign && initialCampaign[key as keyof typeof initialCampaign] != null) provenance[key] = 'legacy';
         else if (initial?.alternative_platforms && key === 'alternative_platforms') provenance[key] = 'legacy';
         else provenance[key] = 'application_default';
       }
     }
+    const previousDecisions = parent && question.trim() === initialCampaign?.description
+      ? initial?.previous?.confirmed_criteria?.proposal.preparation.decisions : undefined;
+    const decisions: ResearchReviewDecisions = {
+      publication_age: touched.has('max_evidence_age_days') ? undefined : previousDecisions?.publication_age,
+      platforms: touched.has('platform') || touched.has('alternative_platforms') ? undefined : previousDecisions?.platforms,
+      deliverable: touched.has('deliverable') ? undefined : previousDecisions?.deliverable,
+      language: languageRemoved ? { language: null, require_language: false } :
+        touched.has('language') || touched.has('require_language') ? undefined : previousDecisions?.language,
+    };
     void session.preview({
       protocol: 'confirmed-v1',
       brief,
       campaign_id: destination === 'new' ? session.reservation : destination === 'standalone' ? null : destination,
       provenance,
-      decisions: languageRemoved ? { language: { language: null, require_language: false } } : {},
+      decisions,
     }, '', mode);
   }
   function useExample() {

@@ -159,6 +159,7 @@ export function useResearchPreparation(onOpen: (id: string, mode: ResearchMode) 
       }
       stage = 'submit';
       setProgress(stage);
+      if (parent && !frozen.followup?.review_token) throw new ApiError('invalid-response');
       const run = await (parent && frozen.followup?.review_token
         ? startWorkspaceFollowup(parent, mode, request, frozen.followup.review_token, frozen.acquisition, controller.signal)
         : mode === 'legacy' ? submitConfirmedResearch(request, controller.signal)

@@ -4,7 +4,7 @@ import json
 from hmac import compare_digest, digest
 
 from fastapi.encoders import jsonable_encoder
-from pydantic import ValidationError
+from pydantic import HttpUrl, TypeAdapter, ValidationError
 from sqlalchemy import String, cast, literal, select, tuple_, union_all
 
 from backend.application.jobs import database_now
@@ -17,6 +17,7 @@ from backend.persistence.models import JobRow
 from .agent_contracts import AgentStart
 from .agent_models import AgentRunRow
 from .agent_runs import AgentRuns, authority, confirmed, owned as agent_owned
+from .contracts import private_source_link
 from .hybrid_models import AcquisitionOperationRow
 from .research_contracts import BusinessBrief
 from .research_models import ResearchRunRow
@@ -84,6 +85,40 @@ PRIVATE_FIELDS = {
 }
 
 
+PUBLIC_LINK_FIELDS = {"url", "profile_url", "credit_url", "license_url"}
+PUBLIC_EVIDENCE_HOSTS = {
+    "api.tvmaze.com",
+    "tvmaze.com",
+    "www.tvmaze.com",
+    "www.inaturalist.org",
+    "inaturalist.org",
+    "help.inaturalist.org",
+    "wordpress.org",
+    "video.canadiancivil.com",
+    "commons.wikimedia.org",
+    "www.wikidata.org",
+    "creativecommons.org",
+}
+HTTP_URL = TypeAdapter(HttpUrl)
+
+
+def public_link(value):
+    if not value:
+        return None
+    try:
+        url = HTTP_URL.validate_python(value)
+    except ValidationError:
+        return None
+    if (
+        url.scheme == "https"
+        and url.host in PUBLIC_EVIDENCE_HOSTS
+        and url.port in (None, 443)
+        and not private_source_link(url)
+    ):
+        return str(url)
+    return None
+
+
 def minimize(value):
     if isinstance(value, dict):
         return {
@@ -94,6 +129,21 @@ def minimize(value):
     if isinstance(value, list):
         return [minimize(child) for child in value]
     return value
+
+
+def standard_projection(result):
+    data = minimize(jsonable_encoder(result))
+    for original, example in zip(
+        result["research"]["examples"], data["research"]["examples"], strict=True
+    ):
+        for key in PUBLIC_LINK_FIELDS:
+            if url := public_link(original.get(key)):
+                example[key] = url
+        # Published excerpts need a disclosable original and licence citation.
+        if "url" not in example or "license_url" not in example:
+            example.pop("excerpt", None)
+            example.pop("visual_evidence", None)
+    return data
 
 
 def summary(row) -> RunSummary:
@@ -320,9 +370,7 @@ class Workspace:
             )
             result.pop("criteria_version", None)
             result.pop("confirmed_criteria", None)
-            view.standard = StandardFindings.model_validate(
-                minimize(jsonable_encoder(result))
-            )
+            view.standard = StandardFindings.model_validate(standard_projection(result))
             view.run.findings = "available"
             view.actions.append("inspect")
             if snapshot is not None:

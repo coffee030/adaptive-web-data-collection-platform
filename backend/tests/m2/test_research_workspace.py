@@ -2,9 +2,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from uuid import uuid4
+from datetime import timedelta
+from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from test_agent_research import (
     AGENTS,
     COMPANY,
@@ -19,10 +20,15 @@ from test_agent_research import (
 from test_agent_research import workspace as workspace
 
 from test_commercial_evidence import DINING
+from test_company_research import advance
+
+from backend.application.jobs import database_now
 
 from backend.intelligence.agent_models import AgentRunRow
 from backend.intelligence.hybrid_models import AcquisitionOperationRow
 from backend.intelligence.research_models import ResearchRunRow
+from backend.intelligence.research_runs import ResearchRuns
+from backend.marketing.company_models import CompanySessionRow
 
 
 WORKSPACE = COMPANY + "/research-workspace"
@@ -259,3 +265,58 @@ def test_evidence_comparison_and_withdrawal_are_run_scoped(workspace, sessions):
     )
     preview, _ = followup(client, target)
     assert preview["changes"] is None
+
+
+def test_independent_catalog_update_requires_child_and_current_session(
+    workspace, sessions
+):
+    client, runs, scope = workspace
+    parent = launch(client)
+    finish(client, runs, parent)
+    target = path(parent["id"])
+    initial = client.get(target).json()
+    assert initial["agent"] is not None
+    seed(runs.store, scope, {"a": DINING, "b": DINING}, "complete")
+    restricted = client.get(target).json()
+    assert restricted["run"]["findings"] == "restricted"
+    assert restricted["catalog_revision"] is restricted["agent"] is None
+    _, body = followup(client, target, mode="agent")
+    response = client.post(target + "/followups/start", json=body)
+    assert response.status_code == 202, response.text
+    child = response.json()
+    finish(client, runs, child)
+    result = client.get(path(child["id"])).json()
+    assert result["agent"]["evidence"]["recommendation"]["full"]["status"] == "optimal"
+    assert result["catalog_revision"] != initial["catalog_revision"]
+    with sessions.begin() as session:
+        previous = session.get(AgentRunRow, UUID(parent["id"]))
+        assert previous.revision == initial["catalog_revision"]
+        session.execute(
+            update(CompanySessionRow)
+            .where(CompanySessionRow.digest == previous.session_reference)
+            .values(expires_at=database_now(session) - timedelta(seconds=1))
+        )
+    assert client.get(WORKSPACE).status_code == 401
+    assert client.get(path(child["id"])).status_code == 401
+
+
+def test_standard_report_and_corrupted_confirmed_receipts(workspace, sessions):
+    client, runs, _ = workspace
+    payload = submission(client)
+    payload.pop("mode")
+    response = client.post(LEGACY, json=payload)
+    response.raise_for_status()
+    run_id = UUID(response.json()["id"])
+    standard = ResearchRuns(runs.sessions, runs.store.config)
+    for _ in range(3):
+        advance(standard)
+    target = path(run_id, "standard")
+    view = client.get(target).json()
+    assert view["run"]["findings"] == "available", view
+    assert view["standard"]["product"] == payload["brief"]["product"]
+    with sessions.begin() as session:
+        row = session.get(ResearchRunRow, run_id)
+        row.brief = {**row.brief, "product": "Unverified replacement"}
+    view = client.get(target).json()
+    assert view["standard"] is view["brief"] is None
+    assert view["run"]["findings"] == "restricted"

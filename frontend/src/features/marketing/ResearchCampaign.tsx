@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { PageHeader, Panel } from '../../components/studio/Workspace';
 import { ApiError, apiGet } from '../../lib/api';
@@ -108,7 +108,13 @@ function ContinuationForm({ parent, onOpen, onBack, onHistory }: {
   onHistory: () => void;
 }) {
   const load = useCallback((signal: AbortSignal) => readWorkspace(parent.id, parent.mode, signal), [parent.id, parent.mode]);
-  const { result } = useResource(load);
+  const { result, retry } = useResource(load, 0, true);
+  useEffect(() => {
+    const check = () => { if (document.visibilityState === 'visible') retry(); };
+    window.addEventListener('focus', check);
+    const timer = window.setInterval(check, 60_000);
+    return () => { window.removeEventListener('focus', check); window.clearInterval(timer); };
+  }, [retry]);
   if (result.state === 'loading') return <p role="status" className="rc-message">Checking the parent research…</p>;
   if (result.state === 'error' || !result.data.actions.includes('continue')) return <Panel title="Continuation unavailable">
     <p role="alert">Open the parent and check its current research status.</p>
@@ -130,7 +136,7 @@ function ContinuationForm({ parent, onOpen, onBack, onHistory }: {
   return <>
     <button className="studio-secondary" onClick={onBack}>Back to parent research</button>
     {!brief && <p className="rc-message">The earlier brief is restricted. Supply a current brief for this continuation.</p>}
-    <BriefForm initial={seed} initialDestination={campaign_id ?? 'standalone'} parent={parent} query="" onOpen={onOpen} onHistory={onHistory} />
+    <BriefForm key={brief ? 'authorised' : 'restricted'} initial={seed} initialDestination={campaign_id ?? 'standalone'} parent={parent} query="" onOpen={onOpen} onHistory={onHistory} />
   </>;
 }
 
@@ -187,6 +193,7 @@ export function ResearchCampaign() {
               <button aria-current={selected === run.id ? 'page' : undefined} onClick={() => open(run)}>
                 <strong>{modeLabel[run.mode]}{run.parent ? ' · Continuation' : ''}</strong>
                 <span>{lifecycleLabel(run)} · {date(run.created_at)} · {run.id.slice(0, 8)}</span>
+                {run.findings === 'check_required' && <span>Open to check current findings</span>}
               </button>
             </li>)}</ul>
             <div className="rc-history-pages">
