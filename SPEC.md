@@ -1,77 +1,45 @@
-# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v2`)
+# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v2.1`)
 
 ## Problem Statement
-1. **Collection operators** struggle to maintain repeatable web scraping across changing sites: ad-hoc scripts lose extraction provenance, break silently on layout changes, fail to handle rate limits or worker crashes, and lack observability.
-2. **Hong Kong campaign planners / advertisers** cannot turn raw scraped web content into defensible creator sponsorship decisions: public posts lack structured AI insights (audience fit, Cantonese tone, topic relevance, risks) and are easily mixed up with unverified commercial pricing or incompatible metrics.
-3. **External AI agents** have no safe, company-scoped interface to discover creators, inspect AI-analyzed insights, or trigger governed data collection.
+1. **Paying advertisers (Hong Kong SMBs & brands)** do not want to enter URLs, CSS selectors, or manage scrapers. They want a Google Trends–style starting point: pick a sector, enter a product/keyword, set a budget and goal, and receive a clear, defensible marketing decision report telling them **which KOLs to pick and why, which social media platform to advertise on, how to split budget, expected clicks/conversions/ROAS/ROI, and how long it takes to break even (Payback Period)**.
+2. **Collection operators & FYP evaluators** still require a real, observable, scalable scraping core underneath: `Scrapling` extraction, replicated Celery workers (1/2/4 scaling), SHA-256 raw capture provenance, validation/quarantine, and authorised proxy failover—completely hidden from ordinary advertisers.
+3. **External AI agents** need scoped MCP tools to run the exact same advertiser intelligence workflow or inspect Collection Core provenance without direct database access.
 
 ## Solution
-A clean, two-workspace local-first web platform running via **Docker Compose** (Windows 11 / WSL 2, 8 GB RAM target) plus a **first-class MCP Server**:
-- **Collection Core (Engineer Workspace):** Visual source setup & selector preview, versioned extraction profiles, Redis + Celery replicated workers using `Scrapling`, raw HTML/response capture storage with SHA-256 provenance, validation & quarantine with explicit error reasons, authorised proxy health/failover, worker crash recovery, and CSV/JSON/REST export.
-- **AI Analysis Layer (Enrichment Pipeline):** Provider-agnostic LLM pipeline (defaulting to free-tier Gemini API via `.env`, swappable to OpenAI/OpenRouter) that turns accepted scraped content (`Track A`) into structured, citation-linked `ai_insights` (topic tags, Cantonese/HK audience fit, content summary, brand suitability, flags) without ever touching financial math.
-- **Harbourline (Advertiser Workspace):** Intuitive SaaS interface where a company planner submits a natural-language campaign brief, confirms parsed criteria, explores real scraped + AI-analyzed creator insights, triggers at most one governed Hybrid Collection Core job when a discovery gap exists, imports/reviews authorised commercial evidence (`Track B`: audience, performance, firm quotes), runs a deterministic DP budget optimizer + ROAS/ROI scenario calculator, and exports reproducible campaign reports.
-- **MCP Server:** Exposes company-scoped tools over stdio/HTTP so external AI agents (Claude Desktop, Cursor, OpenCode, etc.) can search creators, inspect AI insights & raw provenance, compare candidates, and trigger or monitor authorised research/collection runs.
+A clean, two-role local-first platform running via **Docker Compose** (Windows 11 / WSL 2, 8 GB RAM target) + **MCP 2.x Server**:
 
-## User Stories
+### 1. Harbourline (Advertiser Workspace — Zero Technical Jargon)
+- **Google Trends–Style Search Entry:** Sector selector (`Dining`, `Skincare`, `Tech`, `Fashion`, `Fitness`, `Travel`), Product/Keyword input, Budget (HK$), Campaign Goal (`Brand Awareness`, `Conversions`, `Store Visits`), and Market/Language (`Hong Kong · Cantonese / English`). Zero URLs or scraper controls ever shown.
+- **Automatic Background Live Scraping (5–12s + Short-Term Cache):** Submitting a search automatically triggers a governed Collection Core Celery job using `Scrapling` to scrape **real YouTube public search results** (channels, video titles, view counts, publish recency, URLs) + **real public Hong Kong editorial/news RSS/HTML feeds** for that keyword, showing a clean 4-step business progress bar (`1. Discovering KOLs -> 2. Collecting Public Data -> 3. AI Insight Analysis -> 4. Computing Budget & Payback`). Identical queries within the cache window return instantaneously.
+- **Comprehensive Paid-Grade Decision Report:**
+  1. **Executive KPI Strip:** Top recommended platform, optimal spend (HK$), expected impressions/clicks/conversions, projected ROAS & Contribution ROI, and **Estimated Payback Period (Days / Weeks to Break Even)**.
+  2. **Sector Trend & Topic Heat:** Recent publication momentum, recurring Cantonese/HK themes, and winning content angles derived from the scraped cohort.
+  3. **Platform Strategy Matrix (YouTube vs Instagram vs Threads/Xiaohongshu):** Comparative CPM, CTR, conversion efficiency, and suitability score tailored to sector, goal, and budget.
+  4. **Top KOL Recommendations:** Real scraped observations (`Observed · Track A`), AI rationale (`AI Insight`: why pick, suggested content format/hook, brand-safety/risk flags — or honest `AI Unconfigured` banner when `LLM_API_KEY` is not set in `.env`), and transparent pricing:
+     - **Dual-Track Pricing:** KOLs with authorised partner quotes display `Verified Firm Quote (Track B)`. Newly scraped KOLs without a firm quote automatically receive a transparent HK market CPM estimate badged `Market Estimate` so every keyword immediately produces a full budget, ROI, and payback plan—and advertisers can click **"Enter Actual Quote"** on any KOL card to upgrade it into Track B.
+  5. **Deterministic Full & Test Budget Plans:** Pure Python 0/1 Knapsack DP optimizer (zero LLM math) cleanly distinguishing `Verified Track B` vs `Market Estimate` allocations.
+  6. **Sensitivity Scenarios (Conservative / Base / Optimistic) & Payback Curve:** Interactive sliders for CTR, CVR, Value/Conversion, and Margin recalculating clicks, conversions, revenue, ROAS, Contribution ROI, and **Payback Days** deterministically.
+  7. **Phased Launch Timeline (Weeks 1–4: Test -> Measure -> Scale)** & **1-Click Executive Proposal Export** (clean printable HTML + reproducible JSON) with a subtle **Evidence Provenance ID** footer for supervisor auditability.
 
-### Collection Core (Operator & Admin)
-1. As a collection operator, I want to log in with role-based access separate from marketing company accounts, so that operational controls stay isolated (`FR01`).
-2. As a collection operator, I want to register an approved source, preview a live page, configure CSS/Scrapling selectors and pagination visually, and inspect sample output before saving, so that I can set up sources without writing Python (`FR02`, `NFR05`).
-3. As a collection operator, I want every saved profile to be versioned with an immutable `config_hash`, so that historical jobs always retain the exact rules used (`FR03`).
-4. As a collection operator, I want to start, schedule, pause, resume, and cancel collection jobs with durable state that survives restarts, so that I have reliable execution control (`FR04`).
-5. As a collection operator, I want workers to discover pages within configured origin, depth, and page limits using `Scrapling` (static HTTP and bounded JS rendering when enabled), so that crawls stay bounded and accurate (`FR05`, `FR06`).
-6. As a collection operator, I want shared per-origin rate limits, robots.txt handling, timeouts, and exponential backoff on 429/5xx errors, so that concurrent workers do not hammer target origins (`FR07`).
-7. As an administrator, I want to register authorised proxy endpoints, view their health and latency, and automatically fail over when an active proxy becomes unavailable, so that collection stays resilient (`FR08`).
-8. As a collection operator, I want extracted fields validated and normalised into consistent types, duplicates handled cleanly, and invalid items sent to Quarantine with exact field-level error reasons, so that downstream data stays trustworthy (`FR09`, `FR10`, `NFR02`, `NFR03`).
-9. As an administrator, I want to scale Celery workers (1, 2, and 4 replicas) on a shared Redis queue and measure throughput speedup, so that collection scales horizontally (`FR11`, `NFR01`).
-10. As a collection operator, I want a live monitoring view showing worker heartbeats, queue depth, job progress, retries, latency, and quarantine counts within 3 seconds of state commit, so that I can supervise runs in real time (`FR12`, `NFR06`).
-11. As an administrator, I want a crashed worker's lease to expire and its eligible job to be reassigned without losing completed records or accepting stale worker commits, so that failures never corrupt output (`FR13`, `NFR04`).
-12. As a collection operator, I want to search accepted records, export CSV/JSON or query via REST, and trace any record to its original URL, capture timestamp, profile version, worker attempt, and SHA-256 raw capture bytes, so that every value is auditable (`FR14`, `FR15`).
+### 2. Collection Core (Operator / Admin Workspace — Technical Grading Engine)
+- Hidden from advertiser accounts (`403` enforced). Accessible to `operator` / `admin` accounts.
+- Retains full Slice 1–3 engineering capabilities: approved sources & profile versioning, live Scrapling preview, replicated Celery workers (`NFR01` 1/2/4 scaling), raw HTML capture storage with SHA-256 provenance (`FR15`), Quarantine with field-level errors (`FR10`), authorised Proxy A/B health & failover (`FR08`), CSV/JSON export, and `benchmark_site` controlled NFR fixture.
 
-### AI Analysis Layer
-13. As a campaign planner, I want newly accepted scraped publications to be automatically analyzed by an LLM into structured insights (topics, HK/Cantonese relevance, creator style, summary, risks) linked to the original capture, so that raw scraped text becomes actionable marketing intelligence.
-14. As an administrator, I want the AI provider, model, and API key configurable via `.env` (defaulting to free-tier Gemini API, swappable to OpenAI-compatible endpoints), so that the team has zero vendor lock-in and $0 demo cost.
+### 3. First-Class MCP Server (`backend/mcp_server/server.py`)
+- Strict HTTP-only client (zero direct DB imports, enforced by AST guardrail test).
+- Exposes `harbourline_analyze_campaign` (end-to-end Google Trends–style search + decision report) alongside existing Harbourline and Collection Core scoped tools.
 
-### Harbourline (Campaign Planner & Partner Intake)
-15. As a campaign planner, I want a clean, jargon-free Marketing workspace isolated to my `company_id`, so that I can plan campaigns without touching scraping selectors or workers (`MKT-01`, `NFR08`).
-16. As a campaign planner, I want to enter a natural-language campaign brief (product, objective, HK market, audience, language, platform, deliverable, date window, budget) and confirm the parsed constraints before execution, so that research reflects my exact intent (`MKT-02`).
-17. As a campaign planner, I want to run Standard, Local Agent, or Hybrid Research, where Hybrid can ask my explicit consent to trigger at most one bounded Collection Core job to fill a discovery gap, so that fresh leads can be gathered safely (`MKT-03`).
-18. As a campaign planner, I want to search, filter, sort, and compare creators with clearly separated `Observed (Track A)`, `AI Insight`, and `Commercial (Track B)` badges, with missing values shown explicitly as `—`, so that I never confuse scraped leads or AI inferences with verified quotes (`MKT-04`, `MKT-05`, `MKT-06`, `NFR11`).
-19. As a designated evidence operator, I want to import or withdraw authorised Track B commercial datasets (audience demographics, comparable performance, firm quotes with expiry dates) via JSON/CSV intake, so that paid allocations rely strictly on valid commercial evidence (`MKT-08`, `NFR09`).
-20. As a campaign planner, I want a deterministic DP budget optimizer (Full & Test budget plans) and reproducible ROAS/ROI scenario calculator that excludes ineligible/unpriced creators while keeping them as research leads, so that spend recommendations are mathematically defensible (`MKT-07`, `MKT-08`, `MKT-09`).
-21. As a campaign planner, I want all campaigns, briefs, shortlists, research runs, and actual performance periods persisted under my company account and exportable as structured reports, so that I can reopen and audit past decisions (`MKT-10`, `MKT-11`, `MKT-12`).
-
-### External Agents (MCP)
-22. As an authorised external AI agent (via MCP), I want scoped tools to search creators, read AI insights with capture provenance, compare candidates, inspect campaign plans/evidence gaps, and trigger/monitor authorised research or collection jobs, so that external agents can operate the platform safely (`MKT-11`).
-
-## Implementation Decisions
-- **Monorepo Layout (`v2`):**
-  - `backend/` — FastAPI app, SQLAlchemy 2.x models, Alembic migrations, Celery worker + dispatcher, `Scrapling` extraction engine, AI analysis pipeline, deterministic DP optimizer, MCP server (`mcp_server/`).
-  - `frontend/` — React + TypeScript + Vite + Tailwind CSS + `shadcn/ui` (clean top-level switcher between **Harbourline** and **Collection Core**).
-  - `benchmark_site/` — Lightweight local controlled website container used strictly for repeatable NFR01 (1/2/4 worker scaling), NFR02 (95% precision/recall ground truth), FR07 (rate limits/robots/429), and FR08 (proxy failover) verification.
-  - `compose.yaml` — PostgreSQL 16, Redis 7, FastAPI API, Celery Worker (scalable via `--scale worker=N`), Nginx/React Frontend, 2 lightweight HTTP proxy containers (`proxy-a`, `proxy-b`) for FR08 failover demo, and `benchmark_site`.
-- **Real Data Sources (Track A):**
-  - Real public HK / Cantonese creator & dining/skincare sources (e.g., public YouTube channel RSS/metadata feeds + real public HK editorial/blog listings verified live during Slice 2) scraped via `Scrapling`, plus `benchmark_site` clearly labeled as the NFR evaluation target.
-- **Database Integrity (PostgreSQL):**
-  - Enforce `company_id` isolation via composite foreign keys.
-  - Enforce provenance via composite foreign key `(job_id, raw_evidence_id)` on both `accepted_records` and `quarantined_records`.
-  - Keep `ai_insights` in its own table referencing `accepted_records.id` and `model_version`, strictly separate from `commercial_evidence` (`Track B`).
-  - Use explicit state machines for `collection_jobs` (`queued -> running -> completed | partial | failed | paused | cancelled`) with lease expiry (`lease_expires_at`) and `execution_attempt` fencing to reject stale worker commits.
-- **LLM Provider Abstraction:**
-  - Single adapter interface configured by `LLM_PROVIDER` (`gemini` default, or `openai_compatible`), `LLM_API_KEY`, and `LLM_MODEL` in `.env`, returning validated Pydantic schemas. When no API key is configured, return explicit `ai_status = "unconfigured"` rather than faking AI output.
-- **Zero-Cost Public Access (Optional):**
-  - Local Docker Compose is primary (`NFR07`). Optional free Cloudflare Tunnel (`cloudflared`) documented for ad-hoc public URL sharing.
-
-## Testing Decisions
-- **Testing Philosophy (Poteto + Matt Pocock TDD):**
-  - Test external observable behavior at the highest realistic seam (FastAPI HTTP endpoints against real PostgreSQL/Redis, real Celery task execution, real `Scrapling` extraction, real MCP tool calls, and real Chromium Playwright journeys). Never rely on mocked-away internals to claim a feature works.
-- **Static Guardrails:**
-  - `ruff check` + `pyright` on `backend/`, `tsc --noEmit` + `eslint` on `frontend/`, Alembic upgrade/downgrade check.
-- **Empirical Verification Per Slice:**
-  - Every slice in `FEATURE_MAP.md` must pass automated tests + an independent Reviewer Subagent audit + live Browser Subagent verification before being marked done.
+## Implementation Plan (v2.1 Upgrade on Top of Existing Slices 1–5)
+- **Upgrade A (Backend Live Keyword Scraper + Decision Engine):**
+  - `backend/app/core/live_discovery.py`: Real `Scrapling` scraper for public YouTube search pages (`ytInitialData` JSON inside public HTML — zero API key, zero login) + real public HK RSS/editorial feeds (e.g. HK01 / Google News HK RSS), storing real `RawEvidence` (HTML + SHA-256) and `AcceptedRecord` rows linked to a real `CollectionJob`.
+  - `backend/app/harbourline/advisor.py`: Full deterministic Decision Report builder (Executive KPIs, Sector Trend Heat, Platform Strategy Matrix, Dual-Track KOL ranking + HK CPM Market Estimate + Track B override, DP Full/Test allocation, Conservative/Base/Optimistic Sensitivity + Payback Period days/weeks, Week 1–4 Phased Timeline, and printable HTML/JSON export).
+  - New Harbourline endpoints: `POST /api/harbourline/analyze` (triggers/caches real scrape + builds full report), `GET /api/harbourline/analyze/{run_id}` (polls progress / fetches report), `POST /api/harbourline/analyze/{run_id}/quote` (upgrades a KOL from Market Estimate to Track B Firm Quote and recomputes), `GET /api/harbourline/analyze/{run_id}/export?format=html|json`.
+- **Upgrade B (Harbourline Advertiser UI Redesign):**
+  - Replace the admin-like Harbourline tabs with the **Google Trends–style Search Hero** + **4-Step Live Progress Bar** + **Full Executive Decision Report Dashboard** (KPI strip, Platform Matrix, KOL Recommendation Cards with 1-click Quote Upgrade, Sensitivity & Payback Calculator, Week 1–4 Timeline, Printable Report Export, and subtle Evidence Provenance ID footer).
+- **Upgrade C (MCP + Tests + Live Docker E2E Verification):**
+  - Add `harbourline_analyze_campaign` MCP tool, comprehensive pytest coverage (including real YouTube HTML parser & payback math tests), independent Code Reviewer audit, and live Chromium E2E verification on `http://localhost:3000`.
 
 ## Out of Scope
-- Direct ad purchasing / live payment execution on YouTube, Instagram, or ad networks.
-- Paid cloud hosting or paid third-party proxy subscriptions ($0 budget).
-- Legacy code migration from `main` or `codex/*` branches.
-- Bypassing private logins, paywalls, or CAPTCHAs on external platforms.
+- Direct ad purchasing / live payment execution on social platforms.
+- Bypassing logins, paywalls, or CAPTCHAs.
+- Fake/heuristic text pretending to be LLM AI output when `LLM_API_KEY` is unconfigured.
