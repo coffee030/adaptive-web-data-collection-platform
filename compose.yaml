@@ -25,6 +25,17 @@ services:
       timeout: 3s
       retries: 15
 
+  benchmark_site:
+    build:
+      context: ./benchmark_site
+    ports:
+      - "8090:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build:
       context: ./backend
@@ -34,9 +45,12 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://platform:platform_dev_pass@postgres:5432/platform}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CAPTURE_DIR: /data/captures
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
     ports:
       - "8000:8000"
+    volumes:
+      - capture_data:/data/captures
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,6 +73,9 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://platform:platform_dev_pass@postgres:5432/platform}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CAPTURE_DIR: /data/captures
+    volumes:
+      - capture_data:/data/captures
     depends_on:
       api:
         condition: service_healthy
@@ -75,3 +92,4 @@ services:
 
 volumes:
   postgres_data:
+  capture_data:

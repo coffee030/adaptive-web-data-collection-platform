@@ -5,7 +5,19 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config import settings
 from app.db import Base
-from app.models import Company, CompanyCampaign, SessionToken, User, WorkerHeartbeat  # noqa: F401
+from app.models import (  # noqa: F401
+    AcceptedRecord,
+    CollectionJob,
+    Company,
+    CompanyCampaign,
+    ProfileVersion,
+    QuarantinedRecord,
+    RawEvidence,
+    SessionToken,
+    Source,
+    User,
+    WorkerHeartbeat,
+)
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)

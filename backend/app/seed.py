@@ -2,8 +2,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.scraper import compute_config_hash
 from app.db import SessionLocal
-from app.models import Company, CompanyCampaign, User, UserRole
+from app.models import Company, CompanyCampaign, ProfileVersion, Source, User, UserRole
 from app.security import hash_password
 
 DEMO_COMPANIES = [
@@ -83,6 +84,42 @@ def seed_demo_data(db: Session) -> None:
                     status="draft",
                 )
             )
+
+    benchmark_name = "HK Creator Benchmark Publisher (Controlled Fixture)"
+    if db.scalar(select(Source).where(Source.name == benchmark_name)) is None:
+        benchmark_source = Source(
+            name=benchmark_name,
+            base_url="http://benchmark_site:8090",
+            approval_status="approved",
+            is_fixture=True,
+            rate_limit_ms=150,
+        )
+        db.add(benchmark_source)
+        db.flush()
+        benchmark_cfg = {
+            "start_url": "http://benchmark_site:8090/creators?page=1",
+            "item_selector": "article.post-card",
+            "fields": {
+                "title": "h2.title",
+                "creator": "span.creator",
+                "views": "span.views",
+                "published_at": "time.published-at",
+                "url": "a.post-url::attr(href)",
+                "summary": "p.summary",
+            },
+            "next_page_selector": "a.next-page",
+            "max_pages": 3,
+        }
+        db.add(
+            ProfileVersion(
+                source_id=benchmark_source.id,
+                version=1,
+                config_hash=compute_config_hash(benchmark_cfg),
+                configuration=benchmark_cfg,
+                is_active=True,
+            )
+        )
+
     db.commit()
 
 

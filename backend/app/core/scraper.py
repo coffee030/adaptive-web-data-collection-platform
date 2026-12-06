@@ -1,0 +1,515 @@
+import hashlib
+import ipaddress
+import json
+import socket
+import time
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
+
+import httpx
+from scrapling.parser import Selector
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.models import (
+    AcceptedRecord,
+    CollectionJob,
+    JobStatus,
+    ProfileVersion,
+    QuarantinedRecord,
+    RawEvidence,
+    Source,
+    utcnow,
+)
+
+ALLOWED_FIXTURE_HOSTS = {"benchmark_site", "test-pub.local"}
+MAX_REDIRECT_HOPS = 5
+
+
+def compute_config_hash(configuration: dict[str, Any]) -> str:
+    canonical = json.dumps(configuration, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_target_url(url: str, *, allow_fixture: bool = False) -> None:
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme: '{parsed.scheme}'")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("URL host is required")
+    if allow_fixture and host in ALLOWED_FIXTURE_HOSTS:
+        return
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        raise ValueError(f"Blocked internal/loopback host: '{host}'")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise ValueError(f"Blocked private/reserved IP address: '{host}'")
+    except ValueError as exc:
+        if "Blocked" in str(exc):
+            raise
+        try:
+            for info in socket.getaddrinfo(host, parsed.port or 80, type=socket.SOCK_STREAM):
+                resolved = ipaddress.ip_address(info[4][0])
+                if (
+                    resolved.is_private
+                    or resolved.is_loopback
+                    or resolved.is_link_local
+                    or resolved.is_reserved
+                ):
+                    raise ValueError(f"Blocked host resolving to internal IP: '{host}'")
+        except socket.gaierror:
+            pass
+
+
+def canonicalize_url(raw_url: str, page_url: str) -> str:
+    absolute = urljoin(page_url, raw_url.strip())
+    parsed = urlparse(absolute)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"Non-HTTP URL rejected: '{absolute}'")
+    path = parsed.path.rstrip("/") or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}{query}"
+
+
+def same_origin(url_a: str, url_b: str) -> bool:
+    a, b = urlparse(url_a), urlparse(url_b)
+    return a.scheme.lower() == b.scheme.lower() and a.netloc.lower() == b.netloc.lower()
+
+
+def fetch_with_validated_redirects(
+    client: httpx.Client,
+    target_url: str,
+    allowed_base_url: str,
+    *,
+    allow_fixture: bool = False,
+) -> httpx.Response:
+    current = target_url
+    for _ in range(MAX_REDIRECT_HOPS + 1):
+        validate_target_url(current, allow_fixture=allow_fixture)
+        if not same_origin(current, allowed_base_url):
+            raise ValueError(f"Blocked cross-origin request to {current}")
+        response = client.get(current, follow_redirects=False)
+        if response.is_redirect and "location" in response.headers:
+            next_location = urljoin(str(response.url), response.headers["location"])
+            validate_target_url(next_location, allow_fixture=allow_fixture)
+            if not same_origin(next_location, allowed_base_url):
+                raise ValueError(f"Blocked cross-origin redirect to {next_location}")
+            current = next_location
+            continue
+        return response
+    raise ValueError(f"Too many redirects fetching {target_url}")
+
+
+def load_robots_parser(
+    client: httpx.Client, base_url: str, *, allow_fixture: bool = False
+) -> RobotFileParser | None:
+    parsed = urlparse(base_url)
+    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+    try:
+        res = fetch_with_validated_redirects(
+            client, robots_url, base_url, allow_fixture=allow_fixture
+        )
+        if res.status_code != 200:
+            return None
+        rp = RobotFileParser()
+        rp.parse(res.text.splitlines())
+        return rp
+    except Exception:
+        return None
+
+
+def css_first_match(node: Any, selector_str: str) -> Any | None:
+    matches = node.css(selector_str)
+    return matches[0] if matches else None
+
+
+def extract_field(node: Any, selector_spec: str) -> str:
+    spec = selector_spec.strip()
+    if not spec:
+        return ""
+    if "::attr(" in spec and spec.endswith(")"):
+        css_part, attr_part = spec.split("::attr(", 1)
+        attr_name = attr_part[:-1].strip()
+        el = css_first_match(node, css_part.strip()) if css_part.strip() else node
+        if el is None:
+            return ""
+        val = el.attrib.get(attr_name, "")
+        return str(val).strip()
+    el = css_first_match(node, spec)
+    if el is None:
+        return ""
+    text = el.text if hasattr(el, "text") and el.text is not None else el.get_all_text()
+    return str(text).strip()
+
+
+def validate_and_normalize(
+    raw_item: dict[str, str], page_url: str
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    problems: list[dict[str, str]] = []
+
+    title = raw_item.get("title", "").strip()
+    if not title:
+        problems.append({"field": "title", "reason": "Required field is empty"})
+
+    raw_url = raw_item.get("url", "").strip()
+    normalized_url = ""
+    if not raw_url:
+        problems.append({"field": "url", "reason": "Required URL is missing"})
+    else:
+        try:
+            normalized_url = canonicalize_url(raw_url, page_url)
+        except ValueError as exc:
+            problems.append({"field": "url", "reason": str(exc)})
+
+    views_val: int | None = None
+    raw_views = raw_item.get("views", "").replace(",", "").strip()
+    if raw_views:
+        if raw_views.isdigit():
+            views_val = int(raw_views)
+        else:
+            problems.append({"field": "views", "reason": f"Expected integer, got '{raw_views}'"})
+
+    published_val = raw_item.get("published_at", "").strip()
+    if published_val:
+        try:
+            date.fromisoformat(published_val)
+        except ValueError:
+            problems.append(
+                {
+                    "field": "published_at",
+                    "reason": f"Expected valid YYYY-MM-DD date, got '{published_val}'",
+                }
+            )
+
+    if problems:
+        return None, problems
+
+    return {
+        "title": title,
+        "creator": raw_item.get("creator", "").strip() or None,
+        "views": views_val,
+        "published_at": published_val or None,
+        "url": normalized_url,
+        "summary": raw_item.get("summary", "").strip() or None,
+    }, []
+
+
+def parse_html_items(
+    html: str, page_url: str, config: dict[str, Any]
+) -> tuple[list[dict[str, Any]], str | None]:
+    selector = Selector(html)
+    item_selector = config.get("item_selector", "").strip()
+    fields: dict[str, str] = config.get("fields", {})
+    nodes = selector.css(item_selector) if item_selector else []
+
+    extracted: list[dict[str, Any]] = []
+    for node in nodes:
+        raw_item = {field: extract_field(node, spec) for field, spec in fields.items()}
+        normalized, problems = validate_and_normalize(raw_item, page_url)
+        extracted.append(
+            {
+                "raw": raw_item,
+                "normalized": normalized,
+                "problems": problems,
+                "valid": normalized is not None,
+            }
+        )
+
+    next_url: str | None = None
+    next_selector = str(config.get("next_page_selector", "")).strip()
+    if next_selector:
+        next_el = css_first_match(selector, next_selector)
+        if next_el is not None:
+            href = next_el.attrib.get("href", "")
+            if href:
+                try:
+                    next_url = canonicalize_url(str(href), page_url)
+                except ValueError:
+                    next_url = None
+
+    return extracted, next_url
+
+
+def preview_profile(
+    base_url: str,
+    configuration: dict[str, Any],
+    *,
+    allow_fixture: bool = False,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    start_url = str(configuration.get("start_url") or base_url).strip()
+    validate_target_url(base_url, allow_fixture=allow_fixture)
+    validate_target_url(start_url, allow_fixture=allow_fixture)
+    if not same_origin(start_url, base_url):
+        raise ValueError("start_url must match approved source origin")
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(follow_redirects=False, timeout=15.0)
+    try:
+        rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
+        if rp is not None and not rp.can_fetch("*", start_url):
+            raise ValueError(f"Blocked by robots.txt: {start_url}")
+        response = fetch_with_validated_redirects(
+            client, start_url, base_url, allow_fixture=allow_fixture
+        )
+        response.raise_for_status()
+        html = response.text
+        final_url = str(response.url)
+        content_bytes = response.content
+        status_code = response.status_code
+    finally:
+        if owns_client:
+            client.close()
+
+    items, next_url = parse_html_items(html, final_url, configuration)
+    valid_count = sum(1 for item in items if item["valid"])
+    return {
+        "url": final_url,
+        "http_status": status_code,
+        "byte_size": len(content_bytes),
+        "content_hash": hashlib.sha256(content_bytes).hexdigest(),
+        "next_page_url": next_url,
+        "total_items": len(items),
+        "valid_count": valid_count,
+        "invalid_count": len(items) - valid_count,
+        "sample_items": items[:10],
+    }
+
+
+def save_capture_bytes(job_id: str, evidence_id: str, content: bytes) -> str:
+    base_dir = Path(settings.capture_dir) / job_id
+    base_dir.mkdir(parents=True, exist_ok=True)
+    target = base_dir / f"{evidence_id}.html"
+    target.write_bytes(content)
+    return str(target)
+
+
+def _claim_job_atomically(
+    db: Session, job_id: str, worker_id: str
+) -> tuple[CollectionJob, int] | None:
+    job = db.get(CollectionJob, job_id)
+    if job is None:
+        raise ValueError(f"Collection job not found: {job_id}")
+
+    now = utcnow()
+    if job.status in {
+        JobStatus.CANCELLED.value,
+        JobStatus.PAUSED.value,
+        JobStatus.COMPLETED.value,
+        JobStatus.PARTIAL.value,
+        JobStatus.FAILED.value,
+    }:
+        return None
+
+    if job.status == JobStatus.RUNNING.value and job.lease_expires_at is not None:
+        lease = job.lease_expires_at
+        if lease.tzinfo is None:
+            lease = lease.replace(tzinfo=UTC)
+        if lease > now:
+            return None
+
+    expected_attempt = job.execution_attempt
+    new_attempt = expected_attempt + 1
+    res = db.execute(
+        update(CollectionJob)
+        .where(
+            CollectionJob.id == job_id,
+            CollectionJob.execution_attempt == expected_attempt,
+            CollectionJob.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
+        )
+        .values(
+            execution_attempt=new_attempt,
+            worker_instance_id=worker_id,
+            status=JobStatus.RUNNING.value,
+            lease_expires_at=now + timedelta(minutes=5),
+            error_message=None,
+            updated_at=now,
+        )
+    )
+    db.commit()
+    if res.rowcount != 1:
+        return None
+
+    db.refresh(job)
+    return job, new_attempt
+
+
+def _is_attempt_still_owner(db: Session, job_id: str, attempt: int) -> bool:
+    row = db.execute(
+        select(CollectionJob.execution_attempt, CollectionJob.status).where(
+            CollectionJob.id == job_id
+        )
+    ).first()
+    if row is None:
+        return False
+    current_attempt, current_status = row
+    return current_attempt == attempt and current_status == JobStatus.RUNNING.value
+
+
+def execute_collection_job(
+    db: Session,
+    job_id: str,
+    worker_id: str,
+    http_client: httpx.Client | None = None,
+) -> CollectionJob:
+    claimed = _claim_job_atomically(db, job_id, worker_id)
+    if claimed is None:
+        existing = db.get(CollectionJob, job_id)
+        if existing is None:
+            raise ValueError(f"Collection job not found: {job_id}")
+        return existing
+
+    job, attempt = claimed
+    source = db.get(Source, job.source_id)
+    profile = db.get(ProfileVersion, job.profile_version_id)
+    if source is None or profile is None:
+        job.status = JobStatus.FAILED.value
+        job.error_message = "Pinned source or profile version missing"
+        db.commit()
+        return job
+
+    if source.approval_status != "approved":
+        job.status = JobStatus.FAILED.value
+        job.error_message = f"Source '{source.name}' is not approved"
+        db.commit()
+        return job
+
+    config = profile.configuration
+    max_pages = max(1, min(int(config.get("max_pages", 3)), 20))
+    start_url = str(config.get("start_url") or source.base_url).strip()
+    current_url: str | None = job.next_url or start_url
+    visited: set[str] = set(
+        db.scalars(select(RawEvidence.url).where(RawEvidence.job_id == job.id)).all()
+    )
+    seen_dedup_keys: set[str] = set(
+        db.scalars(
+            select(AcceptedRecord.deduplication_key).where(AcceptedRecord.job_id == job.id)
+        ).all()
+    )
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(follow_redirects=False, timeout=15.0)
+    had_page_error = False
+
+    try:
+        rp = load_robots_parser(client, source.base_url, allow_fixture=source.is_fixture)
+
+        while current_url and job.pages_fetched < max_pages:
+            if not _is_attempt_still_owner(db, job.id, attempt):
+                return db.get(CollectionJob, job.id) or job
+
+            canonical_page = canonicalize_url(current_url, source.base_url)
+            if canonical_page in visited:
+                break
+            if rp is not None and not rp.can_fetch("*", canonical_page):
+                had_page_error = True
+                job.error_message = f"Blocked by robots.txt: {canonical_page}"
+                break
+
+            visited.add(canonical_page)
+            if job.pages_fetched > 0 and source.rate_limit_ms > 0:
+                time.sleep(source.rate_limit_ms / 1000.0)
+
+            response = fetch_with_validated_redirects(
+                client, canonical_page, source.base_url, allow_fixture=source.is_fixture
+            )
+            if response.status_code >= 400:
+                had_page_error = True
+                job.error_message = f"HTTP {response.status_code} at {canonical_page}"
+                break
+
+            if not _is_attempt_still_owner(db, job.id, attempt):
+                db.rollback()
+                return db.get(CollectionJob, job.id) or job
+
+            content_bytes = response.content
+            content_hash = hashlib.sha256(content_bytes).hexdigest()
+            evidence = RawEvidence(
+                job_id=job.id,
+                url=str(response.url),
+                http_status=response.status_code,
+                content_hash=content_hash,
+                storage_path="",
+                byte_size=len(content_bytes),
+                captured_at=utcnow(),
+            )
+            db.add(evidence)
+            db.flush()
+            evidence.storage_path = save_capture_bytes(job.id, evidence.id, content_bytes)
+
+            items, next_url = parse_html_items(response.text, str(response.url), config)
+            for item in items:
+                if not item["valid"]:
+                    db.add(
+                        QuarantinedRecord(
+                            job_id=job.id,
+                            raw_evidence_id=evidence.id,
+                            config_hash=job.config_hash,
+                            raw_payload=item["raw"],
+                            problems=item["problems"],
+                            captured_at=utcnow(),
+                        )
+                    )
+                    job.quarantined_count += 1
+                    continue
+
+                normalized = item["normalized"]
+                dedup_key = hashlib.sha256(normalized["url"].encode("utf-8")).hexdigest()
+                if dedup_key in seen_dedup_keys:
+                    job.duplicate_count += 1
+                    continue
+                seen_dedup_keys.add(dedup_key)
+
+                db.add(
+                    AcceptedRecord(
+                        job_id=job.id,
+                        raw_evidence_id=evidence.id,
+                        source_id=source.id,
+                        config_hash=job.config_hash,
+                        deduplication_key=dedup_key,
+                        url=normalized["url"],
+                        payload=normalized,
+                        captured_at=utcnow(),
+                    )
+                )
+                job.accepted_count += 1
+
+            job.pages_fetched += 1
+            job.next_url = next_url
+            job.lease_expires_at = utcnow() + timedelta(minutes=5)
+            db.commit()
+            current_url = next_url
+
+        if not _is_attempt_still_owner(db, job.id, attempt):
+            return db.get(CollectionJob, job.id) or job
+
+        db.refresh(job)
+        if had_page_error and job.accepted_count == 0:
+            job.status = JobStatus.FAILED.value
+        elif had_page_error or job.quarantined_count > 0:
+            job.status = JobStatus.PARTIAL.value
+        else:
+            job.status = JobStatus.COMPLETED.value
+        job.lease_expires_at = None
+        job.updated_at = datetime.now(UTC)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        refreshed = db.get(CollectionJob, job_id)
+        if refreshed is not None and refreshed.execution_attempt == attempt:
+            refreshed.status = JobStatus.FAILED.value
+            refreshed.error_message = str(exc)
+            refreshed.lease_expires_at = None
+            db.commit()
+            return refreshed
+    finally:
+        if owns_client:
+            client.close()
+
+    return job

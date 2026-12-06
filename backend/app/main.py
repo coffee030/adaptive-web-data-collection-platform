@@ -9,6 +9,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.router import build_core_router
 from app.db import get_db
 from app.models import (
     COMPANY_ROLES,
@@ -348,3 +349,6 @@ def get_campaign(
         status=row.status,
         created_at=row.created_at,
     )
+
+
+app.include_router(build_core_router(require_core_user))

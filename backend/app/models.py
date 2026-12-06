@@ -1,8 +1,20 @@
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -17,6 +29,24 @@ class UserRole(StrEnum):
 
 CORE_ROLES = {UserRole.OPERATOR, UserRole.ADMIN}
 COMPANY_ROLES = {UserRole.COMPANY_MEMBER, UserRole.COMPANY_ADMIN}
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+TERMINAL_JOB_STATUSES = {
+    JobStatus.COMPLETED,
+    JobStatus.PARTIAL,
+    JobStatus.FAILED,
+    JobStatus.CANCELLED,
+}
 
 
 def utcnow() -> datetime:
@@ -95,3 +125,131 @@ class WorkerHeartbeat(Base):
     hostname: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="online", nullable=False)
     last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Source(Base):
+    __tablename__ = "sources"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    approval_status: Mapped[str] = mapped_column(String(16), default="approved", nullable=False)
+    is_fixture: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    rate_limit_ms: Mapped[int] = mapped_column(Integer, default=200, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    profiles: Mapped[list["ProfileVersion"]] = relationship(back_populates="source")
+
+
+class ProfileVersion(Base):
+    __tablename__ = "profile_versions"
+    __table_args__ = (
+        UniqueConstraint("source_id", "version", name="uq_profile_source_version"),
+        UniqueConstraint("source_id", "id", "config_hash", name="uq_profile_pin"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    source_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    configuration: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    source: Mapped[Source] = relationship(back_populates="profiles")
+
+
+class CollectionJob(Base):
+    __tablename__ = "collection_jobs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["source_id", "profile_version_id", "config_hash"],
+            ["profile_versions.source_id", "profile_versions.id", "profile_versions.config_hash"],
+            name="fk_job_profile_pin",
+            ondelete="RESTRICT",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    profile_version_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default=JobStatus.QUEUED.value, nullable=False)
+    execution_attempt: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    worker_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    pages_fetched: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    accepted_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    quarantined_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duplicate_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class RawEvidence(Base):
+    __tablename__ = "raw_evidence"
+    __table_args__ = (UniqueConstraint("job_id", "id", name="uq_raw_evidence_job_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("collection_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    http_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AcceptedRecord(Base):
+    __tablename__ = "accepted_records"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["job_id", "raw_evidence_id"],
+            ["raw_evidence.job_id", "raw_evidence.id"],
+            name="fk_accepted_raw_evidence",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("job_id", "deduplication_key", name="uq_accepted_job_dedup"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    raw_evidence_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("sources.id", ondelete="RESTRICT"), nullable=False
+    )
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    deduplication_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class QuarantinedRecord(Base):
+    __tablename__ = "quarantined_records"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["job_id", "raw_evidence_id"],
+            ["raw_evidence.job_id", "raw_evidence.id"],
+            name="fk_quarantined_raw_evidence",
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    raw_evidence_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    raw_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    problems: Mapped[list[dict[str, str]]] = mapped_column(JSON, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

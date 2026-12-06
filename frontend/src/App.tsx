@@ -6,10 +6,10 @@ import {
   Lock,
   LogOut,
   Plus,
-  Server,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { CollectionCoreWorkspace } from "./components/CollectionCoreWorkspace";
 import { Badge, Button, Card, Input } from "./components/ui";
 import {
   api,
@@ -444,82 +444,7 @@ export default function App() {
             )}
           </div>
         ) : (
-          <div className="space-y-6">
-            <div>
-              <Badge tone="emerald">Collection Core · Operator View</Badge>
-              <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#09090B]">
-                Infrastructure & Worker Health
-              </h1>
-              <p className="text-sm text-[#71717A]">
-                Real-time PostgreSQL, Redis, and Celery worker presence (Slice 1 foundation).
-              </p>
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-3">
-              <Card className="p-5">
-                <div className="flex items-center justify-between text-xs text-[#71717A]">
-                  <span>PostgreSQL</span>
-                  <Database className="h-4 w-4" />
-                </div>
-                <div className="mt-2 flex items-center gap-2">
-                  <span className="text-lg font-semibold text-[#09090B]">
-                    {coreOverview?.database ?? "—"}
-                  </span>
-                  <Badge tone={coreOverview?.database === "ok" ? "emerald" : "rose"}>
-                    {coreOverview?.database === "ok" ? "Healthy" : "Check"}
-                  </Badge>
-                </div>
-              </Card>
-
-              <Card className="p-5">
-                <div className="flex items-center justify-between text-xs text-[#71717A]">
-                  <span>Redis Queue</span>
-                  <Activity className="h-4 w-4" />
-                </div>
-                <div className="mt-2 flex items-center gap-2">
-                  <span className="text-lg font-semibold text-[#09090B]">
-                    {coreOverview?.redis ?? "—"}
-                  </span>
-                  <Badge tone={coreOverview?.redis === "ok" ? "emerald" : "amber"}>
-                    {coreOverview?.redis === "ok" ? "Connected" : "Offline"}
-                  </Badge>
-                </div>
-              </Card>
-
-              <Card className="p-5">
-                <div className="flex items-center justify-between text-xs text-[#71717A]">
-                  <span>Active Celery Workers</span>
-                  <Server className="h-4 w-4" />
-                </div>
-                <div className="mt-2 text-lg font-semibold tabular-nums text-[#09090B]">
-                  {coreOverview ? coreOverview.active_workers.length : "—"}
-                </div>
-              </Card>
-            </div>
-
-            <Card className="p-5">
-              <h2 className="text-sm font-semibold text-[#09090B]">Registered Workers</h2>
-              {coreOverview && coreOverview.active_workers.length > 0 ? (
-                <div className="mt-3 divide-y divide-[#F4F4F5]">
-                  {coreOverview.active_workers.map((w) => (
-                    <div key={w.instance_id} className="flex items-center justify-between py-2.5 text-xs">
-                      <span className="font-mono text-[#09090B]">{w.hostname}</span>
-                      <div className="flex items-center gap-3">
-                        <Badge tone="emerald">{w.status}</Badge>
-                        <span className="font-mono tabular-nums text-[#71717A]">
-                          {new Date(w.last_heartbeat_at).toLocaleTimeString()}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="mt-2 text-xs text-[#71717A]">
-                  No Celery worker heartbeats recorded yet. Start the worker service via Docker Compose.
-                </p>
-              )}
-            </Card>
-          </div>
+          <CollectionCoreWorkspace overview={coreOverview} onError={setActionError} />
         )}
       </main>
     </div>

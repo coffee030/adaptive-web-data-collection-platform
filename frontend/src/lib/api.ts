@@ -39,6 +39,112 @@ export interface CampaignItem {
   created_at: string;
 }
 
+export interface ProfileConfig {
+  start_url: string;
+  item_selector: string;
+  fields: Record<string, string>;
+  next_page_selector: string;
+  max_pages: number;
+}
+
+export interface ProfileVersionItem {
+  id: string;
+  source_id: string;
+  version: number;
+  config_hash: string;
+  configuration: ProfileConfig;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface SourceItem {
+  id: string;
+  name: string;
+  base_url: string;
+  approval_status: string;
+  is_fixture: boolean;
+  rate_limit_ms: number;
+  latest_profile: ProfileVersionItem | null;
+}
+
+export interface PreviewSampleItem {
+  raw: Record<string, string>;
+  normalized: Record<string, unknown> | null;
+  problems: { field: string; reason: string }[];
+  valid: boolean;
+}
+
+export interface PreviewResponse {
+  url: string;
+  http_status: number;
+  byte_size: number;
+  content_hash: string;
+  next_page_url: string | null;
+  total_items: number;
+  valid_count: number;
+  invalid_count: number;
+  sample_items: PreviewSampleItem[];
+}
+
+export interface JobItem {
+  id: string;
+  source_id: string;
+  profile_version_id: string;
+  config_hash: string;
+  status: string;
+  execution_attempt: number;
+  worker_instance_id: string | null;
+  pages_fetched: number;
+  accepted_count: number;
+  quarantined_count: number;
+  duplicate_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AcceptedRecordItem {
+  id: string;
+  job_id: string;
+  raw_evidence_id: string;
+  source_id: string;
+  config_hash: string;
+  url: string;
+  payload: {
+    title?: string;
+    creator?: string | null;
+    views?: number | null;
+    published_at?: string | null;
+    url?: string;
+    summary?: string | null;
+  };
+  captured_at: string;
+}
+
+export interface QuarantinedRecordItem {
+  id: string;
+  job_id: string;
+  raw_evidence_id: string;
+  config_hash: string;
+  raw_payload: Record<string, string>;
+  problems: { field: string; reason: string }[];
+  captured_at: string;
+}
+
+export interface EvidenceDetailItem {
+  id: string;
+  job_id: string;
+  config_hash: string;
+  execution_attempt: number;
+  url: string;
+  http_status: number;
+  content_hash: string;
+  byte_size: number;
+  captured_at: string;
+  is_truncated: boolean;
+  raw_html_preview: string;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -84,4 +190,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  listSources: () => request<SourceItem[]>("/api/core/sources"),
+  runPreview: (source_id: string, configuration: ProfileConfig) =>
+    request<PreviewResponse>("/api/core/preview", {
+      method: "POST",
+      body: JSON.stringify({ source_id, configuration }),
+    }),
+  listJobs: () => request<JobItem[]>("/api/core/jobs"),
+  createJob: (source_id: string) =>
+    request<JobItem>("/api/core/jobs", {
+      method: "POST",
+      body: JSON.stringify({ source_id }),
+    }),
+  controlJob: (jobId: string, action: "pause" | "resume" | "cancel") =>
+    request<JobItem>(`/api/core/jobs/${jobId}/${action}`, { method: "POST" }),
+  listRecords: (q?: string) =>
+    request<AcceptedRecordItem[]>(
+      q ? `/api/core/records?q=${encodeURIComponent(q)}` : "/api/core/records"
+    ),
+  listQuarantine: () => request<QuarantinedRecordItem[]>("/api/core/quarantine"),
+  getEvidence: (evidenceId: string) =>
+    request<EvidenceDetailItem>(`/api/core/evidence/${evidenceId}`),
 };

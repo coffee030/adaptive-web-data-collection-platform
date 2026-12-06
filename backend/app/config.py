@@ -6,6 +6,7 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite:///./dev.db"
     redis_url: str = "redis://localhost:6379/0"
+    capture_dir: str = "./captures"
     session_ttl_hours: int = 24
     session_cookie_name: str = "platform_session"
     seed_demo_data: bool = True

@@ -49,3 +49,22 @@ def ping_task(self) -> dict[str, str]:
     hostname = self.request.hostname or socket.gethostname()
     record_worker_heartbeat(instance_id=hostname, hostname=hostname)
     return {"status": "pong", "worker": hostname}
+
+
+@celery_app.task(bind=True, name="platform.run_collection_job")
+def run_collection_job_task(self, job_id: str) -> dict[str, str | int]:
+    from app.core.scraper import execute_collection_job
+
+    hostname = self.request.hostname or socket.gethostname()
+    record_worker_heartbeat(instance_id=hostname, hostname=hostname)
+    db = SessionLocal()
+    try:
+        job = execute_collection_job(db, job_id=job_id, worker_id=hostname)
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "accepted_count": job.accepted_count,
+            "quarantined_count": job.quarantined_count,
+        }
+    finally:
+        db.close()
