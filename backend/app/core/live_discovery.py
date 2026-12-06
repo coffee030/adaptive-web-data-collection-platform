@@ -238,8 +238,8 @@ def run_live_keyword_scrape(
     keyword: str,
     sector: str,
     language: str = "Cantonese",
-    max_youtube_items: int = 12,
-    max_rss_items: int = 6,
+    max_youtube_items: int = 50,
+    max_rss_items: int = 15,
     proxy_url: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> tuple[CollectionJob, list[AcceptedRecord]]:
@@ -256,9 +256,36 @@ def run_live_keyword_scrape(
     db.commit()
     db.refresh(job)
 
-    query_suffix = " 香港" if language.lower() == "cantonese" and "香港" not in keyword else ""
-    search_query = f"{keyword.strip()}{query_suffix}".strip()
-    yt_url = f"https://www.youtube.com/results?search_query={quote_plus(search_query)}"
+    base_kw = keyword.strip()
+    is_cantonese = language.lower() == "cantonese"
+    query_suffix = " 香港" if is_cantonese and "香港" not in base_kw else ""
+    search_query = f"{base_kw}{query_suffix}".strip()
+
+    if http_client is not None:
+        yt_queries = [
+            (
+                search_query,
+                f"https://www.youtube.com/results?search_query={quote_plus(search_query)}",
+            )
+        ]
+    else:
+        q2 = f"{base_kw} 香港 推介 實測" if is_cantonese else f"{base_kw} hong kong review"
+        q3 = f"{base_kw} 香港 開箱 評測" if is_cantonese else f"{base_kw} hong kong vlog"
+        yt_queries = [
+            (
+                search_query,
+                f"https://www.youtube.com/results?search_query={quote_plus(search_query)}",
+            ),
+            (
+                q2,
+                f"https://www.youtube.com/results?search_query={quote_plus(q2)}",
+            ),
+            (
+                q3,
+                f"https://www.youtube.com/results?search_query={quote_plus(q3)}",
+            ),
+        ]
+
     rss_url = (
         f"https://news.google.com/rss/search?q={quote_plus(search_query)}"
         "&hl=zh-HK&gl=HK&ceid=HK:zh-Hant"
@@ -268,7 +295,8 @@ def run_live_keyword_scrape(
         db,
         job.id,
         "queued",
-        f"Dispatched live keyword discovery for '{search_query}' (sector: {sector})",
+        f"Dispatched deep keyword discovery for '{search_query}' "
+        f"({len(yt_queries)} YouTube waves + HK News, sector: {sector})",
         details={"keyword": search_query, "sector": sector, "proxy": proxy_url or "direct"},
     )
 
@@ -283,72 +311,92 @@ def run_live_keyword_scrape(
     client = http_client or httpx.Client(**client_kwargs)
     accepted_rows: list[AcceptedRecord] = []
     seen_keys: set[str] = set()
+    yt_cap = max(1, min(max_youtube_items, 80))
+    yt_collected = 0
 
     try:
-        # 1. Scrape real YouTube public search page via Scrapling
-        t0 = time.perf_counter()
-        log_event(
-            db, job.id, "fetching", f"Scrapling fetching YouTube public search: {search_query}"
-        )
-        try:
-            yt_resp = client.get(yt_url)
-            yt_ms = int((time.perf_counter() - t0) * 1000)
-            if yt_resp.status_code == 200:
-                content_bytes = yt_resp.content
-                ev = RawEvidence(
-                    job_id=job.id,
-                    url=str(yt_resp.url),
-                    http_status=yt_resp.status_code,
-                    content_hash=hashlib.sha256(content_bytes).hexdigest(),
-                    storage_path="",
-                    byte_size=len(content_bytes),
-                    captured_at=utcnow(),
-                )
-                db.add(ev)
-                db.flush()
-                ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
-                job.pages_fetched += 1
-
-                yt_items = parse_youtube_search_html(
-                    yt_resp.text, limit=max(1, min(max_youtube_items, 30))
-                )
-                log_event(
-                    db,
-                    job.id,
-                    "parsing",
-                    f"Scrapling extracted {len(yt_items)} live YouTube KOL videos in {yt_ms}ms",
-                    details={"source": "youtube", "count": len(yt_items), "latency_ms": yt_ms},
-                )
-                for item in yt_items:
-                    item["query_keyword"] = keyword.strip()
-                    item["sector"] = sector
-                    dedup_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
-                    if dedup_key in seen_keys:
-                        job.duplicate_count += 1
-                        continue
-                    seen_keys.add(dedup_key)
-                    rec = AcceptedRecord(
-                        job_id=job.id,
-                        raw_evidence_id=ev.id,
-                        source_id=source.id,
-                        config_hash=job.config_hash,
-                        deduplication_key=dedup_key,
-                        url=item["url"],
-                        payload=item,
-                        captured_at=utcnow(),
-                    )
-                    db.add(rec)
-                    accepted_rows.append(rec)
-                    job.accepted_count += 1
-                db.commit()
-        except Exception as exc:
+        # 1. Scrape real YouTube public search pages across multiple HK intent angles
+        for wave_idx, (wave_query, yt_url) in enumerate(yt_queries, start=1):
+            if yt_collected >= yt_cap:
+                break
+            t0 = time.perf_counter()
             log_event(
                 db,
                 job.id,
                 "fetching",
-                f"YouTube public fetch skipped/failed: {exc}",
-                level="warning",
+                f"Wave {wave_idx}/{len(yt_queries)}: Scrapling fetching YouTube '{wave_query}'",
             )
+            try:
+                yt_resp = client.get(yt_url)
+                yt_ms = int((time.perf_counter() - t0) * 1000)
+                if yt_resp.status_code == 200:
+                    content_bytes = yt_resp.content
+                    ev = RawEvidence(
+                        job_id=job.id,
+                        url=str(yt_resp.url),
+                        http_status=yt_resp.status_code,
+                        content_hash=hashlib.sha256(content_bytes).hexdigest(),
+                        storage_path="",
+                        byte_size=len(content_bytes),
+                        captured_at=utcnow(),
+                    )
+                    db.add(ev)
+                    db.flush()
+                    ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
+                    job.pages_fetched += 1
+
+                    remaining = max(1, yt_cap - yt_collected)
+                    yt_items = parse_youtube_search_html(
+                        yt_resp.text, limit=min(30, remaining)
+                    )
+                    added_in_wave = 0
+                    for item in yt_items:
+                        if yt_collected >= yt_cap:
+                            break
+                        item["query_keyword"] = base_kw
+                        item["sector"] = sector
+                        dedup_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
+                        if dedup_key in seen_keys:
+                            job.duplicate_count += 1
+                            continue
+                        seen_keys.add(dedup_key)
+                        rec = AcceptedRecord(
+                            job_id=job.id,
+                            raw_evidence_id=ev.id,
+                            source_id=source.id,
+                            config_hash=job.config_hash,
+                            deduplication_key=dedup_key,
+                            url=item["url"],
+                            payload=item,
+                            captured_at=utcnow(),
+                        )
+                        db.add(rec)
+                        accepted_rows.append(rec)
+                        job.accepted_count += 1
+                        yt_collected += 1
+                        added_in_wave += 1
+                    db.commit()
+                    log_event(
+                        db,
+                        job.id,
+                        "parsing",
+                        f"Wave {wave_idx}: Scrapling extracted {added_in_wave} new YouTube videos "
+                        f"({yt_collected} total) in {yt_ms}ms",
+                        details={
+                            "source": "youtube",
+                            "wave": wave_idx,
+                            "count": added_in_wave,
+                            "latency_ms": yt_ms,
+                        },
+                    )
+            except Exception as exc:
+                log_event(
+                    db,
+                    job.id,
+                    "fetching",
+                    f"YouTube wave {wave_idx} skipped/failed: {exc}",
+                    level="warning",
+                )
 
         # 2. Scrape real HK public editorial RSS feed
         t1 = time.perf_counter()

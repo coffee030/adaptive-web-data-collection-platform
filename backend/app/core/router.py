@@ -525,8 +525,8 @@ def build_core_router(require_core_user) -> APIRouter:
         payload: LiveScrapeRequest, _: CoreUser, db: DbSession
     ) -> dict[str, Any]:
         proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
-        max_yt = min(30, payload.max_pages * 8)
-        max_rss = min(20, payload.max_pages * 4)
+        max_yt = min(80, payload.max_pages * 20)
+        max_rss = min(20, payload.max_pages * 6)
         job, accepted = run_live_keyword_scrape(
             db,
             keyword=payload.keyword,

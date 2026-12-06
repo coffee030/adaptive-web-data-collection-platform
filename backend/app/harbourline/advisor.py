@@ -992,11 +992,11 @@ def build_decision_report(
                     "url": e.url,
                     "published_at": e.payload.get("published_at"),
                 }
-                for e in editorial_records[:5]
+                for e in editorial_records[:12]
             ],
         },
         "platform_matrix": platform_matrix,
-        "kol_recommendations": kol_candidates[:12],
+        "kol_recommendations": kol_candidates[:45],
         "kol_breakdown": kol_breakdown,
         "full_plan": full_plan,
         "test_plan": test_plan,
