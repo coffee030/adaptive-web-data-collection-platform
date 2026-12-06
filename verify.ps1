@@ -6,7 +6,7 @@ if (-not (Test-Path .venv\Scripts\python.exe)) {
     python -m venv .venv
     .\.venv\Scripts\pip install -q -e ".[dev]"
 }
-.\.venv\Scripts\ruff check app tests migrations
+.\.venv\Scripts\ruff check app mcp_server tests migrations
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 
 Write-Host "`n=== 2/4 Backend Pytest & Alembic Migration Check ===" -ForegroundColor Cyan

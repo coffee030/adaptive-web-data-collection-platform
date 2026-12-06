@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: ruff check app tests migrations
+      - run: ruff check app mcp_server tests migrations
       - run: pytest -v
       - env:
           DATABASE_URL: sqlite:///./ci_migrations.db
