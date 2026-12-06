@@ -16,9 +16,7 @@ DbSession = Annotated[Session, Depends(get_db)]
 
 
 class ProxyCreateRequest(BaseModel):
-    name: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)
-    ]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
     proxy_url: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=8, max_length=512)
     ]

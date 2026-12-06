@@ -2,12 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
   Database,
   Download,
   Eye,
   FileCode2,
   Globe,
   Play,
+  Radio,
   RefreshCw,
   Search,
   Server,
@@ -23,6 +26,7 @@ import {
   type AIStatusResponse,
   type CoreOverview,
   type EvidenceDetailItem,
+  type ExecutionEventItem,
   type JobItem,
   type PreviewResponse,
   type ProxyItem,
@@ -55,6 +59,8 @@ export function CollectionCoreWorkspace({
   const [proxies, setProxies] = useState<ProxyItem[]>([]);
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
   const [insights, setInsights] = useState<AIInsightItem[]>([]);
+  const [events, setEvents] = useState<ExecutionEventItem[]>([]);
+  const [livePolling, setLivePolling] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
   const [checkingProxies, setCheckingProxies] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -66,7 +72,7 @@ export function CollectionCoreWorkspace({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [s, j, r, q, p, st, ins] = await Promise.all([
+      const [s, j, r, q, p, st, ins, evs] = await Promise.all([
         api.listSources(),
         api.listJobs(),
         api.listRecords(searchQuery.trim() || undefined),
@@ -74,6 +80,7 @@ export function CollectionCoreWorkspace({
         api.listProxies(),
         api.aiStatus(),
         api.listAiInsights(),
+        api.listCoreEvents(30),
       ]);
       setSources(s);
       setJobs(j);
@@ -82,6 +89,7 @@ export function CollectionCoreWorkspace({
       setProxies(p);
       setAiStatus(st);
       setInsights(ins);
+      setEvents(evs);
     } catch (err) {
       onError(err instanceof ApiError ? err.message : "Failed to load Collection Core data");
     }
@@ -92,13 +100,12 @@ export function CollectionCoreWorkspace({
   }, [refreshAll]);
 
   useEffect(() => {
-    const hasActiveJob = jobs.some((j) => j.status === "queued" || j.status === "running");
-    if (!hasActiveJob) return;
+    if (!livePolling) return;
     const timer = window.setInterval(() => {
       void refreshAll();
-    }, 1500);
+    }, 2500);
     return () => window.clearInterval(timer);
-  }, [jobs, refreshAll]);
+  }, [livePolling, refreshAll]);
 
   useEffect(() => {
     if (!evidence) return;
@@ -196,19 +203,168 @@ export function CollectionCoreWorkspace({
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <Badge tone="emerald">Collection Core · Operator View</Badge>
+          <Badge tone="emerald">Collection Core · Real-Time Telemetry</Badge>
           <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#09090B]">
-            Scrapling Collection & Provenance
+            Scrapling Live Pipeline & Provenance
           </h1>
           <p className="text-sm text-[#71717A]">
-            Configure approved sources, run Celery workers, inspect Quarantine errors, and verify SHA-256 captures.
+            Visual real-time monitor for Celery workers, Proxy failover, Scrapling extraction, Quarantine, and SHA-256 captures.
           </p>
         </div>
-        <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant={livePolling ? "primary" : "secondary"}
+            size="sm"
+            onClick={() => setLivePolling((v) => !v)}
+          >
+            <Radio className={`h-3.5 w-3.5 ${livePolling ? "animate-pulse" : ""}`} />
+            {livePolling ? "Live Stream ON" : "Live Stream Paused"}
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </Button>
+        </div>
       </div>
+
+      {/* Real-Time Visual Pipeline Visualizer */}
+      {(() => {
+        const latestJob = jobs[0] ?? null;
+        const healthyProxies = proxies.filter((p) => p.health_status === "healthy").length;
+        const totalProcessed =
+          (latestJob?.accepted_count ?? 0) +
+          (latestJob?.quarantined_count ?? 0) +
+          (latestJob?.duplicate_count ?? 0);
+        const acceptedPct =
+          totalProcessed > 0 ? Math.round(((latestJob?.accepted_count ?? 0) / totalProcessed) * 100) : 0;
+        const quarantinePct =
+          totalProcessed > 0
+            ? Math.round(((latestJob?.quarantined_count ?? 0) / totalProcessed) * 100)
+            : 0;
+
+        return (
+          <div className="grid gap-4 lg:grid-cols-3">
+            <Card className="space-y-4 p-5 lg:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#09090B]">
+                  Live Scrapling Execution Pipeline
+                </span>
+                {latestJob ? (
+                  <Badge tone={jobStatusTone(latestJob.status)}>
+                    Latest Job {latestJob.id.slice(0, 8)} · {latestJob.status}
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">Idle — waiting for job</Badge>
+                )}
+              </div>
+
+              <div className="grid gap-2 sm:grid-cols-4">
+                <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
+                  <div className="flex items-center justify-between text-[11px] text-[#71717A]">
+                    <span>1. Workers</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </div>
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
+                    {overview ? overview.active_workers.length : "—"} online
+                  </div>
+                  <div className="text-[11px] text-[#059669]">Redis: {overview?.redis ?? "—"}</div>
+                </div>
+
+                <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
+                  <div className="flex items-center justify-between text-[11px] text-[#71717A]">
+                    <span>2. Proxy Pool</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </div>
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
+                    {healthyProxies}/{proxies.length} healthy
+                  </div>
+                  <div className="text-[11px] text-[#71717A]">Auto-failover armed</div>
+                </div>
+
+                <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
+                  <div className="flex items-center justify-between text-[11px] text-[#71717A]">
+                    <span>3. Scrapling</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </div>
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
+                    {latestJob?.pages_fetched ?? 0} pages
+                  </div>
+                  <div className="text-[11px] text-[#71717A]">HTML + SHA-256 saved</div>
+                </div>
+
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3">
+                  <div className="flex items-center justify-between text-[11px] text-[#059669]">
+                    <span>4. Output</span>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
+                    {latestJob?.accepted_count ?? 0} accepted
+                  </div>
+                  <div className="text-[11px] tabular-nums text-[#D97706]">
+                    {latestJob?.quarantined_count ?? 0} quarantined · {latestJob?.duplicate_count ?? 0} dup
+                  </div>
+                </div>
+              </div>
+
+              {totalProcessed > 0 && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-[#71717A]">
+                    <span>Data Quality Breakdown (Latest Job)</span>
+                    <span className="tabular-nums">
+                      {acceptedPct}% accepted · {quarantinePct}% quarantined
+                    </span>
+                  </div>
+                  <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#F4F4F5]">
+                    <div className="bg-[#059669]" style={{ width: `${acceptedPct}%` }} />
+                    <div className="bg-[#D97706]" style={{ width: `${quarantinePct}%` }} />
+                  </div>
+                </div>
+              )}
+            </Card>
+
+            <Card className="flex flex-col p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#09090B]">Live Activity Feed</span>
+                <Badge tone="neutral" className="tabular-nums">
+                  {events.length} events
+                </Badge>
+              </div>
+              <div className="mt-3 max-h-48 flex-1 space-y-2 overflow-y-auto pr-1">
+                {events.length === 0 ? (
+                  <p className="text-xs text-[#71717A]">
+                    No live events yet. Run a Harbourline keyword search or a Collection job to watch events stream here.
+                  </p>
+                ) : (
+                  events.slice(0, 12).map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="rounded-lg border border-[#F4F4F5] bg-[#FAFAFA] px-2.5 py-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge
+                          tone={
+                            ev.level === "warning"
+                              ? "amber"
+                              : ev.stage === "completed"
+                                ? "emerald"
+                                : "blue"
+                          }
+                        >
+                          {ev.stage}
+                        </Badge>
+                        <span className="font-mono tabular-nums text-[10px] text-[#A1A1AA]">
+                          {new Date(ev.occurred_at).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[#09090B]">{ev.message}</p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </Card>
+          </div>
+        );
+      })()}
 
       <div className="grid gap-4 md:grid-cols-3">
         <Card className="p-4">

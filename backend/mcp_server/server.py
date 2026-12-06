@@ -27,9 +27,7 @@ class ScopedPlatformClient:
 
     def _client(self) -> httpx.Client:
         if self._transport is not None:
-            return httpx.Client(
-                base_url=self.base_url, transport=self._transport, timeout=20.0
-            )
+            return httpx.Client(base_url=self.base_url, transport=self._transport, timeout=20.0)
         return httpx.Client(base_url=self.base_url, timeout=20.0)
 
     def _ensure_token(self, client: httpx.Client) -> str:
@@ -104,6 +102,28 @@ def harbourline_list_commercial_evidence() -> list[dict[str, Any]]:
 def harbourline_list_research_runs() -> list[dict[str, Any]]:
     """List saved company campaign research runs and budget decisions."""
     return _default_client.request("GET", "/api/harbourline/research/runs")
+
+
+@mcp.tool()
+def harbourline_analyze_campaign(
+    keyword: str,
+    sector: str = "Dining",
+    budget_hkd: int = 20000,
+    goal: str = "conversions",
+    language: str = "Cantonese",
+) -> dict[str, Any]:
+    """Run Google Trends-style live KOL scraping and return the full decision & payback report."""
+    return _default_client.request(
+        "POST",
+        "/api/harbourline/analyze",
+        json_body={
+            "sector": sector,
+            "keyword": keyword,
+            "budget_hkd": budget_hkd,
+            "goal": goal,
+            "language": language,
+        },
+    )
 
 
 @mcp.tool()

@@ -152,11 +152,7 @@ def test_ai_analysis_parses_structured_gemini_json(
         assert "generativelanguage.googleapis.com" in str(req.url)
         return httpx.Response(
             200,
-            json={
-                "candidates": [
-                    {"content": {"parts": [{"text": json.dumps(structured_reply)}]}}
-                ]
-            },
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(structured_reply)}]}}]},
         )
 
     with httpx.Client(transport=httpx.MockTransport(gemini_mock)) as mock_http:
@@ -167,9 +163,7 @@ def test_ai_analysis_parses_structured_gemini_json(
 
 
 def test_proxy_health_check_and_role_isolation(client: TestClient, db_session: Session) -> None:
-    proxy_ok = ProxyEndpoint(
-        name="Mock Healthy", proxy_url="http://ok.proxy:8888", is_enabled=True
-    )
+    proxy_ok = ProxyEndpoint(name="Mock Healthy", proxy_url="http://ok.proxy:8888", is_enabled=True)
     proxy_down = ProxyEndpoint(
         name="Mock Down", proxy_url="http://down.proxy:8888", is_enabled=True
     )

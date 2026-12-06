@@ -15,11 +15,13 @@ def build_engine(database_url: str):
     connect_args = {"check_same_thread": False} if is_sqlite else {}
     eng = create_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
     if is_sqlite:
+
         @event.listens_for(eng, "connect")
         def _enable_sqlite_fks(dbapi_conn, _connection_record) -> None:
             cursor = dbapi_conn.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
+
     return eng
 
 

@@ -305,6 +305,124 @@ export interface ResearchRunItem {
   created_at: string;
 }
 
+export interface ExecutionEventItem {
+  id: string;
+  job_id: string;
+  stage: string;
+  level: string;
+  message: string;
+  details: Record<string, unknown>;
+  occurred_at: string;
+}
+
+export interface PaybackScenarioItem {
+  label: string;
+  basis: string;
+  expected_clicks: number;
+  expected_conversions: number;
+  attributed_revenue_hkd: number;
+  contribution_profit_hkd: number;
+  roas: number | null;
+  contribution_roi: number | null;
+  payback_days: number | null;
+  payback_weeks: number | null;
+  breaks_even_in_window: boolean;
+}
+
+export interface DecisionReport {
+  query: {
+    sector: string;
+    keyword: string;
+    goal: string;
+    language: string;
+    budget_hkd: number;
+  };
+  provenance: {
+    linked_job_id: string;
+    total_scraped_records: number;
+    kol_videos_scraped: number;
+    hk_editorial_articles_scraped: number;
+    ai_configured: boolean;
+  };
+  executive_summary: {
+    recommended_platform: string;
+    selected_kol_count: number;
+    allocated_budget_hkd: number;
+    expected_impressions: number;
+    expected_clicks: number;
+    expected_conversions: number;
+    expected_roas: number | null;
+    expected_roi: number | null;
+    payback_days: number | null;
+    payback_weeks: number | null;
+  };
+  sector_trends: {
+    signal_count: number;
+    median_kol_views: number | null;
+    recommended_formats: string[];
+    editorial_headlines: {
+      title: string;
+      publisher: string;
+      url: string;
+      published_at: string | null;
+    }[];
+  };
+  platform_matrix: {
+    platform: string;
+    fit_score: number;
+    est_cpm_hkd: number;
+    est_ctr_pct: number;
+    strength: string;
+    recommended_for: string;
+  }[];
+  kol_recommendations: {
+    creator_name: string;
+    platform: string;
+    sample_title: string;
+    sample_url: string;
+    published_at: string | null;
+    observed_views: number | null;
+    videos_found: number;
+    quote_hkd: number;
+    pricing_basis: "verified_track_b" | "market_estimate";
+    track_b_reference: string | null;
+    hk_audience_share: number;
+    interaction_rate: number;
+    raw_evidence_id: string;
+    record_id: string;
+    recommended_format: string;
+    ai_insight: {
+      status: string;
+      summary: string | null;
+      brand_fit_notes: string | null;
+      hk_relevance_score: number | null;
+      creator_style: string | null;
+      topics: string[];
+      risk_flags: string[];
+    } | null;
+  }[];
+  full_plan: AllocationPlan;
+  test_plan: AllocationPlan;
+  scenarios: {
+    conservative: PaybackScenarioItem;
+    base: PaybackScenarioItem;
+    optimistic: PaybackScenarioItem;
+  };
+  launch_timeline: {
+    week: string;
+    phase: string;
+    action: string;
+    budget_share_pct: number;
+  }[];
+}
+
+export interface AnalyzeCampaignResponse {
+  run_id: string;
+  cached: boolean;
+  report: DecisionReport;
+  created_at: string;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -431,8 +549,31 @@ export const api = {
     spend_hkd: number;
     contribution_margin: number;
   }) =>
-    request<ScenarioResult>("/api/harbourline/scenario", {
+    request<PaybackScenarioItem>("/api/harbourline/scenario", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  analyzeCampaign: (payload: {
+    sector: string;
+    keyword: string;
+    budget_hkd: number;
+    goal: "awareness" | "conversions" | "store_visits";
+    language: "Cantonese" | "English";
+    force_refresh?: boolean;
+  }) =>
+    request<AnalyzeCampaignResponse>("/api/harbourline/analyze", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  upgradeKolQuote: (runId: string, creator_name: string, quote_hkd: number) =>
+    request<{ run_id: string; report: DecisionReport }>(`/api/harbourline/analyze/${runId}/quote`, {
+      method: "POST",
+      body: JSON.stringify({
+        creator_name,
+        quote_hkd,
+        source_reference: "Advertiser Confirmed Firm Quote",
+      }),
+    }),
+  listCoreEvents: (limit = 40) =>
+    request<ExecutionEventItem[]>(`/api/core/events?limit=${limit}`),
 };

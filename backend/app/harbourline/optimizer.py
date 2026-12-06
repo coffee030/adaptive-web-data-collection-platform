@@ -154,9 +154,7 @@ def optimize_budget_dp(
             new_util = util + item.utility
             key = (cnt + 1, new_spent)
             prev = next_dp.get(key)
-            if prev is None or new_util > prev[0] or (
-                new_util == prev[0] and new_actual < prev[1]
-            ):
+            if prev is None or new_util > prev[0] or (new_util == prev[0] and new_actual < prev[1]):
                 next_dp[key] = (new_util, new_actual, [*chosen, idx])
         dp = next_dp
 
@@ -164,9 +162,7 @@ def optimize_budget_dp(
     best_actual = budget_hkd + 1
     best_indices: list[int] = []
     for (cnt, _spent), (util, actual_hkd, chosen) in dp.items():
-        if cnt > 0 and (
-            util > best_util or (util == best_util and actual_hkd < best_actual)
-        ):
+        if cnt > 0 and (util > best_util or (util == best_util and actual_hkd < best_actual)):
             best_util = util
             best_actual = actual_hkd
             best_indices = chosen

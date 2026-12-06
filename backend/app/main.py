@@ -80,9 +80,7 @@ class CoreOverviewResponse(BaseModel):
 
 
 class CampaignCreateRequest(BaseModel):
-    title: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=160)
-    ]
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=160)]
     market: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)
     ] = "Hong Kong"
@@ -203,8 +201,10 @@ def health(db: DbSession) -> HealthResponse:
 @app.post("/api/auth/login", response_model=LoginResponse)
 def login(payload: LoginRequest, response: Response, db: DbSession) -> LoginResponse:
     user = db.scalar(select(User).where(User.username == payload.username))
-    valid = user is not None and user.is_active and verify_password(
-        payload.password, user.password_hash
+    valid = (
+        user is not None
+        and user.is_active
+        and verify_password(payload.password, user.password_hash)
     )
     if not valid or user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")

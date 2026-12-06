@@ -109,9 +109,7 @@ def analyze_record(
     model = settings.llm_model.strip() or "gemini-2.5-flash"
     api_key = settings.llm_api_key.strip()
 
-    existing = db.scalar(
-        select(AIInsight).where(AIInsight.accepted_record_id == record.id)
-    )
+    existing = db.scalar(select(AIInsight).where(AIInsight.accepted_record_id == record.id))
     insight = existing or AIInsight(
         accepted_record_id=record.id,
         job_id=record.job_id,
@@ -140,9 +138,7 @@ def analyze_record(
         db.refresh(insight)
         return insight
 
-    prompt_input = json.dumps(
-        {"url": record.url, "payload": record.payload}, ensure_ascii=False
-    )
+    prompt_input = json.dumps({"url": record.url, "payload": record.payload}, ensure_ascii=False)
     try:
         if provider == "gemini":
             parsed = _call_gemini(

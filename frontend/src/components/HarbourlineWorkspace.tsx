@@ -1,34 +1,47 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import {
-  Ban,
+  ArrowUpRight,
   Building2,
   Calculator,
+  Calendar,
   CheckCircle2,
-  Compass,
+  Clock,
   Download,
-  Plus,
+  ExternalLink,
+  Flame,
+  Layers,
   Search,
-  ShieldAlert,
   Sparkles,
+  TrendingUp,
 } from "lucide-react";
 import { Badge, Button, Card, Input } from "./ui";
 import {
   api,
   ApiError,
   type CampaignItem,
-  type CommercialEvidenceItem,
-  type DiscoveryCardItem,
-  type ResearchRunItem,
-  type ScenarioResult,
+  type DecisionReport,
+  type PaybackScenarioItem,
   type UserProfile,
 } from "../lib/api";
 
-type MktTab = "advisor" | "discovery" | "evidence" | "campaigns";
+const SECTORS = [
+  { id: "Dining", label: "Dining & F&B", sample: "深水埗點心" },
+  { id: "Skincare", label: "Skincare & Beauty", sample: "香港防曬" },
+  { id: "Tech", label: "Tech & Gadgets", sample: "藍牙耳機評測" },
+  { id: "Fashion", label: "Fashion & Retail", sample: "香港穿搭" },
+  { id: "Fitness", label: "Fitness & Wellness", sample: "香港健身" },
+  { id: "Travel", label: "Travel & Staycation", sample: "香港Staycation" },
+];
+
+const PROGRESS_STEPS = [
+  "Discovering live HK KOL channels & trending topics",
+  "Collecting public video & editorial data via Scrapling",
+  "Running AI commercial fit & risk analysis",
+  "Computing optimal budget split, ROAS & payback period",
+];
 
 export function HarbourlineWorkspace({
   user,
-  campaigns,
-  onCampaignCreated,
   onError,
 }: {
   user: UserProfile;
@@ -36,785 +49,706 @@ export function HarbourlineWorkspace({
   onCampaignCreated: (c: CampaignItem) => void;
   onError: (msg: string | null) => void;
 }) {
-  const [tab, setTab] = useState<MktTab>("advisor");
-  const [discovery, setDiscovery] = useState<DiscoveryCardItem[]>([]);
-  const [evidenceList, setEvidenceList] = useState<CommercialEvidenceItem[]>([]);
-  const [runs, setRuns] = useState<ResearchRunItem[]>([]);
-  const [activeRun, setActiveRun] = useState<ResearchRunItem | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
+  const [sector, setSector] = useState("Dining");
+  const [keyword, setKeyword] = useState("深水埗點心");
+  const [budgetHkd, setBudgetHkd] = useState("20000");
+  const [goal, setGoal] = useState<"awareness" | "conversions" | "store_visits">("conversions");
+  const [language, setLanguage] = useState<"Cantonese" | "English">("Cantonese");
 
-  const [briefText, setBriefText] = useState(
-    "Hong Kong Cantonese YouTube dedicated videos reviewing affordable neighbourhood restaurants."
-  );
-  const [platform, setPlatform] = useState("YouTube");
-  const [deliverable, setDeliverable] = useState("Dedicated Video");
-  const [fullBudget, setFullBudget] = useState("20000");
-  const [testBudget, setTestBudget] = useState("12000");
-  const [mode, setMode] = useState<"standard" | "local_agent" | "hybrid">("hybrid");
-  const [hybridConsent, setHybridConsent] = useState(false);
-  const [running, setRunning] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [progressIdx, setProgressIdx] = useState(0);
+  const [runId, setRunId] = useState<string | null>(null);
+  const [cachedHit, setCachedHit] = useState(false);
+  const [report, setReport] = useState<DecisionReport | null>(null);
 
-  const [ctrPct, setCtrPct] = useState("1.5");
-  const [cvrPct, setCvrPct] = useState("2.5");
-  const [convVal, setConvVal] = useState("350");
-  const [marginPct, setMarginPct] = useState("50");
-  const [scenario, setScenario] = useState<ScenarioResult | null>(null);
+  const [editingCreator, setEditingCreator] = useState<string | null>(null);
+  const [quoteInput, setQuoteInput] = useState("10000");
+  const [upgradingQuote, setUpgradingQuote] = useState(false);
 
-  const [evCreator, setEvCreator] = useState("");
-  const [evQuote, setEvQuote] = useState("10000");
-  const [evViews, setEvViews] = useState("35000");
-  const [evRef, setEvRef] = useState("Partner Rate Card #HK-NEW");
-  const [savingEv, setSavingEv] = useState(false);
-
-  const [newCampTitle, setNewCampTitle] = useState("");
-  const [newCampBudget, setNewCampBudget] = useState("25000");
-  const [creatingCamp, setCreatingCamp] = useState(false);
-
-  const refreshAll = useCallback(async () => {
-    try {
-      const [d, ev, r] = await Promise.all([
-        api.discovery(searchQuery.trim() || undefined),
-        api.listCommercialEvidence(),
-        api.listResearchRuns(),
-      ]);
-      setDiscovery(d);
-      setEvidenceList(ev);
-      setRuns(r);
-      if (!activeRun && r.length > 0) {
-        setActiveRun(r[0]);
-        setScenario(r[0].allocation_result.default_scenario);
-      }
-    } catch (err) {
-      onError(err instanceof ApiError ? err.message : "Failed to load Harbourline workspace");
-    }
-  }, [activeRun, onError, searchQuery]);
+  const [ctrPct, setCtrPct] = useState("1.8");
+  const [cvrPct, setCvrPct] = useState("3.2");
+  const [orderVal, setOrderVal] = useState("280");
+  const [marginPct, setMarginPct] = useState("55");
+  const [customScenario, setCustomScenario] = useState<PaybackScenarioItem | null>(null);
 
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    if (!loading) return;
+    setProgressIdx(0);
+    const id = window.setInterval(() => {
+      setProgressIdx((prev) => (prev < PROGRESS_STEPS.length - 1 ? prev + 1 : prev));
+    }, 1400);
+    return () => window.clearInterval(id);
+  }, [loading]);
 
-  const handleRunResearch = async (e: FormEvent) => {
+  const handleAnalyze = async (e: FormEvent, forceRefresh = false) => {
     e.preventDefault();
+    if (!keyword.trim()) return;
     onError(null);
-    setRunning(true);
+    setLoading(true);
+    setCustomScenario(null);
     try {
-      const created = await api.runResearch({
-        brief_text: briefText.trim(),
-        market: "Hong Kong",
-        platform,
-        deliverable,
-        full_budget_hkd: Number(fullBudget) || 20000,
-        test_budget_hkd: Number(testBudget) || 12000,
-        mode,
-        hybrid_consent: mode === "hybrid" && hybridConsent,
+      const res = await api.analyzeCampaign({
+        sector,
+        keyword: keyword.trim(),
+        budget_hkd: Math.max(3000, Number(budgetHkd) || 20000),
+        goal,
+        language,
+        force_refresh: forceRefresh,
       });
-      setActiveRun(created);
-      setScenario(created.allocation_result.default_scenario);
-      setRuns((prev) => [created, ...prev]);
+      setRunId(res.run_id);
+      setCachedHit(res.cached);
+      setReport(res.report);
     } catch (err) {
-      onError(err instanceof ApiError ? err.message : "Research run failed");
+      onError(err instanceof ApiError ? err.message : "Failed to analyze campaign");
     } finally {
-      setRunning(false);
+      setLoading(false);
+    }
+  };
+
+  const handleUpgradeQuote = async (creatorName: string) => {
+    if (!runId) return;
+    setUpgradingQuote(true);
+    onError(null);
+    try {
+      const res = await api.upgradeKolQuote(runId, creatorName, Math.max(500, Number(quoteInput) || 10000));
+      setReport(res.report);
+      setEditingCreator(null);
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "Failed to upgrade quote");
+    } finally {
+      setUpgradingQuote(false);
     }
   };
 
   const handleRecalcScenario = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeRun) return;
+    if (!report) return;
     onError(null);
     try {
       const res = await api.calculateScenario({
-        impressions: activeRun.allocation_result.full_plan.estimated_impressions,
+        impressions: report.executive_summary.expected_impressions,
         ctr: (Number(ctrPct) || 0) / 100,
         cvr: (Number(cvrPct) || 0) / 100,
-        value_per_conversion_hkd: Number(convVal) || 0,
-        spend_hkd: activeRun.allocation_result.full_plan.total_allocated_hkd,
+        value_per_conversion_hkd: Number(orderVal) || 0,
+        spend_hkd: report.executive_summary.allocated_budget_hkd,
         contribution_margin: (Number(marginPct) || 0) / 100,
       });
-      setScenario(res);
+      setCustomScenario(res);
     } catch (err) {
       onError(err instanceof ApiError ? err.message : "Scenario calculation failed");
     }
   };
 
-  const handleIntakeEvidence = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!evCreator.trim()) return;
-    onError(null);
-    setSavingEv(true);
-    try {
-      await api.intakeCommercialEvidence({
-        creator_name: evCreator.trim(),
-        platform,
-        deliverable,
-        market: "Hong Kong",
-        verified_linkage: true,
-        median_views: Number(evViews) || 30000,
-        interaction_rate: 0.045,
-        hk_audience_share: 0.82,
-        quote_hkd: Number(evQuote) || 10000,
-        quote_type: "firm",
-        source_reference: evRef.trim() || "Authorised Partner Intake",
-      });
-      setEvCreator("");
-      await refreshAll();
-    } catch (err) {
-      onError(err instanceof ApiError ? err.message : "Evidence intake failed");
-    } finally {
-      setSavingEv(false);
-    }
-  };
-
-  const handleWithdraw = async (id: string) => {
-    onError(null);
-    try {
-      await api.withdrawCommercialEvidence(id);
-      await refreshAll();
-    } catch (err) {
-      onError(err instanceof ApiError ? err.message : "Withdrawal failed");
-    }
-  };
-
-  const handleCreateCampaign = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newCampTitle.trim()) return;
-    setCreatingCamp(true);
-    onError(null);
-    try {
-      const created = await api.createCampaign({
-        title: newCampTitle.trim(),
-        market: "Hong Kong",
-        budget_hkd: Number(newCampBudget) || 20000,
-      });
-      onCampaignCreated(created);
-      setNewCampTitle("");
-    } catch (err) {
-      onError(err instanceof ApiError ? err.message : "Could not create campaign");
-    } finally {
-      setCreatingCamp(false);
-    }
-  };
-
   return (
-    <div className="space-y-6">
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone="blue">Harbourline Workspace</Badge>
-          <Badge tone="neutral">
-            <Building2 className="h-3 w-3" />
-            {user.company_name} ({user.company_id})
-          </Badge>
-        </div>
-        <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#09090B]">
-          Creator Intelligence & Campaign Advisor
-        </h1>
-        <p className="text-sm text-[#71717A]">
-          Observed Track A leads and AI Insights stay strictly separated from Track B commercial quotes and deterministic budget math.
-        </p>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 border-b border-[#E4E4E7] pb-2">
-        {(
-          [
-            ["advisor", "Campaign Advisor"],
-            ["discovery", `Creator Discovery (${discovery.length})`],
-            ["evidence", `Track B Commercial Evidence (${evidenceList.length})`],
-            ["campaigns", `Campaigns & Runs (${campaigns.length + runs.length})`],
-          ] as [MktTab, string][]
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setTab(key)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 cursor-pointer ${
-              tab === key
-                ? "bg-[#2563EB] text-white"
-                : "text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#09090B]"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {tab === "advisor" && (
-        <div className="space-y-6">
-          <Card className="p-5">
-            <form onSubmit={handleRunResearch} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-[#52525B]" htmlFor="brief-input">
-                  Campaign Brief (Hong Kong Market)
-                </label>
-                <textarea
-                  id="brief-input"
-                  rows={2}
-                  value={briefText}
-                  onChange={(e) => setBriefText(e.target.value)}
-                  className="w-full rounded-lg border border-[#E4E4E7] bg-white p-3 text-sm text-[#09090B] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-blue-500/15"
-                  required
-                />
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-[#52525B]">Platform</label>
-                  <select
-                    value={platform}
-                    onChange={(e) => setPlatform(e.target.value)}
-                    className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-sm"
-                  >
-                    <option value="YouTube">YouTube</option>
-                    <option value="Instagram">Instagram</option>
-                    <option value="Any">Any</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-[#52525B]">Deliverable</label>
-                  <select
-                    value={deliverable}
-                    onChange={(e) => setDeliverable(e.target.value)}
-                    className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-sm"
-                  >
-                    <option value="Dedicated Video">Dedicated Video</option>
-                    <option value="Short Video">Short Video</option>
-                    <option value="Any">Any</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-[#52525B]">Full Budget (HK$)</label>
-                  <Input
-                    type="number"
-                    min={1000}
-                    step={1000}
-                    value={fullBudget}
-                    onChange={(e) => setFullBudget(e.target.value)}
-                    className="tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-[#52525B]">Test Budget (HK$)</label>
-                  <Input
-                    type="number"
-                    min={1000}
-                    step={1000}
-                    value={testBudget}
-                    onChange={(e) => setTestBudget(e.target.value)}
-                    className="tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-2 sm:grid-cols-3">
-                {(
-                  [
-                    ["standard", "Standard Research", "Catalogue & Track B evaluation"],
-                    ["local_agent", "Local Agent", "Bounded local tools, zero scraping"],
-                    ["hybrid", "Hybrid Research", "Optional 1 governed Core scrape"],
-                  ] as const
-                ).map(([m, title, desc]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setMode(m)}
-                    className={`rounded-lg border p-3 text-left transition-all duration-150 cursor-pointer ${
-                      mode === m
-                        ? "border-[#2563EB] bg-blue-50/40"
-                        : "border-[#E4E4E7] hover:bg-[#FAFAFA]"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold text-[#09090B]">{title}</div>
-                    <div className="text-[11px] text-[#71717A]">{desc}</div>
-                  </button>
-                ))}
-              </div>
-
-              {mode === "hybrid" && (
-                <label className="flex items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50/40 p-3 text-xs text-[#09090B] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={hybridConsent}
-                    onChange={(e) => setHybridConsent(e.target.checked)}
-                    className="mt-0.5"
-                  />
-                  <span>
-                    <strong>Acquisition Consent (UC-12):</strong> Authorise 1 bounded Collection Core job to refresh public Track A discovery leads. Track B paid eligibility remains strictly unchanged.
-                  </span>
-                </label>
-              )}
-
-              <Button type="submit" disabled={running}>
-                <Compass className="h-4 w-4" />
-                {running ? "Evaluating Evidence…" : "Confirm Criteria & Run Research"}
-              </Button>
-            </form>
-          </Card>
-
-          {activeRun && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone="blue">Run {activeRun.id.slice(0, 8)}</Badge>
-                  <Badge tone={activeRun.phase === "completed" ? "emerald" : "amber"}>
-                    {activeRun.phase}
-                  </Badge>
-                  <Badge tone="neutral">Mode: {activeRun.mode}</Badge>
-                  {activeRun.linked_job_id && (
-                    <Badge tone="emerald">
-                      Linked Core Job: {activeRun.linked_job_id.slice(0, 8)}
-                    </Badge>
-                  )}
-                </div>
-                <a
-                  href={`/api/harbourline/research/runs/${activeRun.id}/export`}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Export Report (JSON)
-                </a>
-              </div>
-
-              <p className="rounded-lg border border-[#E4E4E7] bg-white px-4 py-2.5 text-xs text-[#52525B]">
-                {activeRun.findings.hybrid_note} · Track A leads available:{" "}
-                <strong className="tabular-nums text-[#09090B]">
-                  {activeRun.findings.track_a_leads_available}
-                </strong>{" "}
-                · Eligible Track B placements:{" "}
-                <strong className="tabular-nums text-[#09090B]">
-                  {activeRun.findings.eligible_commercial_count}
-                </strong>
-              </p>
-
-              <div className="grid gap-4 md:grid-cols-2">
-                {(
-                  [
-                    ["Full Budget Plan (Deterministic DP)", activeRun.allocation_result.full_plan],
-                    ["Test Budget Plan (Deterministic DP)", activeRun.allocation_result.test_plan],
-                  ] as const
-                ).map(([heading, plan]) => (
-                  <Card key={heading} className="space-y-3 p-5">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-semibold text-[#09090B]">{heading}</h3>
-                      <Badge tone={plan.status === "optimal" ? "emerald" : "amber"}>
-                        {plan.status}
-                      </Badge>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 rounded-lg bg-[#FAFAFA] p-3 text-xs border border-[#F4F4F5]">
-                      <div>
-                        <div className="text-[#71717A]">Allocated / Cap</div>
-                        <div className="font-semibold tabular-nums text-[#09090B]">
-                          HK${plan.total_allocated_hkd.toLocaleString()} / HK$
-                          {plan.budget_hkd.toLocaleString()}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[#71717A]">Est. Impressions</div>
-                        <div className="font-semibold tabular-nums text-[#09090B]">
-                          {plan.estimated_impressions.toLocaleString()}
-                        </div>
-                      </div>
-                    </div>
-
-                    {plan.selected.length > 0 ? (
-                      <div className="divide-y divide-[#F4F4F5]">
-                        {plan.selected.map((s) => (
-                          <div
-                            key={s.evidence_id}
-                            className="flex items-center justify-between py-2 text-xs"
-                          >
-                            <div>
-                              <div className="font-medium text-[#09090B]">{s.creator_name}</div>
-                              <div className="text-[11px] text-[#71717A]">
-                                {s.platform} · {s.deliverable} · HK share{" "}
-                                {Math.round(s.hk_audience_share * 100)}%
-                              </div>
-                            </div>
-                            <span className="font-semibold tabular-nums text-[#09090B]">
-                              HK${s.quote_hkd.toLocaleString()}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[#71717A]">
-                        No eligible Track B placements fit this budget.
-                      </p>
-                    )}
-                  </Card>
-                ))}
-              </div>
-
-              {activeRun.findings.excluded_commercial.length > 0 && (
-                <Card className="space-y-2 border-amber-200 bg-amber-50/30 p-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#09090B]">
-                    <ShieldAlert className="h-4 w-4 text-[#D97706]" />
-                    Excluded from Paid Allocation (Preserved as Research Leads)
-                  </div>
-                  <div className="space-y-1.5">
-                    {activeRun.findings.excluded_commercial.map((ex) => (
-                      <div
-                        key={ex.evidence_id}
-                        className="flex flex-wrap items-center justify-between gap-2 text-xs"
-                      >
-                        <span className="font-medium text-[#09090B]">{ex.creator_name}</span>
-                        <div className="flex flex-wrap gap-1">
-                          {ex.reasons.map((r, i) => (
-                            <Badge key={i} tone="amber">
-                              {r}
-                            </Badge>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </Card>
-              )}
-
-              <Card className="space-y-4 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Calculator className="h-4 w-4 text-[#2563EB]" />
-                    <h3 className="text-sm font-semibold text-[#09090B]">
-                      ROAS & Contribution ROI Scenario Calculator
-                    </h3>
-                  </div>
-                  <Badge tone="neutral">Assumption-Based Scenario (Not a Forecast)</Badge>
-                </div>
-
-                <form onSubmit={handleRecalcScenario} className="grid gap-3 sm:grid-cols-5">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-[#52525B]">CTR (%)</label>
-                    <Input
-                      type="number"
-                      step="0.1"
-                      value={ctrPct}
-                      onChange={(e) => setCtrPct(e.target.value)}
-                      className="tabular-nums"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-[#52525B]">CVR (%)</label>
-                    <Input
-                      type="number"
-                      step="0.1"
-                      value={cvrPct}
-                      onChange={(e) => setCvrPct(e.target.value)}
-                      className="tabular-nums"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-[#52525B]">
-                      Value / Conv (HK$)
-                    </label>
-                    <Input
-                      type="number"
-                      step="10"
-                      value={convVal}
-                      onChange={(e) => setConvVal(e.target.value)}
-                      className="tabular-nums"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-[#52525B]">Margin (%)</label>
-                    <Input
-                      type="number"
-                      step="1"
-                      value={marginPct}
-                      onChange={(e) => setMarginPct(e.target.value)}
-                      className="tabular-nums"
-                    />
-                  </div>
-                  <div className="flex items-end">
-                    <Button type="submit" variant="secondary" className="w-full">
-                      Recalculate
-                    </Button>
-                  </div>
-                </form>
-
-                {scenario && (
-                  <div className="grid gap-3 sm:grid-cols-4">
-                    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
-                      <div className="text-[11px] text-[#71717A]">Expected Clicks</div>
-                      <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
-                        {scenario.expected_clicks.toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
-                      <div className="text-[11px] text-[#71717A]">Attributed Revenue</div>
-                      <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
-                        HK${scenario.attributed_revenue_hkd.toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
-                      <div className="text-[11px] text-[#71717A]">ROAS</div>
-                      <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
-                        {scenario.roas != null ? `${scenario.roas.toFixed(2)}×` : "—"}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3">
-                      <div className="text-[11px] text-[#71717A]">Contribution ROI</div>
-                      <div className="mt-1 text-base font-semibold tabular-nums text-[#09090B]">
-                        {scenario.contribution_roi != null
-                          ? `${(scenario.contribution_roi * 100).toFixed(1)}%`
-                          : "—"}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </Card>
+    <div className="space-y-8">
+      {/* Google Trends-Style Advertiser Hero */}
+      <Card className="overflow-hidden border-[#E4E4E7] bg-white p-6 sm:p-8">
+        <div className="mx-auto max-w-4xl space-y-6">
+          <div className="space-y-2 text-center">
+            <div className="inline-flex items-center gap-2">
+              <Badge tone="blue">Harbourline Advertiser Intelligence</Badge>
+              <Badge tone="neutral">
+                <Building2 className="h-3 w-3" />
+                {user.company_name}
+              </Badge>
             </div>
-          )}
-        </div>
-      )}
-
-      {tab === "discovery" && (
-        <div className="space-y-4">
-          <div className="relative max-w-md">
-            <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[#A1A1AA]" />
-            <Input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search creators, topics, or Cantonese titles…"
-              className="pl-9"
-            />
+            <h1 className="text-2xl font-semibold tracking-tight text-[#09090B] sm:text-3xl">
+              Explore KOLs, Platforms & ROI for Your Next Campaign
+            </h1>
+            <p className="text-sm text-[#71717A]">
+              Pick your sector and product keyword. Harbourline automatically scrapes live HK creators & media, computes your optimal budget split, and estimates payback time.
+            </p>
           </div>
 
-          {discovery.length === 0 ? (
-            <Card className="p-8 text-center text-sm text-[#71717A]">
-              No scraped Track A creator leads yet. Run Collection Core or a Hybrid Research run first.
-            </Card>
-          ) : (
-            <div className="grid gap-4 md:grid-cols-2">
-              {discovery.map((item) => (
-                <Card key={item.record_id} className="space-y-3 p-5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone="emerald">Observed (Track A)</Badge>
-                    {item.ai_insight && (
-                      <Badge tone="amber">
-                        <Sparkles className="h-3 w-3" />
-                        AI Insight ({item.ai_insight.status})
-                      </Badge>
-                    )}
-                    {item.commercial_track_b ? (
-                      <Badge tone="blue">
-                        Commercial (Track B · {item.commercial_track_b.quote_type})
-                      </Badge>
-                    ) : (
-                      <Badge tone="neutral" title="No authorised Track B quote for this company">
-                        Unpriced Lead
-                      </Badge>
-                    )}
-                  </div>
-
-                  <div>
-                    <h3 className="text-sm font-semibold text-[#09090B]">
-                      {item.observed_track_a.title}
-                    </h3>
-                    <p className="mt-0.5 text-xs text-[#71717A]">
-                      {item.observed_track_a.creator ?? "—"} · Views:{" "}
-                      <span className="tabular-nums">
-                        {item.observed_track_a.views != null
-                          ? item.observed_track_a.views.toLocaleString()
-                          : "—"}
-                      </span>{" "}
-                      · {item.observed_track_a.published_at ?? "—"}
-                    </p>
-                  </div>
-
-                  {item.ai_insight?.summary && (
-                    <p className="rounded-lg bg-amber-50/50 p-2.5 text-xs text-[#52525B]">
-                      {item.ai_insight.summary}
-                    </p>
-                  )}
-
-                  <div className="flex items-center justify-between border-t border-[#F4F4F5] pt-2.5 text-xs">
-                    <span className="text-[#71717A]">Track B Quote</span>
-                    <span className="font-semibold tabular-nums text-[#09090B]">
-                      {item.commercial_track_b?.quote_hkd != null
-                        ? `HK$${item.commercial_track_b.quote_hkd.toLocaleString()}`
-                        : "—"}
-                    </span>
-                  </div>
-                </Card>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === "evidence" && (
-        <div className="space-y-4">
-          <Card className="p-5">
-            <h2 className="text-sm font-semibold text-[#09090B]">
-              Authorised Partner Evidence Intake (UC-13 · Track B)
-            </h2>
-            <form onSubmit={handleIntakeEvidence} className="mt-3 grid gap-3 sm:grid-cols-5">
-              <Input
-                placeholder="Creator name"
-                value={evCreator}
-                onChange={(e) => setEvCreator(e.target.value)}
-                required
-              />
-              <Input
-                type="number"
-                placeholder="Firm Quote (HK$)"
-                value={evQuote}
-                onChange={(e) => setEvQuote(e.target.value)}
-                className="tabular-nums"
-                required
-              />
-              <Input
-                type="number"
-                placeholder="Median Views"
-                value={evViews}
-                onChange={(e) => setEvViews(e.target.value)}
-                className="tabular-nums"
-                required
-              />
-              <Input
-                placeholder="Partner source reference"
-                value={evRef}
-                onChange={(e) => setEvRef(e.target.value)}
-                required
-              />
-              <Button type="submit" disabled={savingEv}>
-                <Plus className="h-4 w-4" />
-                {savingEv ? "Saving…" : "Add Firm Quote"}
-              </Button>
-            </form>
-          </Card>
-
-          <div className="space-y-2.5">
-            {evidenceList.map((ev) => (
-              <Card key={ev.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-[#09090B]">{ev.creator_name}</span>
-                    <Badge tone={ev.quote_type === "firm" ? "blue" : "amber"}>
-                      {ev.quote_type}
-                    </Badge>
-                    {ev.verified_linkage ? (
-                      <Badge tone="emerald">
-                        <CheckCircle2 className="h-3 w-3" />
-                        Verified Linkage
-                      </Badge>
-                    ) : (
-                      <Badge tone="rose">Unverified</Badge>
-                    )}
-                    {ev.withdrawn_at && <Badge tone="rose">Withdrawn</Badge>}
-                  </div>
-                  <p className="text-xs text-[#71717A]">
-                    {ev.platform} · {ev.deliverable} · Quote:{" "}
-                    <strong className="tabular-nums text-[#09090B]">
-                      {ev.quote_hkd != null ? `HK$${ev.quote_hkd.toLocaleString()}` : "—"}
-                    </strong>{" "}
-                    · Median views:{" "}
-                    <span className="tabular-nums">
-                      {ev.median_views != null ? ev.median_views.toLocaleString() : "—"}
-                    </span>{" "}
-                    · {ev.source_reference}
-                  </p>
-                </div>
-
-                {!ev.withdrawn_at && (
-                  <Button variant="secondary" size="sm" onClick={() => void handleWithdraw(ev.id)}>
-                    <Ban className="h-3.5 w-3.5" />
-                    Withdraw
-                  </Button>
-                )}
-              </Card>
+          {/* Sector Pills */}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {SECTORS.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => {
+                  setSector(s.id);
+                  setKeyword(s.sample);
+                }}
+                className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all duration-150 cursor-pointer ${
+                  sector === s.id
+                    ? "border-[#2563EB] bg-[#2563EB] text-white shadow-xs"
+                    : "border-[#E4E4E7] bg-[#FAFAFA] text-[#52525B] hover:border-[#D4D4D8] hover:bg-white"
+                }`}
+              >
+                {s.label}
+              </button>
             ))}
           </div>
-        </div>
-      )}
 
-      {tab === "campaigns" && (
-        <div className="space-y-6">
-          <Card className="p-5">
-            <form onSubmit={handleCreateCampaign} className="flex flex-wrap items-end gap-3">
-              <div className="min-w-[260px] flex-1 space-y-1">
-                <label className="text-xs font-medium text-[#52525B]" htmlFor="campaign-title">
-                  New campaign brief title
-                </label>
+          {/* Main Search Form */}
+          <form onSubmit={(e) => void handleAnalyze(e, false)} className="space-y-3">
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute top-2.5 left-3.5 h-4 w-4 text-[#A1A1AA]" />
                 <Input
-                  id="campaign-title"
-                  placeholder="e.g. Causeway Bay Ramen Launch — Cantonese YouTube"
-                  value={newCampTitle}
-                  onChange={(e) => setNewCampTitle(e.target.value)}
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  placeholder="Enter product, dish, or topic (e.g. 深水埗點心, 香港防曬, 咖啡機)…"
+                  className="h-10 pl-10 text-sm"
                   required
                 />
               </div>
-              <div className="w-40 space-y-1">
-                <label className="text-xs font-medium text-[#52525B]" htmlFor="campaign-budget">
-                  Budget (HK$)
+              <Button type="submit" disabled={loading} className="h-10 px-6">
+                <TrendingUp className="h-4 w-4" />
+                {loading ? "Analyzing Live Market…" : "Analyze & Find KOLs"}
+              </Button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#71717A]">
+                  Campaign Budget (HK$)
                 </label>
                 <Input
-                  id="campaign-budget"
                   type="number"
-                  min={1000}
+                  min={3000}
                   step={1000}
-                  value={newCampBudget}
-                  onChange={(e) => setNewCampBudget(e.target.value)}
+                  value={budgetHkd}
+                  onChange={(e) => setBudgetHkd(e.target.value)}
                   className="tabular-nums"
                   required
                 />
               </div>
-              <Button type="submit" disabled={creatingCamp}>
-                <Plus className="h-4 w-4" />
-                {creatingCamp ? "Saving…" : "Create Campaign"}
-              </Button>
-            </form>
-          </Card>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#71717A]">Primary Goal</label>
+                <select
+                  value={goal}
+                  onChange={(e) =>
+                    setGoal(e.target.value as "awareness" | "conversions" | "store_visits")
+                  }
+                  className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-sm text-[#09090B]"
+                >
+                  <option value="conversions">Sales & Conversions (ROI Focus)</option>
+                  <option value="store_visits">Local Store Visits (HK Footfall)</option>
+                  <option value="awareness">Brand Awareness & Reach</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#71717A]">Market & Language</label>
+                <select
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value as "Cantonese" | "English")}
+                  className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-sm text-[#09090B]"
+                >
+                  <option value="Cantonese">Hong Kong · Cantonese (廣東話)</option>
+                  <option value="English">Hong Kong · English</option>
+                </select>
+              </div>
+            </div>
+          </form>
 
-          <div className="grid gap-4 md:grid-cols-2">
-            {campaigns.map((c) => (
-              <Card key={c.id} className="p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="space-y-1">
-                    <h3 className="text-sm font-semibold text-[#09090B]">{c.title}</h3>
-                    <p className="text-xs text-[#71717A]">
-                      {c.market} · <span className="font-mono">{c.company_id}</span>
-                    </p>
-                  </div>
-                  <Badge tone="neutral">{c.status}</Badge>
-                </div>
-                <div className="mt-4 flex items-center justify-between border-t border-[#F4F4F5] pt-3 text-xs">
-                  <span className="text-[#71717A]">Planned budget</span>
-                  <span className="font-semibold tabular-nums text-[#09090B]">
-                    HK${c.budget_hkd.toLocaleString()}
-                  </span>
-                </div>
-              </Card>
-            ))}
+          {loading && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs font-medium text-[#1D4ED8]">
+                <span>{PROGRESS_STEPS[progressIdx]}</span>
+                <span className="tabular-nums">
+                  Step {progressIdx + 1} / {PROGRESS_STEPS.length}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-blue-100">
+                <div
+                  className="h-full rounded-full bg-[#2563EB] transition-all duration-500 ease-out"
+                  style={{ width: `${((progressIdx + 1) / PROGRESS_STEPS.length) * 100}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* Full Paid-Grade Decision Report */}
+      {report && runId && (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="blue">{report.query.sector}</Badge>
+              <Badge tone="neutral">Keyword: {report.query.keyword}</Badge>
+              <Badge tone="emerald">
+                {report.provenance.kol_videos_scraped} live KOL videos ·{" "}
+                {report.provenance.hk_editorial_articles_scraped} HK articles
+              </Badge>
+              {cachedHit && <Badge tone="neutral">Cached (15m)</Badge>}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={loading}
+                onClick={(e) => void handleAnalyze(e, true)}
+              >
+                Live Refresh
+              </Button>
+              <a
+                href={`/api/harbourline/analyze/${runId}/export?format=html`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#09090B] px-3 text-xs font-medium text-white hover:bg-[#27272A]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Printable Proposal
+              </a>
+              <a
+                href={`/api/harbourline/analyze/${runId}/export?format=json`}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
+              >
+                JSON
+              </a>
+            </div>
           </div>
 
-          {runs.length > 0 && (
-            <Card className="p-5">
-              <h2 className="text-sm font-semibold text-[#09090B]">Saved Research Runs</h2>
-              <div className="mt-3 divide-y divide-[#F4F4F5]">
-                {runs.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
-                  >
-                    <div>
-                      <div className="font-medium text-[#09090B]">{r.brief_text}</div>
-                      <div className="text-[#71717A]">
-                        Mode: {r.mode} · Phase: {r.phase} · Full allocated: HK$
-                        {r.allocation_result.full_plan.total_allocated_hkd.toLocaleString()}
+          {/* 1. Executive KPI Strip */}
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            <Card className="p-4">
+              <div className="text-xs text-[#71717A]">Best Platform</div>
+              <div className="mt-1.5 text-lg font-semibold text-[#09090B]">
+                {report.executive_summary.recommended_platform}
+              </div>
+              <div className="mt-1 text-[11px] text-[#059669]">Highest fit for {report.query.sector}</div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-[#71717A]">Optimal Spend</div>
+              <div className="mt-1.5 text-lg font-semibold tabular-nums text-[#09090B]">
+                HK${report.executive_summary.allocated_budget_hkd.toLocaleString()}
+              </div>
+              <div className="mt-1 text-[11px] text-[#71717A]">
+                Across {report.executive_summary.selected_kol_count} KOL placement(s)
+              </div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-[#71717A]">Expected Clicks</div>
+              <div className="mt-1.5 text-lg font-semibold tabular-nums text-[#09090B]">
+                {report.executive_summary.expected_clicks.toLocaleString()}
+              </div>
+              <div className="mt-1 text-[11px] tabular-nums text-[#71717A]">
+                Est. {report.executive_summary.expected_conversions.toLocaleString()} conversions
+              </div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-[#71717A]">Base ROAS / ROI</div>
+              <div className="mt-1.5 text-lg font-semibold tabular-nums text-[#09090B]">
+                {report.executive_summary.expected_roas != null
+                  ? `${report.executive_summary.expected_roas.toFixed(2)}×`
+                  : "—"}
+              </div>
+              <div className="mt-1 text-[11px] tabular-nums text-[#71717A]">
+                ROI:{" "}
+                {report.executive_summary.expected_roi != null
+                  ? `${(report.executive_summary.expected_roi * 100).toFixed(1)}%`
+                  : "—"}
+              </div>
+            </Card>
+            <Card className="border-blue-200 bg-blue-50/30 p-4">
+              <div className="flex items-center gap-1 text-xs font-medium text-[#1D4ED8]">
+                <Clock className="h-3.5 w-3.5" />
+                Est. Payback Time
+              </div>
+              <div className="mt-1.5 text-lg font-semibold tabular-nums text-[#09090B]">
+                {report.executive_summary.payback_days != null
+                  ? `${report.executive_summary.payback_days} days`
+                  : "> 180 days"}
+              </div>
+              <div className="mt-1 text-[11px] tabular-nums text-[#52525B]">
+                {report.executive_summary.payback_weeks != null
+                  ? `≈ ${report.executive_summary.payback_weeks} weeks to break even`
+                  : "Adjust margin / CVR below"}
+              </div>
+            </Card>
+          </div>
+
+          {/* 2. Platform Strategy Matrix + Sector Trend Heat */}
+          <div className="grid gap-4 lg:grid-cols-3">
+            <Card className="space-y-3 p-5 lg:col-span-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-[#2563EB]" />
+                  <h2 className="text-sm font-semibold text-[#09090B]">
+                    Which Social Media Platform to Advertise On
+                  </h2>
+                </div>
+                <Badge tone="neutral">HK Market Benchmark</Badge>
+              </div>
+              <div className="divide-y divide-[#F4F4F5]">
+                {report.platform_matrix.map((p, idx) => (
+                  <div key={p.platform} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-[#09090B]">{p.platform}</span>
+                        {idx === 0 && <Badge tone="emerald">Top Pick</Badge>}
+                      </div>
+                      <p className="text-xs text-[#71717A]">{p.strength}</p>
+                    </div>
+                    <div className="flex items-center gap-4 text-xs">
+                      <div className="text-right">
+                        <div className="text-[11px] text-[#71717A]">Est. CPM</div>
+                        <div className="font-semibold tabular-nums">HK${p.est_cpm_hkd}</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[11px] text-[#71717A]">Est. CTR</div>
+                        <div className="font-semibold tabular-nums">{p.est_ctr_pct}%</div>
+                      </div>
+                      <div className="w-16 text-right">
+                        <div className="text-[11px] text-[#71717A]">Fit Score</div>
+                        <div className="font-semibold tabular-nums text-[#2563EB]">
+                          {p.fit_score}/100
+                        </div>
                       </div>
                     </div>
-                    <a
-                      href={`/api/harbourline/research/runs/${r.id}/export`}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Export
-                    </a>
                   </div>
                 ))}
               </div>
             </Card>
-          )}
+
+            <Card className="space-y-3 p-5">
+              <div className="flex items-center gap-2">
+                <Flame className="h-4 w-4 text-[#D97706]" />
+                <h2 className="text-sm font-semibold text-[#09090B]">Sector Heat & HK Signals</h2>
+              </div>
+              <div className="grid grid-cols-2 gap-2 rounded-lg border border-[#F4F4F5] bg-[#FAFAFA] p-3 text-xs">
+                <div>
+                  <div className="text-[#71717A]">Live Signals</div>
+                  <div className="font-semibold tabular-nums text-[#09090B]">
+                    {report.sector_trends.signal_count}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#71717A]">Median KOL Views</div>
+                  <div className="font-semibold tabular-nums text-[#09090B]">
+                    {report.sector_trends.median_kol_views != null
+                      ? report.sector_trends.median_kol_views.toLocaleString()
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-[#71717A]">Winning Formats</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {report.sector_trends.recommended_formats.map((f) => (
+                    <Badge key={f} tone="blue">
+                      {f}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+              {report.sector_trends.editorial_headlines.length > 0 && (
+                <div className="space-y-1.5 border-t border-[#F4F4F5] pt-2.5">
+                  <div className="text-[11px] font-medium text-[#71717A]">Live HK Media Buzz</div>
+                  {report.sector_trends.editorial_headlines.slice(0, 3).map((h, i) => (
+                    <a
+                      key={i}
+                      href={h.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex items-start justify-between gap-2 text-xs text-[#09090B] hover:text-[#2563EB]"
+                    >
+                      <span className="line-clamp-1">{h.title}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[#A1A1AA]" />
+                    </a>
+                  ))}
+                </div>
+              )}
+            </Card>
+          </div>
+
+          {/* 3. Top KOL Recommendations */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-[#09090B]">
+                Recommended KOLs ({report.kol_recommendations.length})
+              </h2>
+              {!report.provenance.ai_configured && (
+                <Badge tone="amber">
+                  AI Rationale Unconfigured — add LLM_API_KEY in .env for Gemini insights
+                </Badge>
+              )}
+            </div>
+
+            {report.kol_recommendations.length === 0 ? (
+              <Card className="p-6 text-center text-sm text-[#71717A]">
+                No live YouTube KOL videos were returned for this query. Try a broader Hong Kong keyword.
+              </Card>
+            ) : (
+              <div className="grid gap-4 md:grid-cols-2">
+                {report.kol_recommendations.map((kol) => (
+                  <Card key={kol.record_id} className="space-y-3 p-5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-semibold text-[#09090B]">
+                            {kol.creator_name}
+                          </span>
+                          <Badge tone="emerald">Observed · {kol.platform}</Badge>
+                          {kol.pricing_basis === "verified_track_b" ? (
+                            <Badge tone="blue">
+                              <CheckCircle2 className="h-3 w-3" />
+                              Verified Quote (Track B)
+                            </Badge>
+                          ) : (
+                            <Badge tone="amber">Market Estimate</Badge>
+                          )}
+                        </div>
+                        <a
+                          href={kol.sample_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-[#52525B] hover:text-[#2563EB]"
+                        >
+                          <span className="line-clamp-1">{kol.sample_title}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="text-sm font-semibold tabular-nums text-[#09090B]">
+                          HK${kol.quote_hkd.toLocaleString()}
+                        </div>
+                        <div className="text-[11px] tabular-nums text-[#71717A]">
+                          {kol.observed_views != null
+                            ? `${kol.observed_views.toLocaleString()} views`
+                            : "— views"}
+                        </div>
+                      </div>
+                    </div>
+
+                    {kol.ai_insight ? (
+                      <div className="rounded-lg border border-amber-200/70 bg-amber-50/40 p-3 text-xs space-y-1">
+                        <div className="flex items-center gap-1.5 font-medium text-[#92400E]">
+                          <Sparkles className="h-3.5 w-3.5" />
+                          AI Commercial Fit ({kol.ai_insight.hk_relevance_score ?? "—"}/100)
+                        </div>
+                        <p className="text-[#52525B]">{kol.ai_insight.summary}</p>
+                        {kol.ai_insight.brand_fit_notes && (
+                          <p className="text-[#09090B]">{kol.ai_insight.brand_fit_notes}</p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-[#F4F4F5] bg-[#FAFAFA] px-3 py-2 text-[11px] text-[#71717A]">
+                        Suggested format: <strong className="text-[#09090B]">{kol.recommended_format}</strong> · AI rationale unconfigured (requires <code className="font-mono">LLM_API_KEY</code>)
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F4F4F5] pt-2.5 text-xs">
+                      <span className="text-[#71717A]">
+                        {kol.published_at || "Recent"} · HK share{" "}
+                        <span className="tabular-nums">
+                          {Math.round(kol.hk_audience_share * 100)}%
+                        </span>
+                      </span>
+
+                      {editingCreator === kol.creator_name ? (
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            type="number"
+                            value={quoteInput}
+                            onChange={(e) => setQuoteInput(e.target.value)}
+                            className="h-7 w-24 text-xs tabular-nums"
+                          />
+                          <Button
+                            size="sm"
+                            disabled={upgradingQuote}
+                            onClick={() => void handleUpgradeQuote(kol.creator_name)}
+                          >
+                            Save
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setEditingCreator(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setEditingCreator(kol.creator_name);
+                            setQuoteInput(String(kol.quote_hkd));
+                          }}
+                        >
+                          Enter Actual Quote
+                        </Button>
+                      )}
+                    </div>
+                  </Card>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 4. Sensitivity Scenarios (Conservative / Base / Optimistic) & Payback */}
+          <Card className="space-y-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Calculator className="h-4 w-4 text-[#2563EB]" />
+                <h2 className="text-sm font-semibold text-[#09090B]">
+                  ROI & Payback Period Sensitivity (Conservative / Base / Optimistic)
+                </h2>
+              </div>
+              <Badge tone="neutral">Deterministic Scenario Math</Badge>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-3">
+              {(
+                [
+                  report.scenarios.conservative,
+                  report.scenarios.base,
+                  report.scenarios.optimistic,
+                ] as PaybackScenarioItem[]
+              ).map((sc) => (
+                <div
+                  key={sc.label}
+                  className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-2 text-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#09090B]">{sc.label}</span>
+                    <Badge tone={sc.breaks_even_in_window ? "emerald" : "amber"}>
+                      {sc.payback_days != null ? `${sc.payback_days}d payback` : "No 30d breakeven"}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <div className="text-[#71717A]">Clicks / Conv</div>
+                      <div className="font-semibold tabular-nums text-[#09090B]">
+                        {sc.expected_clicks.toLocaleString()} / {sc.expected_conversions}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#71717A]">Revenue</div>
+                      <div className="font-semibold tabular-nums text-[#09090B]">
+                        HK${sc.attributed_revenue_hkd.toLocaleString()}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#71717A]">ROAS</div>
+                      <div className="font-semibold tabular-nums text-[#09090B]">
+                        {sc.roas != null ? `${sc.roas.toFixed(2)}×` : "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#71717A]">Contribution ROI</div>
+                      <div className="font-semibold tabular-nums text-[#09090B]">
+                        {sc.contribution_roi != null
+                          ? `${(sc.contribution_roi * 100).toFixed(1)}%`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <form
+              onSubmit={handleRecalcScenario}
+              className="grid gap-3 border-t border-[#F4F4F5] pt-4 sm:grid-cols-5"
+            >
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#52525B]">Custom CTR (%)</label>
+                <Input
+                  type="number"
+                  step="0.1"
+                  value={ctrPct}
+                  onChange={(e) => setCtrPct(e.target.value)}
+                  className="tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#52525B]">Custom CVR (%)</label>
+                <Input
+                  type="number"
+                  step="0.1"
+                  value={cvrPct}
+                  onChange={(e) => setCvrPct(e.target.value)}
+                  className="tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#52525B]">Avg Order (HK$)</label>
+                <Input
+                  type="number"
+                  step="10"
+                  value={orderVal}
+                  onChange={(e) => setOrderVal(e.target.value)}
+                  className="tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#52525B]">Margin (%)</label>
+                <Input
+                  type="number"
+                  step="1"
+                  value={marginPct}
+                  onChange={(e) => setMarginPct(e.target.value)}
+                  className="tabular-nums"
+                />
+              </div>
+              <div className="flex items-end">
+                <Button type="submit" variant="secondary" className="w-full">
+                  Simulate Custom
+                </Button>
+              </div>
+            </form>
+
+            {customScenario && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50/40 px-4 py-2.5 text-xs text-[#09090B]">
+                <strong>Custom Simulation:</strong>{" "}
+                <span className="tabular-nums">
+                  {customScenario.expected_clicks.toLocaleString()} clicks · HK$
+                  {customScenario.attributed_revenue_hkd.toLocaleString()} revenue · ROAS{" "}
+                  {customScenario.roas != null ? `${customScenario.roas.toFixed(2)}×` : "—"} ·
+                  Payback:{" "}
+                  {customScenario.payback_days != null
+                    ? `${customScenario.payback_days} days (${customScenario.payback_weeks} weeks)`
+                    : "> 180 days"}
+                </span>
+              </div>
+            )}
+          </Card>
+
+          {/* 5. Phased Execution Timeline (Weeks 1-4) */}
+          <Card className="space-y-3 p-5">
+            <div className="flex items-center gap-2">
+              <Calendar className="h-4 w-4 text-[#2563EB]" />
+              <h2 className="text-sm font-semibold text-[#09090B]">
+                Phased Campaign Launch & Payback Timeline (Test → Scale)
+              </h2>
+            </div>
+            <div className="grid gap-3 md:grid-cols-4">
+              {report.launch_timeline.map((step) => (
+                <div
+                  key={step.week}
+                  className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-1"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[#2563EB]">{step.week}</span>
+                    {step.budget_share_pct > 0 && (
+                      <Badge tone="blue" className="tabular-nums">
+                        {step.budget_share_pct}% spend
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="text-xs font-semibold text-[#09090B]">{step.phase}</div>
+                  <p className="text-[11px] text-[#52525B]">{step.action}</p>
+                </div>
+              ))}
+            </div>
+          </Card>
+
+          {/* Subtle Provenance Footer for FYP Markers */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E4E4E7] pt-3 text-[11px] text-[#71717A]">
+            <span>
+              Evidence Provenance Job ID:{" "}
+              <code className="font-mono text-[#09090B]">{report.provenance.linked_job_id}</code>
+            </span>
+            <span>
+              All raw captures & SHA-256 digests are auditable in Collection Core (Operator view).
+            </span>
+          </div>
         </div>
       )}
     </div>

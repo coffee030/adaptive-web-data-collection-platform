@@ -7,8 +7,16 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.analyzer import analyze_pending_records
 from app.celery_app import run_collection_job_task
+from app.config import settings
+from app.core.live_discovery import run_live_keyword_scrape
 from app.db import get_db
+from app.harbourline.advisor import (
+    build_decision_report,
+    compute_payback_scenario,
+    render_printable_html_report,
+)
 from app.harbourline.optimizer import (
     compute_scenario_metrics,
     optimize_budget_dp,
@@ -108,6 +116,27 @@ class ScenarioRequest(BaseModel):
     value_per_conversion_hkd: float = Field(ge=0.0, le=1_000_000.0)
     spend_hkd: float = Field(ge=0.0, le=100_000_000.0)
     contribution_margin: float = Field(ge=0.0, le=1.0)
+
+
+class AnalyzeCampaignRequest(BaseModel):
+    sector: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)
+    ] = "Dining"
+    keyword: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    budget_hkd: int = Field(default=20000, ge=3000, le=10_000_000)
+    goal: str = Field(default="conversions", pattern="^(awareness|conversions|store_visits)$")
+    language: str = Field(default="Cantonese", pattern="^(Cantonese|English)$")
+    force_refresh: bool = False
+
+
+class UpgradeQuoteRequest(BaseModel):
+    creator_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]
+    quote_hkd: int = Field(ge=500, le=5_000_000)
+    source_reference: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=160)
+    ] = "Advertiser Entered Firm Quote"
 
 
 def serialize_evidence(row: CommercialEvidence) -> CommercialEvidenceItem:
@@ -374,9 +403,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             contribution_margin=0.5,
         )
 
-        phase = (
-            "completed" if full_plan["status"] == "optimal" else "insufficient_evidence"
-        )
+        phase = "completed" if full_plan["status"] == "optimal" else "insufficient_evidence"
         confirmed_criteria = {
             "market": payload.market,
             "platform": payload.platform,
@@ -473,13 +500,210 @@ def build_harbourline_router(require_company_user) -> APIRouter:
 
     @router.post("/scenario")
     def calculate_scenario(payload: ScenarioRequest, _: CompanyUser) -> dict[str, Any]:
-        return compute_scenario_metrics(
+        return compute_payback_scenario(
+            label="Custom Scenario",
             impressions=payload.impressions,
             ctr=payload.ctr,
             cvr=payload.cvr,
             value_per_conversion_hkd=payload.value_per_conversion_hkd,
             spend_hkd=payload.spend_hkd,
             contribution_margin=payload.contribution_margin,
+        )
+
+    @router.post("/analyze", status_code=status.HTTP_201_CREATED)
+    def analyze_campaign(
+        payload: AnalyzeCampaignRequest,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+
+        if not payload.force_refresh:
+            cutoff = utcnow() - timedelta(minutes=15)
+            recent_runs = db.scalars(
+                select(ResearchRun)
+                .where(
+                    ResearchRun.company_id == user.company_id,
+                    ResearchRun.mode == "v21_live",
+                    ResearchRun.created_at >= cutoff,
+                )
+                .order_by(ResearchRun.created_at.desc())
+                .limit(10)
+            ).all()
+            for r in recent_runs:
+                c = r.confirmed_criteria
+                if (
+                    c.get("sector") == payload.sector
+                    and str(c.get("keyword", "")).lower() == payload.keyword.lower()
+                    and c.get("budget_hkd") == payload.budget_hkd
+                    and c.get("goal") == payload.goal
+                    and c.get("language") == payload.language
+                ):
+                    return {
+                        "run_id": r.id,
+                        "cached": True,
+                        "report": r.allocation_result,
+                        "created_at": r.created_at.isoformat(),
+                    }
+
+        job, scraped_records = run_live_keyword_scrape(
+            db,
+            keyword=payload.keyword,
+            sector=payload.sector,
+            language=payload.language,
+        )
+        ai_configured = bool(settings.llm_api_key.strip())
+        if ai_configured and scraped_records:
+            analyze_pending_records(db, job_id=job.id)
+
+        record_ids = [r.id for r in scraped_records]
+        insights_by_record = (
+            {
+                ins.accepted_record_id: ins
+                for ins in db.scalars(
+                    select(AIInsight).where(AIInsight.accepted_record_id.in_(record_ids))
+                ).all()
+            }
+            if record_ids
+            else {}
+        )
+        track_b_rows = list(
+            db.scalars(
+                select(CommercialEvidence)
+                .where(CommercialEvidence.company_id == user.company_id)
+                .order_by(CommercialEvidence.id.asc())
+            ).all()
+        )
+
+        report = build_decision_report(
+            sector=payload.sector,
+            keyword=payload.keyword,
+            goal=payload.goal,
+            language=payload.language,
+            budget_hkd=payload.budget_hkd,
+            records=scraped_records,
+            insights_by_record=insights_by_record,
+            track_b_rows=track_b_rows,
+            linked_job_id=job.id,
+            ai_configured=ai_configured,
+        )
+
+        run = ResearchRun(
+            company_id=user.company_id,
+            mode="v21_live",
+            phase="completed",
+            brief_text=f"[{payload.sector}] {payload.keyword} (HK${payload.budget_hkd:,})",
+            confirmed_criteria=payload.model_dump(),
+            hybrid_consent=True,
+            linked_job_id=job.id,
+            findings=report["provenance"],
+            allocation_result=report,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return {
+            "run_id": run.id,
+            "cached": False,
+            "report": report,
+            "created_at": run.created_at.isoformat(),
+        }
+
+    @router.post("/analyze/{run_id}/quote")
+    def upgrade_kol_quote(
+        run_id: str,
+        payload: UpgradeQuoteRequest,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        run = db.get(ResearchRun, run_id)
+        if run is None or run.company_id != user.company_id or not run.linked_job_id:
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+
+        c = run.confirmed_criteria
+        ev = CommercialEvidence(
+            company_id=user.company_id,
+            creator_name=payload.creator_name,
+            platform="YouTube",
+            deliverable="Dedicated Video",
+            market="Hong Kong",
+            verified_linkage=True,
+            median_views=30_000,
+            interaction_rate=0.045,
+            hk_audience_share=0.82,
+            quote_hkd=payload.quote_hkd,
+            quote_type="firm",
+            valid_until=utcnow() + timedelta(days=90),
+            source_reference=payload.source_reference,
+        )
+        db.add(ev)
+        db.commit()
+
+        records = list(
+            db.scalars(
+                select(AcceptedRecord).where(AcceptedRecord.job_id == run.linked_job_id)
+            ).all()
+        )
+        record_ids = [r.id for r in records]
+        insights_by_record = (
+            {
+                ins.accepted_record_id: ins
+                for ins in db.scalars(
+                    select(AIInsight).where(AIInsight.accepted_record_id.in_(record_ids))
+                ).all()
+            }
+            if record_ids
+            else {}
+        )
+        track_b_rows = list(
+            db.scalars(
+                select(CommercialEvidence)
+                .where(CommercialEvidence.company_id == user.company_id)
+                .order_by(CommercialEvidence.id.asc())
+            ).all()
+        )
+
+        updated_report = build_decision_report(
+            sector=str(c.get("sector", "Dining")),
+            keyword=str(c.get("keyword", "")),
+            goal=str(c.get("goal", "conversions")),
+            language=str(c.get("language", "Cantonese")),
+            budget_hkd=int(c.get("budget_hkd", 20000)),
+            records=records,
+            insights_by_record=insights_by_record,
+            track_b_rows=track_b_rows,
+            linked_job_id=run.linked_job_id,
+            ai_configured=bool(settings.llm_api_key.strip()),
+        )
+        run.allocation_result = updated_report
+        db.commit()
+        return {"run_id": run.id, "report": updated_report}
+
+    @router.get("/analyze/{run_id}/export")
+    def export_v21_proposal(
+        run_id: str,
+        user: CompanyUser,
+        db: DbSession,
+        export_format: str = Query(default="html", alias="format"),
+    ) -> Response:
+        run = db.get(ResearchRun, run_id)
+        if run is None or run.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+        if export_format == "json":
+            filename = f"harbourline_proposal_{run.id[:8]}.json"
+            return Response(
+                content=json.dumps(run.allocation_result, ensure_ascii=False, indent=2),
+                media_type="application/json",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        company_name = user.company.name if user.company else user.company_id
+        html_doc = render_printable_html_report(run.allocation_result, company_name)
+        filename = f"harbourline_proposal_{run.id[:8]}.html"
+        return Response(
+            content=html_doc,
+            media_type="text/html; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
     return router

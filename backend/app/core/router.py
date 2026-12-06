@@ -23,6 +23,7 @@ from app.models import (
     TERMINAL_JOB_STATUSES,
     AcceptedRecord,
     CollectionJob,
+    ExecutionEvent,
     JobStatus,
     ProfileVersion,
     QuarantinedRecord,
@@ -198,9 +199,7 @@ def build_core_router(require_core_user) -> APIRouter:
                 is_fixture=s.is_fixture,
                 rate_limit_ms=s.rate_limit_ms,
                 latest_profile=(
-                    serialize_profile(latest_by_source[s.id])
-                    if s.id in latest_by_source
-                    else None
+                    serialize_profile(latest_by_source[s.id]) if s.id in latest_by_source else None
                 ),
             )
             for s in sources
@@ -560,5 +559,29 @@ def build_core_router(require_core_user) -> APIRouter:
             is_truncated=is_truncated,
             raw_html_preview=raw_html,
         )
+
+    @router.get("/events")
+    def list_execution_events(
+        _: CoreUser,
+        db: DbSession,
+        job_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        stmt = select(ExecutionEvent).order_by(ExecutionEvent.occurred_at.desc()).limit(limit)
+        if job_id:
+            stmt = stmt.where(ExecutionEvent.job_id == job_id)
+        rows = db.scalars(stmt).all()
+        return [
+            {
+                "id": e.id,
+                "job_id": e.job_id,
+                "stage": e.stage,
+                "level": e.level,
+                "message": e.message,
+                "details": e.details,
+                "occurred_at": e.occurred_at.isoformat(),
+            }
+            for e in rows
+        ]
 
     return router

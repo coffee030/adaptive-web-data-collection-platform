@@ -12,6 +12,7 @@ from app.models import (  # noqa: F401
     CommercialEvidence,
     Company,
     CompanyCampaign,
+    ExecutionEvent,
     ProfileVersion,
     ProxyEndpoint,
     QuarantinedRecord,
