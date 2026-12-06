@@ -295,3 +295,52 @@ class AIInsight(Base):
     risk_flags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     analyzed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CommercialEvidence(Base):
+    __tablename__ = "commercial_evidence"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    company_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    creator_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    deliverable: Mapped[str] = mapped_column(String(64), nullable=False)
+    market: Mapped[str] = mapped_column(String(64), default="Hong Kong", nullable=False)
+    verified_linkage: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    median_views: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    interaction_rate: Mapped[float | None] = mapped_column(nullable=True)
+    hk_audience_share: Mapped[float | None] = mapped_column(nullable=True)
+    quote_hkd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quote_type: Mapped[str] = mapped_column(String(16), default="indicative", nullable=False)
+    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    withdrawn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_reference: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ResearchRun(Base):
+    __tablename__ = "research_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    company_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    phase: Mapped[str] = mapped_column(String(24), default="completed", nullable=False)
+    brief_text: Mapped[str] = mapped_column(Text, nullable=False)
+    confirmed_criteria: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    hybrid_consent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    linked_job_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("collection_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+        unique=True,
+    )
+    findings: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    allocation_result: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

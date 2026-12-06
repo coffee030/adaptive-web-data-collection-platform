@@ -185,6 +185,126 @@ export interface AIInsightItem {
   analyzed_at: string;
 }
 
+export interface DiscoveryCardItem {
+  record_id: string;
+  observed_track_a: {
+    title: string;
+    creator: string | null;
+    views: number | null;
+    published_at: string | null;
+    url: string;
+    job_id: string;
+    raw_evidence_id: string;
+    config_hash: string;
+  };
+  ai_insight: {
+    status: string;
+    provider: string;
+    model: string;
+    topics: string[];
+    language: string | null;
+    hk_relevance_score: number | null;
+    summary: string | null;
+    brand_fit_notes: string | null;
+  } | null;
+  commercial_track_b: {
+    evidence_id: string;
+    verified_linkage: boolean;
+    quote_hkd: number | null;
+    quote_type: string;
+    platform: string;
+    deliverable: string;
+    hk_audience_share: number | null;
+    source_reference: string;
+  } | null;
+}
+
+export interface CommercialEvidenceItem {
+  id: string;
+  company_id: string;
+  creator_name: string;
+  platform: string;
+  deliverable: string;
+  market: string;
+  verified_linkage: boolean;
+  median_views: number | null;
+  interaction_rate: number | null;
+  hk_audience_share: number | null;
+  quote_hkd: number | null;
+  quote_type: string;
+  valid_until: string;
+  withdrawn_at: string | null;
+  source_reference: string;
+  created_at: string;
+}
+
+export interface AllocationPlan {
+  status: string;
+  budget_hkd: number;
+  total_allocated_hkd: number;
+  unallocated_hkd: number;
+  total_utility: number;
+  estimated_impressions: number;
+  selected: {
+    evidence_id: string;
+    creator_name: string;
+    platform: string;
+    deliverable: string;
+    quote_hkd: number;
+    median_views: number;
+    hk_audience_share: number;
+    interaction_rate: number;
+    utility: number;
+    source_reference: string;
+  }[];
+}
+
+export interface ScenarioResult {
+  basis: string;
+  expected_clicks: number;
+  expected_conversions: number;
+  attributed_revenue_hkd: number;
+  roas: number | null;
+  contribution_roi: number | null;
+}
+
+export interface ResearchRunItem {
+  id: string;
+  company_id: string;
+  mode: string;
+  phase: string;
+  brief_text: string;
+  confirmed_criteria: {
+    market: string;
+    platform: string;
+    deliverable: string;
+    full_budget_hkd: number;
+    test_budget_hkd: number;
+  };
+  hybrid_consent: boolean;
+  linked_job_id: string | null;
+  findings: {
+    track_a_leads_available: number;
+    ai_insights_completed: number;
+    eligible_commercial_count: number;
+    excluded_commercial: {
+      evidence_id: string;
+      creator_name: string;
+      quote_hkd: number | null;
+      quote_type: string;
+      reasons: string[];
+    }[];
+    hybrid_note: string;
+    remaining_gaps: string[];
+  };
+  allocation_result: {
+    full_plan: AllocationPlan;
+    test_plan: AllocationPlan;
+    default_scenario: ScenarioResult;
+  };
+  created_at: string;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -262,4 +382,57 @@ export const api = {
       { method: "POST", body: JSON.stringify({ job_id: job_id ?? null }) }
     ),
   listAiInsights: () => request<AIInsightItem[]>("/api/core/ai/insights"),
+  discovery: (q?: string) =>
+    request<DiscoveryCardItem[]>(
+      q ? `/api/harbourline/discovery?q=${encodeURIComponent(q)}` : "/api/harbourline/discovery"
+    ),
+  listCommercialEvidence: () => request<CommercialEvidenceItem[]>("/api/harbourline/evidence"),
+  intakeCommercialEvidence: (payload: {
+    creator_name: string;
+    platform: string;
+    deliverable: string;
+    market: string;
+    verified_linkage: boolean;
+    median_views: number;
+    interaction_rate: number;
+    hk_audience_share: number;
+    quote_hkd: number;
+    quote_type: "firm" | "indicative";
+    source_reference: string;
+  }) =>
+    request<CommercialEvidenceItem>("/api/harbourline/evidence", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  withdrawCommercialEvidence: (id: string) =>
+    request<CommercialEvidenceItem>(`/api/harbourline/evidence/${id}/withdraw`, {
+      method: "POST",
+    }),
+  runResearch: (payload: {
+    brief_text: string;
+    market: string;
+    platform: string;
+    deliverable: string;
+    full_budget_hkd: number;
+    test_budget_hkd: number;
+    mode: "standard" | "local_agent" | "hybrid";
+    hybrid_consent: boolean;
+  }) =>
+    request<ResearchRunItem>("/api/harbourline/research/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listResearchRuns: () => request<ResearchRunItem[]>("/api/harbourline/research/runs"),
+  calculateScenario: (payload: {
+    impressions: number;
+    ctr: number;
+    cvr: number;
+    value_per_conversion_hkd: number;
+    spend_hkd: number;
+    contribution_margin: number;
+  }) =>
+    request<ScenarioResult>("/api/harbourline/scenario", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

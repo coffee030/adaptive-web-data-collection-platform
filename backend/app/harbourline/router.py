@@ -1,0 +1,485 @@
+import json
+from datetime import datetime, timedelta
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.celery_app import run_collection_job_task
+from app.db import get_db
+from app.harbourline.optimizer import (
+    compute_scenario_metrics,
+    optimize_budget_dp,
+    qualify_commercial_evidence,
+)
+from app.models import (
+    AcceptedRecord,
+    AIInsight,
+    CollectionJob,
+    CommercialEvidence,
+    JobStatus,
+    ProfileVersion,
+    ResearchRun,
+    Source,
+    User,
+    utcnow,
+)
+
+DbSession = Annotated[Session, Depends(get_db)]
+
+
+class CommercialEvidenceCreate(BaseModel):
+    creator_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)
+    ]
+    platform: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=32)
+    ] = "YouTube"
+    deliverable: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)
+    ] = "Dedicated Video"
+    market: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)
+    ] = "Hong Kong"
+    verified_linkage: bool = True
+    median_views: int | None = Field(default=None, ge=0)
+    interaction_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    hk_audience_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    quote_hkd: int | None = Field(default=None, ge=1)
+    quote_type: str = Field(default="firm", pattern="^(firm|indicative)$")
+    valid_days: int = Field(default=60, ge=1, le=365)
+    source_reference: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=160)
+    ]
+
+
+class CommercialEvidenceItem(BaseModel):
+    id: str
+    company_id: str
+    creator_name: str
+    platform: str
+    deliverable: str
+    market: str
+    verified_linkage: bool
+    median_views: int | None
+    interaction_rate: float | None
+    hk_audience_share: float | None
+    quote_hkd: int | None
+    quote_type: str
+    valid_until: datetime
+    withdrawn_at: datetime | None
+    source_reference: str
+    created_at: datetime
+
+
+class ResearchRunRequest(BaseModel):
+    brief_text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=4, max_length=2000)
+    ]
+    market: str = "Hong Kong"
+    platform: str = "YouTube"
+    deliverable: str = "Dedicated Video"
+    full_budget_hkd: int = Field(default=20000, ge=1000, le=10_000_000)
+    test_budget_hkd: int = Field(default=12000, ge=1000, le=10_000_000)
+    mode: str = Field(default="standard", pattern="^(standard|local_agent|hybrid)$")
+    hybrid_consent: bool = False
+
+
+class ResearchRunItem(BaseModel):
+    id: str
+    company_id: str
+    mode: str
+    phase: str
+    brief_text: str
+    confirmed_criteria: dict[str, Any]
+    hybrid_consent: bool
+    linked_job_id: str | None
+    findings: dict[str, Any]
+    allocation_result: dict[str, Any]
+    created_at: datetime
+
+
+class ScenarioRequest(BaseModel):
+    impressions: int = Field(ge=0, le=100_000_000)
+    ctr: float = Field(ge=0.0, le=1.0)
+    cvr: float = Field(ge=0.0, le=1.0)
+    value_per_conversion_hkd: float = Field(ge=0.0, le=1_000_000.0)
+    spend_hkd: float = Field(ge=0.0, le=100_000_000.0)
+    contribution_margin: float = Field(ge=0.0, le=1.0)
+
+
+def serialize_evidence(row: CommercialEvidence) -> CommercialEvidenceItem:
+    return CommercialEvidenceItem(
+        id=row.id,
+        company_id=row.company_id,
+        creator_name=row.creator_name,
+        platform=row.platform,
+        deliverable=row.deliverable,
+        market=row.market,
+        verified_linkage=row.verified_linkage,
+        median_views=row.median_views,
+        interaction_rate=row.interaction_rate,
+        hk_audience_share=row.hk_audience_share,
+        quote_hkd=row.quote_hkd,
+        quote_type=row.quote_type,
+        valid_until=row.valid_until,
+        withdrawn_at=row.withdrawn_at,
+        source_reference=row.source_reference,
+        created_at=row.created_at,
+    )
+
+
+def serialize_run(row: ResearchRun) -> ResearchRunItem:
+    return ResearchRunItem(
+        id=row.id,
+        company_id=row.company_id,
+        mode=row.mode,
+        phase=row.phase,
+        brief_text=row.brief_text,
+        confirmed_criteria=row.confirmed_criteria,
+        hybrid_consent=row.hybrid_consent,
+        linked_job_id=row.linked_job_id,
+        findings=row.findings,
+        allocation_result=row.allocation_result,
+        created_at=row.created_at,
+    )
+
+
+def build_harbourline_router(require_company_user) -> APIRouter:
+    router = APIRouter(prefix="/api/harbourline", tags=["harbourline"])
+    CompanyUser = Annotated[User, Depends(require_company_user)]
+
+    @router.get("/discovery")
+    def creator_discovery(
+        user: CompanyUser,
+        db: DbSession,
+        q: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        assert user.company_id is not None
+        records = db.scalars(
+            select(AcceptedRecord).order_by(AcceptedRecord.captured_at.desc()).limit(100)
+        ).all()
+        record_ids = [r.id for r in records]
+        insights_map = (
+            {
+                ins.accepted_record_id: ins
+                for ins in db.scalars(
+                    select(AIInsight).where(AIInsight.accepted_record_id.in_(record_ids))
+                ).all()
+            }
+            if record_ids
+            else {}
+        )
+        track_b_rows = db.scalars(
+            select(CommercialEvidence)
+            .where(
+                CommercialEvidence.company_id == user.company_id,
+                CommercialEvidence.withdrawn_at.is_(None),
+                CommercialEvidence.valid_until > utcnow(),
+            )
+            .order_by(CommercialEvidence.created_at.desc())
+        ).all()
+        track_b_by_creator: dict[str, CommercialEvidence] = {}
+        for tb in track_b_rows:
+            track_b_by_creator.setdefault(tb.creator_name.lower(), tb)
+
+        needle = (q or "").strip().lower()
+        results: list[dict[str, Any]] = []
+        for rec in records:
+            title = str(rec.payload.get("title", ""))
+            creator = rec.payload.get("creator")
+            summary = rec.payload.get("summary") or ""
+            if needle and needle not in f"{title} {creator or ''} {summary}".lower():
+                continue
+
+            ins = insights_map.get(rec.id)
+            tb = track_b_by_creator.get(str(creator).lower()) if creator else None
+
+            results.append(
+                {
+                    "record_id": rec.id,
+                    "observed_track_a": {
+                        "title": title,
+                        "creator": creator,
+                        "views": rec.payload.get("views"),
+                        "published_at": rec.payload.get("published_at"),
+                        "url": rec.url,
+                        "job_id": rec.job_id,
+                        "raw_evidence_id": rec.raw_evidence_id,
+                        "config_hash": rec.config_hash,
+                    },
+                    "ai_insight": (
+                        {
+                            "status": ins.status,
+                            "provider": ins.provider,
+                            "model": ins.model,
+                            "topics": ins.topics,
+                            "language": ins.language,
+                            "hk_relevance_score": ins.hk_relevance_score,
+                            "summary": ins.summary,
+                            "brand_fit_notes": ins.brand_fit_notes,
+                        }
+                        if ins
+                        else None
+                    ),
+                    "commercial_track_b": (
+                        {
+                            "evidence_id": tb.id,
+                            "verified_linkage": tb.verified_linkage,
+                            "quote_hkd": tb.quote_hkd,
+                            "quote_type": tb.quote_type,
+                            "platform": tb.platform,
+                            "deliverable": tb.deliverable,
+                            "hk_audience_share": tb.hk_audience_share,
+                            "source_reference": tb.source_reference,
+                        }
+                        if tb
+                        else None
+                    ),
+                }
+            )
+        return results
+
+    @router.get("/evidence", response_model=list[CommercialEvidenceItem])
+    def list_evidence(user: CompanyUser, db: DbSession) -> list[CommercialEvidenceItem]:
+        rows = db.scalars(
+            select(CommercialEvidence)
+            .where(CommercialEvidence.company_id == user.company_id)
+            .order_by(CommercialEvidence.created_at.desc())
+        ).all()
+        return [serialize_evidence(r) for r in rows]
+
+    @router.post(
+        "/evidence",
+        response_model=CommercialEvidenceItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def intake_evidence(
+        payload: CommercialEvidenceCreate,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> CommercialEvidenceItem:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        row = CommercialEvidence(
+            company_id=user.company_id,
+            creator_name=payload.creator_name,
+            platform=payload.platform,
+            deliverable=payload.deliverable,
+            market=payload.market,
+            verified_linkage=payload.verified_linkage,
+            median_views=payload.median_views,
+            interaction_rate=payload.interaction_rate,
+            hk_audience_share=payload.hk_audience_share,
+            quote_hkd=payload.quote_hkd,
+            quote_type=payload.quote_type,
+            valid_until=utcnow() + timedelta(days=payload.valid_days),
+            source_reference=payload.source_reference,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return serialize_evidence(row)
+
+    @router.post("/evidence/{evidence_id}/withdraw", response_model=CommercialEvidenceItem)
+    def withdraw_evidence(
+        evidence_id: str, user: CompanyUser, db: DbSession
+    ) -> CommercialEvidenceItem:
+        row = db.get(CommercialEvidence, evidence_id)
+        if row is None or row.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Commercial evidence not found")
+        row.withdrawn_at = utcnow()
+        db.commit()
+        db.refresh(row)
+        return serialize_evidence(row)
+
+    @router.post(
+        "/research/run",
+        response_model=ResearchRunItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def run_research(
+        payload: ResearchRunRequest,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> ResearchRunItem:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+
+        linked_job_id: str | None = None
+        hybrid_source_name: str | None = None
+        hybrid_note = "Local company evidence evaluated only."
+
+        if payload.mode == "hybrid" and payload.hybrid_consent:
+            source = db.scalar(
+                select(Source)
+                .where(Source.approval_status == "approved")
+                .order_by(Source.created_at.asc())
+            )
+            if source is not None:
+                profile = db.scalar(
+                    select(ProfileVersion)
+                    .where(
+                        ProfileVersion.source_id == source.id,
+                        ProfileVersion.is_active.is_(True),
+                    )
+                    .order_by(ProfileVersion.version.desc())
+                )
+                if profile is not None:
+                    job = CollectionJob(
+                        source_id=source.id,
+                        profile_version_id=profile.id,
+                        config_hash=profile.config_hash,
+                        status=JobStatus.QUEUED.value,
+                    )
+                    db.add(job)
+                    db.flush()
+                    linked_job_id = job.id
+                    hybrid_source_name = source.name
+                    hybrid_note = (
+                        f"Authorised 1 bounded Collection Core job ({job.id[:8]}) "
+                        f"on '{source.name}'. Track B commercial eligibility stays unchanged."
+                    )
+
+        track_a_count = len(db.scalars(select(AcceptedRecord.id).limit(200)).all())
+        ai_completed_count = len(
+            db.scalars(select(AIInsight.id).where(AIInsight.status == "completed")).all()
+        )
+        company_evidence = list(
+            db.scalars(
+                select(CommercialEvidence)
+                .where(CommercialEvidence.company_id == user.company_id)
+                .order_by(CommercialEvidence.id.asc())
+            ).all()
+        )
+
+        eligible, excluded = qualify_commercial_evidence(
+            company_evidence,
+            market=payload.market,
+            platform=payload.platform,
+            deliverable=payload.deliverable,
+        )
+
+        full_plan = optimize_budget_dp(eligible, payload.full_budget_hkd)
+        test_plan = optimize_budget_dp(eligible, payload.test_budget_hkd)
+
+        scenario = compute_scenario_metrics(
+            impressions=full_plan["estimated_impressions"],
+            ctr=0.015,
+            cvr=0.025,
+            value_per_conversion_hkd=350.0,
+            spend_hkd=float(full_plan["total_allocated_hkd"]),
+            contribution_margin=0.5,
+        )
+
+        phase = (
+            "completed" if full_plan["status"] == "optimal" else "insufficient_evidence"
+        )
+        confirmed_criteria = {
+            "market": payload.market,
+            "platform": payload.platform,
+            "deliverable": payload.deliverable,
+            "full_budget_hkd": payload.full_budget_hkd,
+            "test_budget_hkd": payload.test_budget_hkd,
+        }
+        findings = {
+            "track_a_leads_available": track_a_count,
+            "ai_insights_completed": ai_completed_count,
+            "eligible_commercial_count": len(eligible),
+            "excluded_commercial": excluded,
+            "hybrid_note": hybrid_note,
+            "remaining_gaps": (
+                []
+                if eligible
+                else [
+                    "Obtain verified account linkage, comparable performance, "
+                    "HK audience share, and a current firm quote before paid allocation."
+                ]
+            ),
+        }
+        allocation_result = {
+            "full_plan": full_plan,
+            "test_plan": test_plan,
+            "default_scenario": scenario,
+        }
+
+        run = ResearchRun(
+            company_id=user.company_id,
+            mode=payload.mode,
+            phase=phase,
+            brief_text=payload.brief_text,
+            confirmed_criteria=confirmed_criteria,
+            hybrid_consent=payload.hybrid_consent,
+            linked_job_id=linked_job_id,
+            findings=findings,
+            allocation_result=allocation_result,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+
+        if linked_job_id is not None:
+            try:
+                run_collection_job_task.delay(linked_job_id)
+            except Exception:
+                updated_findings = dict(run.findings)
+                updated_findings["hybrid_note"] = (
+                    f"Staged Collection Core job ({linked_job_id[:8]}) on "
+                    f"'{hybrid_source_name or 'approved source'}'; "
+                    "broker offline so local evidence was evaluated."
+                )
+                run.findings = updated_findings
+                db.commit()
+                db.refresh(run)
+
+        return serialize_run(run)
+
+    @router.get("/research/runs", response_model=list[ResearchRunItem])
+    def list_runs(user: CompanyUser, db: DbSession) -> list[ResearchRunItem]:
+        rows = db.scalars(
+            select(ResearchRun)
+            .where(ResearchRun.company_id == user.company_id)
+            .order_by(ResearchRun.created_at.desc())
+            .limit(30)
+        ).all()
+        return [serialize_run(r) for r in rows]
+
+    @router.get("/research/runs/{run_id}/export")
+    def export_run_report(run_id: str, user: CompanyUser, db: DbSession) -> Response:
+        run = db.get(ResearchRun, run_id)
+        if run is None or run.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Research run not found")
+        report = {
+            "report_version": "2.0",
+            "run_id": run.id,
+            "company_id": run.company_id,
+            "mode": run.mode,
+            "phase": run.phase,
+            "brief_text": run.brief_text,
+            "confirmed_criteria": run.confirmed_criteria,
+            "linked_collection_job_id": run.linked_job_id,
+            "findings": run.findings,
+            "allocation_result": run.allocation_result,
+            "exported_at": utcnow().isoformat(),
+        }
+        filename = f"harbourline_report_{run.id[:8]}.json"
+        return Response(
+            content=json.dumps(report, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @router.post("/scenario")
+    def calculate_scenario(payload: ScenarioRequest, _: CompanyUser) -> dict[str, Any]:
+        return compute_scenario_metrics(
+            impressions=payload.impressions,
+            ctr=payload.ctr,
+            cvr=payload.cvr,
+            value_per_conversion_hkd=payload.value_per_conversion_hkd,
+            spend_hkd=payload.spend_hkd,
+            contribution_margin=payload.contribution_margin,
+        )
+
+    return router

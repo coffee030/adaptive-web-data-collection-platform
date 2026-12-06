@@ -12,6 +12,7 @@ from app.ai.router import build_slice3_router
 from app.config import settings
 from app.core.router import build_core_router
 from app.db import get_db
+from app.harbourline.router import build_harbourline_router
 from app.models import (
     COMPANY_ROLES,
     CORE_ROLES,
@@ -354,3 +355,4 @@ def get_campaign(
 
 app.include_router(build_core_router(require_core_user))
 app.include_router(build_slice3_router(require_core_user))
+app.include_router(build_harbourline_router(require_company_user))

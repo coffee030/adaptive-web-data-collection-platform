@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -5,6 +7,7 @@ from app.config import settings
 from app.core.scraper import compute_config_hash
 from app.db import SessionLocal
 from app.models import (
+    CommercialEvidence,
     Company,
     CompanyCampaign,
     ProfileVersion,
@@ -12,6 +15,7 @@ from app.models import (
     Source,
     User,
     UserRole,
+    utcnow,
 )
 from app.security import hash_password
 
@@ -134,6 +138,104 @@ def seed_demo_data(db: Session) -> None:
     ]:
         if db.scalar(select(ProxyEndpoint).where(ProxyEndpoint.name == proxy_name)) is None:
             db.add(ProxyEndpoint(name=proxy_name, proxy_url=proxy_url, is_enabled=True))
+
+    valid_future = utcnow() + timedelta(days=90)
+    demo_track_b = [
+        (
+            "harbour_dining_hk",
+            "HK Foodie Ah Ming",
+            "YouTube",
+            "Dedicated Video",
+            "Hong Kong",
+            True,
+            45000,
+            0.052,
+            0.84,
+            12000,
+            "firm",
+            "Authorised Partner Rate Card #HK-D01",
+        ),
+        (
+            "harbour_dining_hk",
+            "Kowloon Bites",
+            "YouTube",
+            "Dedicated Video",
+            "Hong Kong",
+            True,
+            31000,
+            0.044,
+            0.79,
+            8000,
+            "firm",
+            "Authorised Partner Rate Card #HK-D02",
+        ),
+        (
+            "harbour_dining_hk",
+            "ChaChaanTeng Lab",
+            "YouTube",
+            "Dedicated Video",
+            "Hong Kong",
+            False,
+            39000,
+            0.048,
+            0.81,
+            9500,
+            "indicative",
+            "Unverified Indicative Estimate (Excluded from Paid Plan)",
+        ),
+        (
+            "glowlab_hk",
+            "GlowWithCathy HK",
+            "Instagram",
+            "Short Video",
+            "Hong Kong",
+            True,
+            60000,
+            0.061,
+            0.88,
+            28000,
+            "firm",
+            "Authorised Partner Rate Card #HK-S01",
+        ),
+    ]
+    for (
+        cid,
+        creator,
+        platform,
+        deliverable,
+        market,
+        verified,
+        views,
+        ir,
+        hk_share,
+        quote,
+        qtype,
+        ref,
+    ) in demo_track_b:
+        exists = db.scalar(
+            select(CommercialEvidence).where(
+                CommercialEvidence.company_id == cid,
+                CommercialEvidence.creator_name == creator,
+            )
+        )
+        if exists is None:
+            db.add(
+                CommercialEvidence(
+                    company_id=cid,
+                    creator_name=creator,
+                    platform=platform,
+                    deliverable=deliverable,
+                    market=market,
+                    verified_linkage=verified,
+                    median_views=views,
+                    interaction_rate=ir,
+                    hk_audience_share=hk_share,
+                    quote_hkd=quote,
+                    quote_type=qtype,
+                    valid_until=valid_future,
+                    source_reference=ref,
+                )
+            )
 
     db.commit()
 

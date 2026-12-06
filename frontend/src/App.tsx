@@ -1,16 +1,15 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
   Activity,
-  Building2,
   Database,
   Lock,
   LogOut,
-  Plus,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { CollectionCoreWorkspace } from "./components/CollectionCoreWorkspace";
-import { Badge, Button, Card, Input } from "./components/ui";
+import { HarbourlineWorkspace } from "./components/HarbourlineWorkspace";
+import { Button, Card, Input } from "./components/ui";
 import {
   api,
   ApiError,
@@ -62,10 +61,6 @@ export default function App() {
   const [coreOverview, setCoreOverview] = useState<CoreOverview | null>(null);
   const [accessDeniedMessage, setAccessDeniedMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-
-  const [newTitle, setNewTitle] = useState("");
-  const [newBudget, setNewBudget] = useState("25000");
-  const [creating, setCreating] = useState(false);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -155,26 +150,6 @@ export default function App() {
     setActiveWorkspace(next);
     if (user) {
       void loadWorkspaceData(user, next);
-    }
-  };
-
-  const handleCreateCampaign = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim()) return;
-    setCreating(true);
-    setActionError(null);
-    try {
-      const created = await api.createCampaign({
-        title: newTitle.trim(),
-        market: "Hong Kong",
-        budget_hkd: Number(newBudget) || 20000,
-      });
-      setCampaigns((prev) => [created, ...prev]);
-      setNewTitle("");
-    } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : "Could not create campaign");
-    } finally {
-      setCreating(false);
     }
   };
 
@@ -360,89 +335,12 @@ export default function App() {
             </div>
           </Card>
         ) : activeWorkspace === "harbourline" ? (
-          <div className="space-y-6">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <Badge tone="blue">Harbourline Workspace</Badge>
-                  <Badge tone="neutral">
-                    <Building2 className="h-3 w-3" />
-                    {user.company_id}
-                  </Badge>
-                </div>
-                <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#09090B]">
-                  Company Campaigns
-                </h1>
-                <p className="text-sm text-[#71717A]">
-                  Scoped exclusively to {user.company_name}. Track A scraped leads, AI insights, and Track B quotes remain strictly separated.
-                </p>
-              </div>
-            </div>
-
-            <Card className="p-5">
-              <form onSubmit={handleCreateCampaign} className="flex flex-wrap items-end gap-3">
-                <div className="min-w-[260px] flex-1 space-y-1">
-                  <label className="text-xs font-medium text-[#52525B]" htmlFor="campaign-title">
-                    New campaign brief title
-                  </label>
-                  <Input
-                    id="campaign-title"
-                    placeholder="e.g. Causeway Bay Ramen Launch — Cantonese YouTube"
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    required
-                  />
-                </div>
-                <div className="w-40 space-y-1">
-                  <label className="text-xs font-medium text-[#52525B]" htmlFor="campaign-budget">
-                    Budget (HK$)
-                  </label>
-                  <Input
-                    id="campaign-budget"
-                    type="number"
-                    min={1000}
-                    step={1000}
-                    value={newBudget}
-                    onChange={(e) => setNewBudget(e.target.value)}
-                    className="tabular-nums"
-                    required
-                  />
-                </div>
-                <Button type="submit" disabled={creating}>
-                  <Plus className="h-4 w-4" />
-                  {creating ? "Saving…" : "Create Campaign"}
-                </Button>
-              </form>
-            </Card>
-
-            {campaigns.length === 0 ? (
-              <Card className="p-8 text-center text-sm text-[#71717A]">
-                No campaigns yet for {user.company_name}. Create your first campaign brief above.
-              </Card>
-            ) : (
-              <div className="grid gap-4 md:grid-cols-2">
-                {campaigns.map((c) => (
-                  <Card key={c.id} className="p-5">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <h3 className="text-sm font-semibold text-[#09090B]">{c.title}</h3>
-                        <p className="text-xs text-[#71717A]">
-                          {c.market} · <span className="font-mono">{c.company_id}</span>
-                        </p>
-                      </div>
-                      <Badge tone="neutral">{c.status}</Badge>
-                    </div>
-                    <div className="mt-4 flex items-center justify-between border-t border-[#F4F4F5] pt-3 text-xs">
-                      <span className="text-[#71717A]">Planned budget</span>
-                      <span className="font-semibold tabular-nums text-[#09090B]">
-                        HK${c.budget_hkd.toLocaleString()}
-                      </span>
-                    </div>
-                  </Card>
-                ))}
-              </div>
-            )}
-          </div>
+          <HarbourlineWorkspace
+            user={user}
+            campaigns={campaigns}
+            onCampaignCreated={(created) => setCampaigns((prev) => [created, ...prev])}
+            onError={setActionError}
+          />
         ) : (
           <CollectionCoreWorkspace overview={coreOverview} onError={setActionError} />
         )}
