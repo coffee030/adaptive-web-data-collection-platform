@@ -1,0 +1,22 @@
+# FEATURE_MAP.md
+
+Living verification map for empirical checks ("Prove It Works").
+Update this file as each vertical slice is implemented.
+
+## Global Verification Commands (Target — wired in Slice 1)
+- Backend lint & types: `ruff check backend` / `pyright backend`
+- Backend tests: `pytest backend/tests`
+- Frontend typecheck & build: `npm --prefix frontend run typecheck && npm --prefix frontend run build`
+- Full stack boot: `docker compose up -d --build`
+- Browser E2E: `npx --prefix frontend playwright test`
+
+## Slice Roadmap & Empirical Verification Gates
+
+| Slice | Scope & FYP Requirements | Status | Empirical Verification Gate |
+| :--- | :--- | :--- | :--- |
+| **Slice 0** | Clean `v2` repo, 3-layer `.agents/` setup, `SPEC.md` lock | In Progress | Files committed & pushed on `v2`; `SPEC.md` approved by Product Owner |
+| **Slice 1** | Docker Compose skeleton (Postgres, Redis, FastAPI, Celery, React), auth & company isolation (`FR01`, `MKT-01`, `NFR07`, `NFR08`) | Planned | `docker compose up`, health checks pass, cross-company access returns `403`, Chromium login flow verified |
+| **Slice 2** | Collection Core: source profiles, visual preview, `Scrapling` worker, raw capture SHA-256, validation & quarantine, CSV/JSON export (`FR02`–`FR15`, `NFR02`–`NFR04`, `NFR06`) | Planned | Live scrape of approved public source + controlled benchmark site; quarantine & capture digest reconciled; worker kill-recovery verified |
+| **Slice 3** | AI Analysis Layer + Proxy Health/Failover (`FR08`, `MKT-09`) | Planned | Scraped records enriched into structured `ai_insights` with provenance; killing Proxy A fails over to Proxy B cleanly |
+| **Slice 4** | Harbourline Advertiser Workspace: brief confirmation, discovery, Track A/B separation, Hybrid Research trigger, deterministic DP budget optimizer & report export (`MKT-02`–`MKT-10`, `MKT-12`, `NFR11`) | Planned | Full browser journey: submit brief -> Hybrid scrape -> inspect AI insight & Track A proof -> deterministic budget allocation & export |
+| **Slice 5** | First-Class MCP Server + NFR Scaling Benchmarks (1/2/4 workers) (`MKT-11`, `NFR01`, `NFR05`) | Planned | External MCP client executes scoped read/search/trigger tools; 1/2/4 worker throughput recorded |
