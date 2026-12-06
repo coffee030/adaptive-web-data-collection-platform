@@ -3,12 +3,12 @@
 Living verification map for empirical checks ("Prove It Works").
 Update this file as each vertical slice is implemented.
 
-## Global Verification Commands (Target — wired in Slice 1)
-- Backend lint & types: `ruff check backend` / `pyright backend`
+## Global Verification Commands
+- One-command full local check (Windows): `.\verify.ps1`
+- Backend lint: `ruff check backend/app backend/tests backend/migrations`
 - Backend tests: `pytest backend/tests`
 - Frontend typecheck & build: `npm --prefix frontend run typecheck && npm --prefix frontend run build`
 - Full stack boot: `docker compose up -d --build`
-- Browser E2E: `npx --prefix frontend playwright test`
 
 ## Slice Roadmap & Empirical Verification Gates
 
