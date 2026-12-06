@@ -358,3 +358,35 @@ class ResearchRun(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class CampaignPlan(Base):
+    __tablename__ = "campaign_plans"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    company_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    sector: Mapped[str] = mapped_column(String(64), nullable=False)
+    keyword: Mapped[str] = mapped_column(String(120), nullable=False)
+    platforms: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    budget_hkd: Mapped[int] = mapped_column(Integer, nullable=False)
+    goal: Mapped[str] = mapped_column(String(32), default="conversions", nullable=False)
+    linked_run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("research_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    selected_kols: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    predicted_summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    actual_spend_hkd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_clicks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_conversions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_revenue_hkd: Mapped[float | None] = mapped_column(nullable=True)
+    actual_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actuals_recorded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

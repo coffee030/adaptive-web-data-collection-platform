@@ -329,13 +329,82 @@ export interface PaybackScenarioItem {
   breaks_even_in_window: boolean;
 }
 
+export interface PaybackCurvePoint {
+  day: number;
+  label: string;
+  cumulative_profit_hkd: number;
+  spend_hkd: number;
+  net_position_hkd: number;
+}
+
+export interface CatalogCategory {
+  id: string;
+  name: string;
+  label_zh: string;
+  cpm_hkd: number;
+  best_platform: string;
+}
+
+export interface CatalogPlatform {
+  id: string;
+  name: string;
+  label_zh: string;
+  data_mode: "live_scraped" | "cross_platform_strategy";
+  badge: string;
+  cpm_multiplier: number;
+  ctr_multiplier: number;
+  strength: string;
+  recommended_for: string;
+}
+
+export interface HarbourlineCatalog {
+  categories: CatalogCategory[];
+  platforms: CatalogPlatform[];
+}
+
+export interface KolRecommendationItem {
+  creator_name: string;
+  platform: string;
+  sample_title: string;
+  sample_url: string;
+  published_at: string | null;
+  observed_views: number | null;
+  videos_found: number;
+  all_videos?: {
+    title: string;
+    url: string;
+    views: number | null;
+    published_at: string | null;
+  }[];
+  quote_hkd: number;
+  pricing_basis: "verified_track_b" | "market_estimate";
+  track_b_reference: string | null;
+  hk_audience_share: number;
+  interaction_rate: number;
+  brand_safety?: "low_risk" | "review_recommended";
+  raw_evidence_id: string;
+  record_id: string;
+  recommended_format: string;
+  ai_insight: {
+    status: string;
+    summary: string | null;
+    brand_fit_notes: string | null;
+    hk_relevance_score: number | null;
+    creator_style: string | null;
+    topics: string[];
+    risk_flags: string[];
+  } | null;
+}
+
 export interface DecisionReport {
   query: {
     sector: string;
+    sector_label_zh?: string;
     keyword: string;
     goal: string;
     language: string;
     budget_hkd: number;
+    platforms?: string[];
   };
   provenance: {
     linked_job_id: string;
@@ -369,38 +438,16 @@ export interface DecisionReport {
   };
   platform_matrix: {
     platform: string;
+    label_zh?: string;
+    data_mode?: string;
+    badge?: string;
     fit_score: number;
     est_cpm_hkd: number;
     est_ctr_pct: number;
     strength: string;
     recommended_for: string;
   }[];
-  kol_recommendations: {
-    creator_name: string;
-    platform: string;
-    sample_title: string;
-    sample_url: string;
-    published_at: string | null;
-    observed_views: number | null;
-    videos_found: number;
-    quote_hkd: number;
-    pricing_basis: "verified_track_b" | "market_estimate";
-    track_b_reference: string | null;
-    hk_audience_share: number;
-    interaction_rate: number;
-    raw_evidence_id: string;
-    record_id: string;
-    recommended_format: string;
-    ai_insight: {
-      status: string;
-      summary: string | null;
-      brand_fit_notes: string | null;
-      hk_relevance_score: number | null;
-      creator_style: string | null;
-      topics: string[];
-      risk_flags: string[];
-    } | null;
-  }[];
+  kol_recommendations: KolRecommendationItem[];
   full_plan: AllocationPlan;
   test_plan: AllocationPlan;
   scenarios: {
@@ -408,11 +455,111 @@ export interface DecisionReport {
     base: PaybackScenarioItem;
     optimistic: PaybackScenarioItem;
   };
+  payback_curve?: PaybackCurvePoint[];
   launch_timeline: {
     week: string;
     phase: string;
     action: string;
     budget_share_pct: number;
+  }[];
+}
+
+export interface SimulatedPlanResponse {
+  selected_count: number;
+  budget_hkd: number;
+  total_spend_hkd: number;
+  remaining_budget_hkd: number;
+  over_budget_hkd: number;
+  utilization_pct: number;
+  estimated_impressions: number;
+  scenarios: {
+    conservative: PaybackScenarioItem;
+    base: PaybackScenarioItem;
+    optimistic: PaybackScenarioItem;
+  };
+  payback_curve: PaybackCurvePoint[];
+  platform_breakdown: {
+    platform: string;
+    label_zh: string;
+    data_mode: string;
+    share_pct: number;
+    allocated_hkd: number;
+  }[];
+}
+
+export interface SavedCampaignPlan {
+  id: string;
+  company_id: string;
+  name: string;
+  sector: string;
+  keyword: string;
+  platforms: string[];
+  budget_hkd: number;
+  goal: string;
+  linked_run_id: string | null;
+  selected_kols: {
+    creator_name: string;
+    platform: string;
+    quote_hkd: number;
+    observed_views: number | null;
+    pricing_basis?: string;
+  }[];
+  predicted_summary: {
+    total_spend_hkd?: number;
+    expected_impressions?: number;
+    expected_clicks?: number;
+    expected_conversions?: number;
+    expected_roas?: number | null;
+    payback_days?: number | null;
+  };
+  actual_spend_hkd: number | null;
+  actual_clicks: number | null;
+  actual_conversions: number | null;
+  actual_revenue_hkd: number | null;
+  actual_roas: number | null;
+  actual_notes: string | null;
+  actuals_recorded_at: string | null;
+  created_at: string;
+}
+
+export interface CoreTelemetryOverview {
+  total_jobs: number;
+  status_counts: Record<string, number>;
+  total_accepted: number;
+  total_quarantined: number;
+  total_duplicates: number;
+  job_series: {
+    job: string;
+    accepted: number;
+    quarantined: number;
+    pages: number;
+    status: string;
+  }[];
+  proxies: {
+    id: string;
+    name: string;
+    health_status: string;
+    last_latency_ms: number | null;
+    is_enabled: boolean;
+  }[];
+  nfr01_benchmark: {
+    workers: string;
+    jobs_per_sec: number;
+    speedup: number;
+    target: number;
+  }[];
+}
+
+export interface McpCatalogResponse {
+  transport: string;
+  db_isolation: string;
+  tool_count: number;
+  tools: {
+    name: string;
+    group: string;
+    scope: string;
+    http_endpoint: string;
+    description: string;
   }[];
 }
 
@@ -559,12 +706,66 @@ export const api = {
     budget_hkd: number;
     goal: "awareness" | "conversions" | "store_visits";
     language: "Cantonese" | "English";
+    platforms?: string[];
     force_refresh?: boolean;
   }) =>
     request<AnalyzeCampaignResponse>("/api/harbourline/analyze", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getHarbourlineCatalog: () => request<HarbourlineCatalog>("/api/harbourline/catalog"),
+  simulatePlan: (payload: {
+    sector: string;
+    budget_hkd: number;
+    platforms: string[];
+    selected_kols: {
+      creator_name: string;
+      platform: string;
+      quote_hkd: number;
+      observed_views: number | null;
+      pricing_basis?: string;
+    }[];
+    ctr_override?: number;
+    cvr_override?: number;
+    aov_override?: number;
+    margin_override?: number;
+  }) =>
+    request<SimulatedPlanResponse>("/api/harbourline/simulate-plan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listCampaignPlans: () => request<SavedCampaignPlan[]>("/api/harbourline/plans"),
+  createCampaignPlan: (payload: {
+    name: string;
+    sector: string;
+    keyword: string;
+    platforms: string[];
+    budget_hkd: number;
+    goal: string;
+    linked_run_id?: string | null;
+    selected_kols: Record<string, unknown>[];
+    predicted_summary: Record<string, unknown>;
+  }) =>
+    request<SavedCampaignPlan>("/api/harbourline/plans", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updatePlanActuals: (
+    planId: string,
+    payload: {
+      actual_spend_hkd: number;
+      actual_clicks: number;
+      actual_conversions: number;
+      actual_revenue_hkd: number;
+      actual_notes?: string;
+    }
+  ) =>
+    request<SavedCampaignPlan>(`/api/harbourline/plans/${planId}/actuals`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteCampaignPlan: (planId: string) =>
+    request<void>(`/api/harbourline/plans/${planId}`, { method: "DELETE" }),
   upgradeKolQuote: (runId: string, creator_name: string, quote_hkd: number) =>
     request<{ run_id: string; report: DecisionReport }>(`/api/harbourline/analyze/${runId}/quote`, {
       method: "POST",
@@ -576,4 +777,6 @@ export const api = {
     }),
   listCoreEvents: (limit = 40) =>
     request<ExecutionEventItem[]>(`/api/core/events?limit=${limit}`),
+  coreTelemetryOverview: () => request<CoreTelemetryOverview>("/api/core/telemetry/overview"),
+  coreMcpCatalog: () => request<McpCatalogResponse>("/api/core/mcp/catalog"),
 };

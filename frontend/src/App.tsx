@@ -262,7 +262,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#FAFAFA]">
       <header className="sticky top-0 z-10 border-b border-[#E4E4E7] bg-white/90 backdrop-blur">
-        <div className="mx-auto flex min-h-14 max-w-6xl flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
+        <div className="mx-auto flex min-h-14 max-w-[1360px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
           <div className="flex flex-wrap items-center gap-3 sm:gap-4">
             <div className="flex items-center gap-2 whitespace-nowrap font-semibold tracking-tight text-[#09090B]">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#09090B] text-white">
@@ -320,7 +320,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">
+      <main className="mx-auto max-w-[1360px] space-y-6 px-4 py-6 sm:px-6">
         {actionError && (
           <Card className="border-rose-200 bg-rose-50/60 px-4 py-3 text-sm text-[#E11D48]">
             {actionError}

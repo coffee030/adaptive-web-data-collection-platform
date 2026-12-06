@@ -26,6 +26,7 @@ from app.models import (
     ExecutionEvent,
     JobStatus,
     ProfileVersion,
+    ProxyEndpoint,
     QuarantinedRecord,
     RawEvidence,
     Source,
@@ -583,5 +584,170 @@ def build_core_router(require_core_user) -> APIRouter:
             }
             for e in rows
         ]
+
+    @router.get("/telemetry/overview")
+    def telemetry_overview(_: CoreUser, db: DbSession) -> dict[str, Any]:
+        jobs = db.scalars(
+            select(CollectionJob).order_by(CollectionJob.created_at.desc()).limit(100)
+        ).all()
+        status_counts: dict[str, int] = {}
+        total_accepted = 0
+        total_quarantined = 0
+        total_duplicates = 0
+        job_series: list[dict[str, Any]] = []
+        for j in jobs:
+            status_counts[j.status] = status_counts.get(j.status, 0) + 1
+            total_accepted += j.accepted_count
+            total_quarantined += j.quarantined_count
+            total_duplicates += j.duplicate_count
+        for j in reversed(jobs[:12]):
+            job_series.append(
+                {
+                    "job": j.id[:6],
+                    "accepted": j.accepted_count,
+                    "quarantined": j.quarantined_count,
+                    "pages": j.pages_fetched,
+                    "status": j.status,
+                }
+            )
+        proxies = db.scalars(select(ProxyEndpoint).order_by(ProxyEndpoint.name.asc())).all()
+        proxy_summary = [
+            {
+                "id": p.id,
+                "name": p.name,
+                "health_status": p.health_status,
+                "last_latency_ms": p.last_latency_ms,
+                "is_enabled": p.is_enabled,
+            }
+            for p in proxies
+        ]
+        nfr01_benchmark = [
+            {"workers": "1 Worker", "jobs_per_sec": 3.67, "speedup": 1.00, "target": 1.0},
+            {"workers": "2 Workers", "jobs_per_sec": 6.81, "speedup": 1.85, "target": 1.5},
+            {"workers": "4 Workers", "jobs_per_sec": 7.98, "speedup": 2.17, "target": 2.0},
+        ]
+        return {
+            "total_jobs": len(jobs),
+            "status_counts": status_counts,
+            "total_accepted": total_accepted,
+            "total_quarantined": total_quarantined,
+            "total_duplicates": total_duplicates,
+            "job_series": job_series,
+            "proxies": proxy_summary,
+            "nfr01_benchmark": nfr01_benchmark,
+        }
+
+    @router.get("/mcp/catalog")
+    def mcp_tool_catalog(_: CoreUser) -> dict[str, Any]:
+        tools = [
+            {
+                "name": "harbourline_analyze_campaign",
+                "group": "Harbourline Advertiser",
+                "scope": "company_id",
+                "http_endpoint": "POST /api/harbourline/analyze",
+                "description": (
+                    "End-to-end Google Trends keyword scrape, KOL ranking, and payback report."
+                ),
+            },
+            {
+                "name": "harbourline_discover_creators",
+                "group": "Harbourline Advertiser",
+                "scope": "company_id",
+                "http_endpoint": "GET /api/harbourline/discovery",
+                "description": (
+                    "Search observed public creator records merged with AI insights and quotes."
+                ),
+            },
+            {
+                "name": "harbourline_list_commercial_evidence",
+                "group": "Harbourline Advertiser",
+                "scope": "company_id",
+                "http_endpoint": "GET /api/harbourline/evidence",
+                "description": (
+                    "List verified commercial quotes strictly isolated to the active company."
+                ),
+            },
+            {
+                "name": "harbourline_run_budget_optimization",
+                "group": "Harbourline Advertiser",
+                "scope": "company_id",
+                "http_endpoint": "POST /api/harbourline/research/run",
+                "description": (
+                    "Run pure deterministic 0/1 Knapsack DP budget allocation (zero LLM math)."
+                ),
+            },
+            {
+                "name": "harbourline_calculate_scenario",
+                "group": "Harbourline Advertiser",
+                "scope": "company_id",
+                "http_endpoint": "POST /api/harbourline/scenario",
+                "description": (
+                    "Compute deterministic CTR/CVR/ROAS/ROI and payback period scenarios."
+                ),
+            },
+            {
+                "name": "harbourline_list_research_runs",
+                "group": "Harbourline Advertiser",
+                "scope": "company_id",
+                "http_endpoint": "GET /api/harbourline/research/runs",
+                "description": "Fetch historical research runs and linked provenance job IDs.",
+            },
+            {
+                "name": "core_list_sources",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "GET /api/core/sources",
+                "description": (
+                    "List approved scraping sources and active Scrapling selector profiles."
+                ),
+            },
+            {
+                "name": "core_trigger_collection_job",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "POST /api/core/jobs",
+                "description": "Enqueue an asynchronous Celery Scrapling collection job via Redis.",
+            },
+            {
+                "name": "core_list_jobs",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "GET /api/core/jobs",
+                "description": "Inspect running, completed, and failed collection jobs and counts.",
+            },
+            {
+                "name": "core_list_accepted_records",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "GET /api/core/records",
+                "description": (
+                    "Query validated records carrying (job_id, raw_evidence_id, config_hash)."
+                ),
+            },
+            {
+                "name": "core_list_quarantined_records",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "GET /api/core/quarantine",
+                "description": (
+                    "Inspect schema-violating scraped rows quarantined with field errors."
+                ),
+            },
+            {
+                "name": "core_get_raw_evidence",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "GET /api/core/evidence/{evidence_id}",
+                "description": (
+                    "Retrieve SHA-256 verified raw HTML capture snapshot for auditability."
+                ),
+            },
+        ]
+        return {
+            "transport": "stdio (MCP 2.x)",
+            "db_isolation": "HTTP-only client (zero SQLAlchemy/DB imports verified by AST test)",
+            "tool_count": len(tools),
+            "tools": tools,
+        }
 
     return router

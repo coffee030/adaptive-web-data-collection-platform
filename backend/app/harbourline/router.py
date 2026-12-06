@@ -13,9 +13,13 @@ from app.config import settings
 from app.core.live_discovery import run_live_keyword_scrape
 from app.db import get_db
 from app.harbourline.advisor import (
+    GOOGLE_TRENDS_CATEGORIES,
+    SUPPORTED_PLATFORMS,
     build_decision_report,
     compute_payback_scenario,
+    render_plan_csv,
     render_printable_html_report,
+    simulate_custom_plan,
 )
 from app.harbourline.optimizer import (
     compute_scenario_metrics,
@@ -25,6 +29,7 @@ from app.harbourline.optimizer import (
 from app.models import (
     AcceptedRecord,
     AIInsight,
+    CampaignPlan,
     CollectionJob,
     CommercialEvidence,
     JobStatus,
@@ -126,7 +131,47 @@ class AnalyzeCampaignRequest(BaseModel):
     budget_hkd: int = Field(default=20000, ge=3000, le=10_000_000)
     goal: str = Field(default="conversions", pattern="^(awareness|conversions|store_visits)$")
     language: str = Field(default="Cantonese", pattern="^(Cantonese|English)$")
+    platforms: list[str] = Field(default_factory=lambda: ["YouTube", "Instagram", "HK Media"])
     force_refresh: bool = False
+
+
+class SimulatePlanKol(BaseModel):
+    creator_name: str
+    platform: str = "YouTube"
+    quote_hkd: int = Field(ge=0, le=10_000_000)
+    observed_views: int | None = Field(default=None, ge=0)
+    pricing_basis: str = "market_estimate"
+
+
+class SimulatePlanRequest(BaseModel):
+    sector: str = "Dining"
+    budget_hkd: int = Field(default=20000, ge=1000, le=10_000_000)
+    platforms: list[str] = Field(default_factory=lambda: ["YouTube", "Instagram", "HK Media"])
+    selected_kols: list[SimulatePlanKol] = Field(default_factory=list)
+    ctr_override: float | None = Field(default=None, ge=0.0, le=1.0)
+    cvr_override: float | None = Field(default=None, ge=0.0, le=1.0)
+    aov_override: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    margin_override: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class CampaignPlanCreate(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=160)]
+    sector: str = "Dining"
+    keyword: str
+    platforms: list[str] = Field(default_factory=lambda: ["YouTube"])
+    budget_hkd: int = Field(ge=1000, le=10_000_000)
+    goal: str = "conversions"
+    linked_run_id: str | None = None
+    selected_kols: list[dict[str, Any]] = Field(default_factory=list)
+    predicted_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class CampaignPlanActualsUpdate(BaseModel):
+    actual_spend_hkd: int = Field(ge=0, le=50_000_000)
+    actual_clicks: int = Field(ge=0, le=100_000_000)
+    actual_conversions: int = Field(ge=0, le=10_000_000)
+    actual_revenue_hkd: float = Field(ge=0.0, le=500_000_000.0)
+    actual_notes: str | None = Field(default=None, max_length=2000)
 
 
 class UpgradeQuoteRequest(BaseModel):
@@ -539,6 +584,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     and c.get("budget_hkd") == payload.budget_hkd
                     and c.get("goal") == payload.goal
                     and c.get("language") == payload.language
+                    and sorted(c.get("platforms", [])) == sorted(payload.platforms)
                 ):
                     return {
                         "run_id": r.id,
@@ -572,7 +618,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             db.scalars(
                 select(CommercialEvidence)
                 .where(CommercialEvidence.company_id == user.company_id)
-                .order_by(CommercialEvidence.id.asc())
+                .order_by(CommercialEvidence.created_at.desc())
             ).all()
         )
 
@@ -587,6 +633,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             track_b_rows=track_b_rows,
             linked_job_id=job.id,
             ai_configured=ai_configured,
+            platforms=payload.platforms,
         )
 
         run = ResearchRun(
@@ -660,7 +707,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             db.scalars(
                 select(CommercialEvidence)
                 .where(CommercialEvidence.company_id == user.company_id)
-                .order_by(CommercialEvidence.id.asc())
+                .order_by(CommercialEvidence.created_at.desc())
             ).all()
         )
 
@@ -675,6 +722,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             track_b_rows=track_b_rows,
             linked_job_id=run.linked_job_id,
             ai_configured=bool(settings.llm_api_key.strip()),
+            platforms=c.get("platforms"),
         )
         run.allocation_result = updated_report
         db.commit()
@@ -697,6 +745,13 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                 media_type="application/json",
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
+        if export_format == "csv":
+            filename = f"harbourline_kols_{run.id[:8]}.csv"
+            return Response(
+                content=render_plan_csv(run.allocation_result),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
         company_name = user.company.name if user.company else user.company_id
         html_doc = render_printable_html_report(run.allocation_result, company_name)
         filename = f"harbourline_proposal_{run.id[:8]}.html"
@@ -705,5 +760,141 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             media_type="text/html; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    @router.get("/catalog")
+    def get_harbourline_catalog(_: CompanyUser) -> dict[str, Any]:
+        return {
+            "categories": [
+                {
+                    "id": c["id"],
+                    "name": c["name"],
+                    "label_zh": c["label_zh"],
+                    "cpm_hkd": c["cpm_hkd"],
+                    "best_platform": c["best_platform"],
+                }
+                for c in GOOGLE_TRENDS_CATEGORIES
+            ],
+            "platforms": SUPPORTED_PLATFORMS,
+        }
+
+    @router.post("/simulate-plan")
+    def simulate_plan_endpoint(
+        payload: SimulatePlanRequest,
+        _: CompanyUser,
+    ) -> dict[str, Any]:
+        return simulate_custom_plan(
+            selected_kols=[k.model_dump() for k in payload.selected_kols],
+            sector=payload.sector,
+            budget_hkd=payload.budget_hkd,
+            platforms=payload.platforms,
+            ctr_override=payload.ctr_override,
+            cvr_override=payload.cvr_override,
+            aov_override=payload.aov_override,
+            margin_override=payload.margin_override,
+        )
+
+    def _serialize_plan(plan: CampaignPlan) -> dict[str, Any]:
+        actual_roas: float | None = None
+        if (
+            plan.actual_spend_hkd
+            and plan.actual_spend_hkd > 0
+            and plan.actual_revenue_hkd is not None
+        ):
+            actual_roas = round(plan.actual_revenue_hkd / plan.actual_spend_hkd, 2)
+        return {
+            "id": plan.id,
+            "company_id": plan.company_id,
+            "name": plan.name,
+            "sector": plan.sector,
+            "keyword": plan.keyword,
+            "platforms": plan.platforms,
+            "budget_hkd": plan.budget_hkd,
+            "goal": plan.goal,
+            "linked_run_id": plan.linked_run_id,
+            "selected_kols": plan.selected_kols,
+            "predicted_summary": plan.predicted_summary,
+            "actual_spend_hkd": plan.actual_spend_hkd,
+            "actual_clicks": plan.actual_clicks,
+            "actual_conversions": plan.actual_conversions,
+            "actual_revenue_hkd": plan.actual_revenue_hkd,
+            "actual_roas": actual_roas,
+            "actual_notes": plan.actual_notes,
+            "actuals_recorded_at": (
+                plan.actuals_recorded_at.isoformat() if plan.actuals_recorded_at else None
+            ),
+            "created_at": plan.created_at.isoformat(),
+        }
+
+    @router.get("/plans")
+    def list_campaign_plans(user: CompanyUser, db: DbSession) -> list[dict[str, Any]]:
+        rows = db.scalars(
+            select(CampaignPlan)
+            .where(CampaignPlan.company_id == user.company_id)
+            .order_by(CampaignPlan.created_at.desc())
+            .limit(50)
+        ).all()
+        return [_serialize_plan(r) for r in rows]
+
+    @router.post("/plans", status_code=status.HTTP_201_CREATED)
+    def create_campaign_plan(
+        payload: CampaignPlanCreate,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        if payload.linked_run_id is not None:
+            linked_run = db.get(ResearchRun, payload.linked_run_id)
+            if linked_run is None or linked_run.company_id != user.company_id:
+                raise HTTPException(status_code=404, detail="Linked research run not found")
+        plan = CampaignPlan(
+            company_id=user.company_id,
+            name=payload.name,
+            sector=payload.sector,
+            keyword=payload.keyword,
+            platforms=payload.platforms,
+            budget_hkd=payload.budget_hkd,
+            goal=payload.goal,
+            linked_run_id=payload.linked_run_id,
+            selected_kols=payload.selected_kols,
+            predicted_summary=payload.predicted_summary,
+        )
+        db.add(plan)
+        db.commit()
+        db.refresh(plan)
+        return _serialize_plan(plan)
+
+    @router.patch("/plans/{plan_id}/actuals")
+    def update_plan_actuals(
+        plan_id: str,
+        payload: CampaignPlanActualsUpdate,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        plan = db.get(CampaignPlan, plan_id)
+        if plan is None or plan.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Campaign plan not found")
+        plan.actual_spend_hkd = payload.actual_spend_hkd
+        plan.actual_clicks = payload.actual_clicks
+        plan.actual_conversions = payload.actual_conversions
+        plan.actual_revenue_hkd = payload.actual_revenue_hkd
+        plan.actual_notes = payload.actual_notes
+        plan.actuals_recorded_at = utcnow()
+        db.commit()
+        db.refresh(plan)
+        return _serialize_plan(plan)
+
+    @router.delete("/plans/{plan_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_campaign_plan(
+        plan_id: str,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> Response:
+        plan = db.get(CampaignPlan, plan_id)
+        if plan is None or plan.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Campaign plan not found")
+        db.delete(plan)
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return router

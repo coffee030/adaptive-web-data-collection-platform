@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import math
 from statistics import median
 from typing import Any
@@ -10,8 +12,11 @@ from app.harbourline.optimizer import (
 )
 from app.models import AcceptedRecord, AIInsight, CommercialEvidence, utcnow
 
-SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
-    "Dining": {
+GOOGLE_TRENDS_CATEGORIES: list[dict[str, Any]] = [
+    {
+        "id": "Dining",
+        "name": "Food & Drink",
+        "label_zh": "飲食與餐廳",
         "cpm_hkd": 180,
         "base_ctr": 0.018,
         "base_cvr": 0.032,
@@ -20,7 +25,10 @@ SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
         "best_platform": "YouTube",
         "formats": ["Dedicated Cantonese Food Review (8–12 min)", "Neighbourhood Top-5 Tour"],
     },
-    "Skincare": {
+    {
+        "id": "Skincare",
+        "name": "Beauty & Fitness",
+        "label_zh": "美容護膚與個人護理",
         "cpm_hkd": 240,
         "base_ctr": 0.016,
         "base_cvr": 0.028,
@@ -29,7 +37,10 @@ SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
         "best_platform": "Instagram",
         "formats": ["Before/After Wear-Test Reel (45–60s)", "Humid HK Routine Breakdown"],
     },
-    "Tech": {
+    {
+        "id": "Tech",
+        "name": "Computers & Electronics",
+        "label_zh": "電腦、數碼與電子產品",
         "cpm_hkd": 260,
         "base_ctr": 0.022,
         "base_cvr": 0.022,
@@ -38,7 +49,10 @@ SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
         "best_platform": "YouTube",
         "formats": ["Hands-On Unboxing & Benchmark Video", "Real-World Comparison"],
     },
-    "Fashion": {
+    {
+        "id": "Fashion",
+        "name": "Shopping & Apparel",
+        "label_zh": "時尚穿搭與購物",
         "cpm_hkd": 210,
         "base_ctr": 0.015,
         "base_cvr": 0.025,
@@ -47,7 +61,10 @@ SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
         "best_platform": "Instagram",
         "formats": ["Lookbook & Styling Reels", "Seasonal Try-On Haul"],
     },
-    "Fitness": {
+    {
+        "id": "Fitness",
+        "name": "Sports & Fitness",
+        "label_zh": "運動、健身與體能",
         "cpm_hkd": 195,
         "base_ctr": 0.017,
         "base_cvr": 0.026,
@@ -56,7 +73,10 @@ SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
         "best_platform": "YouTube",
         "formats": ["30-Day Challenge Vlog", "Beginner Routine Integration"],
     },
-    "Travel": {
+    {
+        "id": "Travel",
+        "name": "Travel & Hospitality",
+        "label_zh": "旅遊、酒店與 Staycation",
         "cpm_hkd": 200,
         "base_ctr": 0.019,
         "base_cvr": 0.020,
@@ -65,7 +85,341 @@ SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
         "best_platform": "YouTube",
         "formats": ["Full Itinerary Vlog", "Weekend Getaway Guide"],
     },
+    {
+        "id": "Arts & Entertainment",
+        "name": "Arts & Entertainment",
+        "label_zh": "藝術與娛樂",
+        "cpm_hkd": 170,
+        "base_ctr": 0.019,
+        "base_cvr": 0.024,
+        "avg_order_hkd": 380.0,
+        "margin": 0.60,
+        "best_platform": "YouTube",
+        "formats": ["Behind-the-Scenes Feature", "Event & Exhibition Walkthrough"],
+    },
+    {
+        "id": "Autos & Vehicles",
+        "name": "Autos & Vehicles",
+        "label_zh": "汽車與交通工具",
+        "cpm_hkd": 290,
+        "base_ctr": 0.021,
+        "base_cvr": 0.015,
+        "avg_order_hkd": 2800.0,
+        "margin": 0.35,
+        "best_platform": "YouTube",
+        "formats": ["HK Road Test & Spec Review", "Owner Cost Breakdown"],
+    },
+    {
+        "id": "Books & Literature",
+        "name": "Books & Literature",
+        "label_zh": "書籍與閱讀",
+        "cpm_hkd": 160,
+        "base_ctr": 0.018,
+        "base_cvr": 0.030,
+        "avg_order_hkd": 220.0,
+        "margin": 0.55,
+        "best_platform": "YouTube",
+        "formats": ["Book Summary & Key Takeaways", "Monthly Reading List"],
+    },
+    {
+        "id": "Business & Industrial",
+        "name": "Business & Industrial",
+        "label_zh": "商業與 B2B 服務",
+        "cpm_hkd": 310,
+        "base_ctr": 0.020,
+        "base_cvr": 0.018,
+        "avg_order_hkd": 2400.0,
+        "margin": 0.65,
+        "best_platform": "YouTube",
+        "formats": ["Case Study Deep Dive", "Workflow Productivity Demo"],
+    },
+    {
+        "id": "Finance",
+        "name": "Finance & Investing",
+        "label_zh": "理財、投資與信用卡",
+        "cpm_hkd": 340,
+        "base_ctr": 0.024,
+        "base_cvr": 0.022,
+        "avg_order_hkd": 1800.0,
+        "margin": 0.70,
+        "best_platform": "YouTube",
+        "formats": ["Fee & Rebate Comparison Breakdown", "Step-by-Step Account Tutorial"],
+    },
+    {
+        "id": "Games",
+        "name": "Games & Esports",
+        "label_zh": "遊戲與電競",
+        "cpm_hkd": 165,
+        "base_ctr": 0.023,
+        "base_cvr": 0.027,
+        "avg_order_hkd": 350.0,
+        "margin": 0.62,
+        "best_platform": "YouTube",
+        "formats": ["Live Gameplay & First Impressions", "Pro Tips & Gear Integration"],
+    },
+    {
+        "id": "Health",
+        "name": "Health & Wellness",
+        "label_zh": "健康、保健品與醫療",
+        "cpm_hkd": 250,
+        "base_ctr": 0.017,
+        "base_cvr": 0.028,
+        "avg_order_hkd": 580.0,
+        "margin": 0.62,
+        "best_platform": "YouTube",
+        "formats": ["Ingredient & Science Explainer", "30-Day Wellness Diary"],
+    },
+    {
+        "id": "Hobbies & Leisure",
+        "name": "Hobbies & Leisure",
+        "label_zh": "興趣、攝影與手作",
+        "cpm_hkd": 185,
+        "base_ctr": 0.019,
+        "base_cvr": 0.025,
+        "avg_order_hkd": 520.0,
+        "margin": 0.55,
+        "best_platform": "YouTube",
+        "formats": ["Workshop & Gear Showcase", "Beginner Starter Kit Guide"],
+    },
+    {
+        "id": "Home & Garden",
+        "name": "Home & Living",
+        "label_zh": "家居、裝修與生活家電",
+        "cpm_hkd": 225,
+        "base_ctr": 0.018,
+        "base_cvr": 0.023,
+        "avg_order_hkd": 980.0,
+        "margin": 0.50,
+        "best_platform": "YouTube",
+        "formats": ["HK Small-Flat Makeover Tour", "Appliance Long-Term Review"],
+    },
+    {
+        "id": "Internet & Telecom",
+        "name": "Internet & Telecom",
+        "label_zh": "網絡、電訊與 SaaS",
+        "cpm_hkd": 270,
+        "base_ctr": 0.021,
+        "base_cvr": 0.024,
+        "avg_order_hkd": 760.0,
+        "margin": 0.72,
+        "best_platform": "YouTube",
+        "formats": ["Speed & Coverage Field Test", "Plan Value Comparison"],
+    },
+    {
+        "id": "Jobs & Education",
+        "name": "Jobs & Education",
+        "label_zh": "進修、語言與職場技能",
+        "cpm_hkd": 230,
+        "base_ctr": 0.020,
+        "base_cvr": 0.026,
+        "avg_order_hkd": 1100.0,
+        "margin": 0.70,
+        "best_platform": "YouTube",
+        "formats": ["Skill Roadmap & Course Review", "Career Transition Q&A"],
+    },
+    {
+        "id": "Law & Government",
+        "name": "Law & Professional Services",
+        "label_zh": "法律與專業諮詢",
+        "cpm_hkd": 300,
+        "base_ctr": 0.016,
+        "base_cvr": 0.018,
+        "avg_order_hkd": 2200.0,
+        "margin": 0.65,
+        "best_platform": "YouTube",
+        "formats": ["Plain-Language FAQ Explainer", "Case Checklist Breakdown"],
+    },
+    {
+        "id": "News",
+        "name": "News & Current Affairs",
+        "label_zh": "新聞與時事資訊",
+        "cpm_hkd": 190,
+        "base_ctr": 0.017,
+        "base_cvr": 0.019,
+        "avg_order_hkd": 360.0,
+        "margin": 0.55,
+        "best_platform": "HK Media",
+        "formats": ["Sponsored Editorial Feature", "Weekly Trend Digest"],
+    },
+    {
+        "id": "Online Communities",
+        "name": "Online Communities & Parenting",
+        "label_zh": "親子、社群與生活討論",
+        "cpm_hkd": 195,
+        "base_ctr": 0.018,
+        "base_cvr": 0.029,
+        "avg_order_hkd": 480.0,
+        "margin": 0.58,
+        "best_platform": "Threads",
+        "formats": ["Community Poll & Honest Review", "Parenting Daily Vlog"],
+    },
+    {
+        "id": "People & Society",
+        "name": "People & Lifestyle",
+        "label_zh": "人物訪談與生活態度",
+        "cpm_hkd": 190,
+        "base_ctr": 0.016,
+        "base_cvr": 0.022,
+        "avg_order_hkd": 450.0,
+        "margin": 0.58,
+        "best_platform": "Instagram",
+        "formats": ["Day-in-the-Life Integration", "Founder Interview Feature"],
+    },
+    {
+        "id": "Pets & Animals",
+        "name": "Pets & Animals",
+        "label_zh": "寵物與毛孩用品",
+        "cpm_hkd": 175,
+        "base_ctr": 0.021,
+        "base_cvr": 0.031,
+        "avg_order_hkd": 420.0,
+        "margin": 0.58,
+        "best_platform": "Instagram",
+        "formats": ["Pet Taste-Test & Grooming Reel", "Vet-Backed Care Tips"],
+    },
+    {
+        "id": "Real Estate",
+        "name": "Real Estate & Property",
+        "label_zh": "地產、租樓與置業",
+        "cpm_hkd": 320,
+        "base_ctr": 0.019,
+        "base_cvr": 0.014,
+        "avg_order_hkd": 3200.0,
+        "margin": 0.50,
+        "best_platform": "YouTube",
+        "formats": ["District Flat Tour & Price Analysis", "First-Time Buyer Checklist"],
+    },
+    {
+        "id": "Reference",
+        "name": "Reference & Productivity",
+        "label_zh": "工具、效率與教學資源",
+        "cpm_hkd": 220,
+        "base_ctr": 0.020,
+        "base_cvr": 0.025,
+        "avg_order_hkd": 540.0,
+        "margin": 0.72,
+        "best_platform": "YouTube",
+        "formats": ["10-Minute Setup Walkthrough", "Template Showcase"],
+    },
+    {
+        "id": "Science",
+        "name": "Science & Sustainability",
+        "label_zh": "科學、環保與可持續生活",
+        "cpm_hkd": 210,
+        "base_ctr": 0.018,
+        "base_cvr": 0.022,
+        "avg_order_hkd": 480.0,
+        "margin": 0.56,
+        "best_platform": "YouTube",
+        "formats": ["Eco-Test & Lab Breakdown", "Myth-Busting Feature"],
+    },
+    {
+        "id": "Coffee & Beverages",
+        "name": "Specialty Coffee & Tea",
+        "label_zh": "精品咖啡、茶飲與烘焙",
+        "cpm_hkd": 175,
+        "base_ctr": 0.019,
+        "base_cvr": 0.034,
+        "avg_order_hkd": 240.0,
+        "margin": 0.62,
+        "best_platform": "Instagram",
+        "formats": ["Cafe Hopping Reel", "Home Brew Taste Comparison"],
+    },
+]
+
+SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
+    cat["id"]: cat for cat in GOOGLE_TRENDS_CATEGORIES
 }
+for _cat in GOOGLE_TRENDS_CATEGORIES:
+    SECTOR_BENCHMARKS[_cat["name"]] = _cat
+
+SUPPORTED_PLATFORMS: list[dict[str, Any]] = [
+    {
+        "id": "YouTube",
+        "name": "YouTube",
+        "label_zh": "YouTube 長短片",
+        "data_mode": "live_scraped",
+        "badge": "即時公開數據",
+        "cpm_multiplier": 1.0,
+        "ctr_multiplier": 1.0,
+        "strength": "高意圖深度評測、香港搜尋長尾流量、轉化率最高",
+        "recommended_for": "產品開箱、探店實測、高客單價或重視信任感轉化",
+    },
+    {
+        "id": "Instagram",
+        "name": "Instagram",
+        "label_zh": "Instagram Reels / Post",
+        "data_mode": "cross_platform_strategy",
+        "badge": "跨平台策略分配",
+        "cpm_multiplier": 0.92,
+        "ctr_multiplier": 0.88,
+        "strength": "視覺衝擊力強、香港年輕及白領受眾互動高",
+        "recommended_for": "美容護膚、飲食打卡、時尚穿搭與品牌曝光",
+    },
+    {
+        "id": "Threads",
+        "name": "Threads",
+        "label_zh": "Threads 脆友口碑",
+        "data_mode": "cross_platform_strategy",
+        "badge": "跨平台策略分配",
+        "cpm_multiplier": 0.70,
+        "ctr_multiplier": 1.08,
+        "strength": "香港本地話題發酵極快、低成本測試口碑與留言互動",
+        "recommended_for": "新店試水溫、限時優惠、本地生活討論",
+    },
+    {
+        "id": "Xiaohongshu",
+        "name": "Xiaohongshu",
+        "label_zh": "小紅書種草",
+        "data_mode": "cross_platform_strategy",
+        "badge": "跨平台策略分配",
+        "cpm_multiplier": 0.78,
+        "ctr_multiplier": 1.02,
+        "strength": "高搜尋意圖旅遊與消費攻略、覆蓋港人及訪港旅客",
+        "recommended_for": "餐飲探店、護膚彩妝、旅遊及零售門市引流",
+    },
+    {
+        "id": "HK Media",
+        "name": "HK Media",
+        "label_zh": "香港媒體與新聞",
+        "data_mode": "live_scraped",
+        "badge": "即時公開數據",
+        "cpm_multiplier": 0.85,
+        "ctr_multiplier": 0.82,
+        "strength": "公信力背書、Google 新聞曝光與品牌搜尋權重",
+        "recommended_for": "新品發布、建立權威背書與搜尋引擎口碑",
+    },
+]
+
+PLATFORM_BY_ID = {p["id"]: p for p in SUPPORTED_PLATFORMS}
+
+
+def get_sector_benchmark(sector: str) -> dict[str, Any]:
+    return SECTOR_BENCHMARKS.get(sector, SECTOR_BENCHMARKS["Dining"])
+
+
+def compute_payback_curve(
+    *,
+    spend_hkd: float,
+    contribution_profit_hkd: float,
+    days: int = 30,
+) -> list[dict[str, Any]]:
+    if days <= 0:
+        return []
+    daily_profit = contribution_profit_hkd / days
+    curve: list[dict[str, Any]] = []
+    for day in range(1, days + 1):
+        cumulative = daily_profit * day
+        curve.append(
+            {
+                "day": day,
+                "label": f"Day {day}",
+                "cumulative_profit_hkd": round(cumulative, 2),
+                "spend_hkd": round(spend_hkd, 2),
+                "net_position_hkd": round(cumulative - spend_hkd, 2),
+            }
+        )
+    return curve
 
 
 def compute_payback_scenario(
@@ -107,40 +461,51 @@ def compute_payback_scenario(
     }
 
 
-def build_platform_matrix(sector: str, goal: str, budget_hkd: int) -> list[dict[str, Any]]:
-    bench = SECTOR_BENCHMARKS.get(sector, SECTOR_BENCHMARKS["Dining"])
-    yt_score = 92 if bench["best_platform"] == "YouTube" or goal == "conversions" else 84
-    ig_score = 91 if bench["best_platform"] == "Instagram" or goal == "awareness" else 83
-    th_score = 86 if goal == "store_visits" or budget_hkd <= 15000 else 78
+def build_platform_matrix(
+    sector: str,
+    goal: str,
+    budget_hkd: int,
+    selected_platforms: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    bench = get_sector_benchmark(sector)
+    active_ids = (
+        [p for p in selected_platforms if p in PLATFORM_BY_ID]
+        if selected_platforms
+        else ["YouTube", "Instagram", "Threads", "Xiaohongshu", "HK Media"]
+    )
+    if not active_ids:
+        active_ids = ["YouTube", "Instagram", "HK Media"]
 
-    platforms = [
-        {
-            "platform": "YouTube",
-            "fit_score": yt_score,
-            "est_cpm_hkd": bench["cpm_hkd"],
-            "est_ctr_pct": round(bench["base_ctr"] * 100, 2),
-            "strength": "High-intent long-form reviews & evergreen HK search discovery",
-            "recommended_for": "Detailed demos, store visits, and trust-heavy conversions",
-        },
-        {
-            "platform": "Instagram Reels",
-            "fit_score": ig_score,
-            "est_cpm_hkd": int(bench["cpm_hkd"] * 0.92),
-            "est_ctr_pct": round(bench["base_ctr"] * 88, 2),
-            "strength": "Visual impulse discovery & high Cantonese lifestyle engagement",
-            "recommended_for": "Skincare, dining visuals, and rapid brand awareness",
-        },
-        {
-            "platform": "Threads / Xiaohongshu",
-            "fit_score": th_score,
-            "est_cpm_hkd": int(bench["cpm_hkd"] * 0.72),
-            "est_ctr_pct": round(bench["base_ctr"] * 105, 2),
-            "strength": "Low-cost word-of-mouth seeding & HK/GBA local search intent",
-            "recommended_for": "Budget-efficient testing and neighbourhood store traffic",
-        },
-    ]
-    platforms.sort(key=lambda p: p["fit_score"], reverse=True)
-    return platforms
+    matrix: list[dict[str, Any]] = []
+    for pid in active_ids:
+        meta = PLATFORM_BY_ID[pid]
+        score = 80
+        if bench["best_platform"] == pid:
+            score += 12
+        if (pid == "YouTube" and goal == "conversions") or (
+            pid == "Instagram" and goal == "awareness"
+        ):
+            score += 6
+        elif pid in {"Threads", "Xiaohongshu"} and (goal == "store_visits" or budget_hkd <= 15000):
+            score += 7
+        elif pid == "HK Media" and goal == "awareness":
+            score += 4
+
+        matrix.append(
+            {
+                "platform": meta["name"],
+                "label_zh": meta["label_zh"],
+                "data_mode": meta["data_mode"],
+                "badge": meta["badge"],
+                "fit_score": min(98, score),
+                "est_cpm_hkd": int(round(bench["cpm_hkd"] * meta["cpm_multiplier"])),
+                "est_ctr_pct": round(bench["base_ctr"] * meta["ctr_multiplier"] * 100, 2),
+                "strength": meta["strength"],
+                "recommended_for": meta["recommended_for"],
+            }
+        )
+    matrix.sort(key=lambda p: p["fit_score"], reverse=True)
+    return matrix
 
 
 def estimate_kol_quote_hkd(views: int | None, cpm_hkd: int) -> int:
@@ -148,6 +513,100 @@ def estimate_kol_quote_hkd(views: int | None, cpm_hkd: int) -> int:
     raw = (effective_views / 1000.0) * cpm_hkd
     rounded = int(round(raw / 500.0) * 500)
     return max(3_000, min(rounded, 80_000))
+
+
+def simulate_custom_plan(
+    *,
+    selected_kols: list[dict[str, Any]],
+    sector: str,
+    budget_hkd: int,
+    platforms: list[str] | None = None,
+    ctr_override: float | None = None,
+    cvr_override: float | None = None,
+    aov_override: float | None = None,
+    margin_override: float | None = None,
+) -> dict[str, Any]:
+    bench = get_sector_benchmark(sector)
+    base_ctr = ctr_override if ctr_override is not None else float(bench["base_ctr"])
+    base_cvr = cvr_override if cvr_override is not None else float(bench["base_cvr"])
+    aov = aov_override if aov_override is not None else float(bench["avg_order_hkd"])
+    margin = margin_override if margin_override is not None else float(bench["margin"])
+
+    total_spend = sum(max(0, int(k.get("quote_hkd") or 0)) for k in selected_kols)
+    total_impressions = sum(
+        max(8_000, int(k.get("observed_views") or k.get("median_views") or 18_000))
+        for k in selected_kols
+    )
+    remaining = max(0, budget_hkd - total_spend)
+    over_budget = max(0, total_spend - budget_hkd)
+    utilization_pct = round((total_spend / budget_hkd) * 100.0, 1) if budget_hkd > 0 else 0.0
+
+    scenarios = {
+        "conservative": compute_payback_scenario(
+            label="保守情境",
+            impressions=total_impressions,
+            ctr=base_ctr * 0.7,
+            cvr=base_cvr * 0.75,
+            value_per_conversion_hkd=aov,
+            spend_hkd=float(total_spend),
+            contribution_margin=margin,
+        ),
+        "base": compute_payback_scenario(
+            label="基準預測",
+            impressions=total_impressions,
+            ctr=base_ctr,
+            cvr=base_cvr,
+            value_per_conversion_hkd=aov,
+            spend_hkd=float(total_spend),
+            contribution_margin=margin,
+        ),
+        "optimistic": compute_payback_scenario(
+            label="樂觀情境",
+            impressions=total_impressions,
+            ctr=base_ctr * 1.35,
+            cvr=base_cvr * 1.25,
+            value_per_conversion_hkd=aov,
+            spend_hkd=float(total_spend),
+            contribution_margin=margin,
+        ),
+    }
+
+    payback_curve = compute_payback_curve(
+        spend_hkd=float(total_spend),
+        contribution_profit_hkd=float(scenarios["base"]["contribution_profit_hkd"]),
+        days=30,
+    )
+
+    active_platforms = platforms or ["YouTube"]
+    platform_breakdown: list[dict[str, Any]] = []
+    if active_platforms and total_spend > 0:
+        weights = [1.0 if p == "YouTube" else 0.65 for p in active_platforms]
+        w_sum = sum(weights)
+        for p, w in zip(active_platforms, weights, strict=True):
+            meta = PLATFORM_BY_ID.get(p)
+            share = round((w / w_sum) * 100.0, 1)
+            platform_breakdown.append(
+                {
+                    "platform": p,
+                    "label_zh": meta["label_zh"] if meta else p,
+                    "data_mode": meta["data_mode"] if meta else "cross_platform_strategy",
+                    "share_pct": share,
+                    "allocated_hkd": int(round(total_spend * (w / w_sum))),
+                }
+            )
+
+    return {
+        "selected_count": len(selected_kols),
+        "budget_hkd": budget_hkd,
+        "total_spend_hkd": total_spend,
+        "remaining_budget_hkd": remaining,
+        "over_budget_hkd": over_budget,
+        "utilization_pct": utilization_pct,
+        "estimated_impressions": total_impressions,
+        "scenarios": scenarios,
+        "payback_curve": payback_curve,
+        "platform_breakdown": platform_breakdown,
+    }
 
 
 def build_decision_report(
@@ -162,10 +621,12 @@ def build_decision_report(
     track_b_rows: list[CommercialEvidence],
     linked_job_id: str,
     ai_configured: bool,
+    platforms: list[str] | None = None,
 ) -> dict[str, Any]:
-    bench = SECTOR_BENCHMARKS.get(sector, SECTOR_BENCHMARKS["Dining"])
+    bench = get_sector_benchmark(sector)
     cpm_hkd = int(bench["cpm_hkd"])
     now = utcnow()
+    active_platforms = platforms or ["YouTube", "Instagram", "HK Media"]
 
     valid_track_b_by_creator: dict[str, CommercialEvidence] = {}
     for tb in track_b_rows:
@@ -190,6 +651,12 @@ def build_decision_report(
         views = rec.payload.get("views")
         views_int = int(views) if isinstance(views, int) else None
         ins = insights_by_record.get(rec.id)
+        video_item = {
+            "title": str(rec.payload.get("title") or ""),
+            "url": rec.url,
+            "views": views_int,
+            "published_at": rec.payload.get("published_at"),
+        }
 
         entry = creator_map.get(key)
         if entry is None:
@@ -202,20 +669,24 @@ def build_decision_report(
             pricing_basis = "verified_track_b" if tb else "market_estimate"
             hk_share = tb.hk_audience_share if (tb and tb.hk_audience_share) else 0.80
             ir = tb.interaction_rate if (tb and tb.interaction_rate) else 0.045
+            risk_flags = list(ins.risk_flags) if (ins and ins.risk_flags) else []
+            safety_level = "review_recommended" if risk_flags else "low_risk"
 
             creator_map[key] = {
                 "creator_name": creator_name,
                 "platform": str(rec.payload.get("platform") or "YouTube"),
-                "sample_title": str(rec.payload.get("title") or ""),
+                "sample_title": video_item["title"],
                 "sample_url": rec.url,
                 "published_at": rec.payload.get("published_at"),
                 "observed_views": views_int,
                 "videos_found": 1,
+                "all_videos": [video_item],
                 "quote_hkd": quote_hkd,
                 "pricing_basis": pricing_basis,
                 "track_b_reference": tb.source_reference if tb else None,
                 "hk_audience_share": hk_share,
                 "interaction_rate": ir,
+                "brand_safety": safety_level,
                 "raw_evidence_id": rec.raw_evidence_id,
                 "record_id": rec.id,
                 "ai_insight": (
@@ -226,7 +697,7 @@ def build_decision_report(
                         "hk_relevance_score": ins.hk_relevance_score,
                         "creator_style": ins.creator_style,
                         "topics": ins.topics,
-                        "risk_flags": ins.risk_flags,
+                        "risk_flags": risk_flags,
                     }
                     if ins and ins.status == "completed"
                     else None
@@ -235,6 +706,7 @@ def build_decision_report(
             }
         else:
             entry["videos_found"] += 1
+            entry["all_videos"].append(video_item)
             if views_int is not None and (
                 entry["observed_views"] is None or views_int > entry["observed_views"]
             ):
@@ -268,7 +740,7 @@ def build_decision_report(
                 2,
             ),
             source_reference=(
-                c["track_b_reference"] or f"HK Market CPM Estimate (HK${cpm_hkd}/1k views)"
+                c["track_b_reference"] or f"香港市場 CPM 基準估算 (HK${cpm_hkd}/千次觀看)"
             ),
         )
         for c in kol_candidates
@@ -283,7 +755,7 @@ def build_decision_report(
 
     scenarios = {
         "conservative": compute_payback_scenario(
-            label="Conservative",
+            label="保守情境",
             impressions=est_impressions,
             ctr=bench["base_ctr"] * 0.7,
             cvr=bench["base_cvr"] * 0.75,
@@ -292,7 +764,7 @@ def build_decision_report(
             contribution_margin=bench["margin"],
         ),
         "base": compute_payback_scenario(
-            label="Base (Expected)",
+            label="基準預測",
             impressions=est_impressions,
             ctr=bench["base_ctr"],
             cvr=bench["base_cvr"],
@@ -301,7 +773,7 @@ def build_decision_report(
             contribution_margin=bench["margin"],
         ),
         "optimistic": compute_payback_scenario(
-            label="Optimistic",
+            label="樂觀情境",
             impressions=est_impressions,
             ctr=bench["base_ctr"] * 1.35,
             cvr=bench["base_cvr"] * 1.25,
@@ -311,46 +783,48 @@ def build_decision_report(
         ),
     }
 
+    payback_curve = compute_payback_curve(
+        spend_hkd=allocated_spend,
+        contribution_profit_hkd=float(scenarios["base"]["contribution_profit_hkd"]),
+        days=30,
+    )
+
     views_list = [c["observed_views"] for c in kol_candidates if c["observed_views"]]
     median_views = int(median(views_list)) if views_list else None
-    platform_matrix = build_platform_matrix(sector, goal, budget_hkd)
+    platform_matrix = build_platform_matrix(sector, goal, budget_hkd, active_platforms)
     top_platform = platform_matrix[0]["platform"]
 
     scale_rem = max(0, full_plan["total_allocated_hkd"] - test_plan["total_allocated_hkd"])
     launch_timeline = [
         {
             "week": "Week 1",
-            "phase": "Outreach & Quote Lock",
+            "phase": "聯絡與鎖定報價",
             "action": (
-                f"Confirm firm quotes (Track B) with top {min(3, len(full_plan['selected']))} "
-                f"selected {top_platform} KOLs and finalize Cantonese creative brief."
+                f"與首選 {min(3, len(full_plan['selected']))} 位 {top_platform} KOL 確認正式報價，"
+                "並落實廣東話內容腳本與專屬優惠碼。"
             ),
             "budget_share_pct": 0,
         },
         {
             "week": "Week 2",
-            "phase": "Test Wave Launch",
+            "phase": "首波測試投放",
             "action": (
-                f"Deploy Test Budget (HK${test_plan['total_allocated_hkd']:,}) across "
-                f"{len(test_plan['selected'])} priority creator(s) with UTM / promo code tracking."
+                f"投入測試預算 HK${test_plan['total_allocated_hkd']:,} 於 "
+                f"{len(test_plan['selected'])} 位主力 KOL，實時追蹤 UTM 點擊及轉化。"
             ),
             "budget_share_pct": 60,
         },
         {
             "week": "Week 3",
-            "phase": "Performance Readout & Optimization",
-            "action": (
-                "Compare observed CTR/CVR against Base Scenario; "
-                "pause underperforming hooks."
-            ),
+            "phase": "成效檢視與優化",
+            "action": "對比實際點擊率與基準預測，保留高轉化切入點並優化行動呼籲 (CTA)。",
             "budget_share_pct": 0,
         },
         {
             "week": "Week 4",
-            "phase": "Scale Winner & Payback Tracking",
+            "phase": "加碼放大與回本檢收",
             "action": (
-                f"Allocate remaining HK${scale_rem:,} "
-                "to top-converting KOLs and whitelist winning clips."
+                f"將餘下預算 HK${scale_rem:,} 集中投放予表現最佳嘅 KOL，並於系統錄入實際成效。"
             ),
             "budget_share_pct": 40,
         },
@@ -359,10 +833,12 @@ def build_decision_report(
     return {
         "query": {
             "sector": sector,
+            "sector_label_zh": bench["label_zh"],
             "keyword": keyword,
             "goal": goal,
             "language": language,
             "budget_hkd": budget_hkd,
+            "platforms": active_platforms,
         },
         "provenance": {
             "linked_job_id": linked_job_id,
@@ -398,62 +874,109 @@ def build_decision_report(
             ],
         },
         "platform_matrix": platform_matrix,
-        "kol_recommendations": kol_candidates[:10],
+        "kol_recommendations": kol_candidates[:12],
         "full_plan": full_plan,
         "test_plan": test_plan,
         "scenarios": scenarios,
+        "payback_curve": payback_curve,
         "launch_timeline": launch_timeline,
     }
+
+
+def render_plan_csv(report: dict[str, Any]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Creator",
+            "Platform",
+            "Observed Views",
+            "Quote (HK$)",
+            "Quote Status",
+            "HK Audience Share",
+            "Interaction Rate",
+            "Recommended Format",
+            "Sample URL",
+        ]
+    )
+    for k in report.get("kol_recommendations", []):
+        status_label = (
+            "Verified Firm Quote"
+            if k.get("pricing_basis") == "verified_track_b"
+            else "Market Estimate"
+        )
+        writer.writerow(
+            [
+                k.get("creator_name", ""),
+                k.get("platform", ""),
+                k.get("observed_views") or "",
+                k.get("quote_hkd") or "",
+                status_label,
+                f"{round((k.get('hk_audience_share') or 0) * 100)}%",
+                f"{round((k.get('interaction_rate') or 0) * 100, 1)}%",
+                k.get("recommended_format", ""),
+                k.get("sample_url", ""),
+            ]
+        )
+    return buf.getvalue()
 
 
 def render_printable_html_report(report: dict[str, Any], company_name: str) -> str:
     q = report["query"]
     s = report["executive_summary"]
     payback = (
-        f"{s['payback_days']} days ({s['payback_weeks']} weeks)"
+        f"{s['payback_days']} 日 (約 {s['payback_weeks']} 星期)"
         if s["payback_days"] is not None
-        else "Does not break even in 180d"
+        else "30 日內未回本"
     )
     kol_rows = "".join(
         f"<tr><td>{html.escape(k['creator_name'])}</td>"
         f"<td>{html.escape(k['platform'])}</td>"
         f"<td>{(k['observed_views'] or 0):,}</td>"
-        f"<td>HK${k['quote_hkd']:,} ({html.escape(k['pricing_basis'])})</td></tr>"
-        for k in report["kol_recommendations"][:8]
+        f"<td>HK${k['quote_hkd']:,} "
+        f"({'已核實報價' if k['pricing_basis'] == 'verified_track_b' else '市場估算價'})</td></tr>"
+        for k in report["kol_recommendations"][:10]
     )
     prov_job = html.escape(report["provenance"]["linked_job_id"])
     top_plat = html.escape(s["recommended_platform"])
     meta_line = (
-        f"Company: {html.escape(company_name)} · Sector: {html.escape(q['sector'])} · "
-        f"Keyword: {html.escape(q['keyword'])} · Budget: HK${q['budget_hkd']:,}"
+        f"品牌：{html.escape(company_name)} · 行業：{html.escape(q['sector'])} · "
+        f"關鍵字：{html.escape(q['keyword'])} · 預算：HK${q['budget_hkd']:,}"
     )
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<title>Harbourline Campaign Proposal — {html.escape(q["keyword"])}</title>
+<html lang="zh-HK"><head><meta charset="utf-8">
+<title>Harbourline 廣告企劃決策報告 — {html.escape(q["keyword"])}</title>
 <style>
-  body {{ font-family: Inter, system-ui, sans-serif; color: #09090B;
-         max-width: 900px; margin: 40px auto; padding: 0 24px; }}
+  body {{ font-family: Inter, 'Noto Sans TC', system-ui, sans-serif; color: #0F172A;
+         max-width: 920px; margin: 40px auto; padding: 0 24px; line-height: 1.5; }}
   h1, h2 {{ letter-spacing: -0.02em; }}
-  .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 20px 0; }}
-  .kpi {{ border: 1px solid #E4E4E7; border-radius: 10px; padding: 14px; background: #FAFAFA; }}
-  .kpi span {{ font-size: 12px; color: #71717A; display: block; }}
+  .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 24px 0; }}
+  .kpi {{ border: 1px solid #E2E8F0; border-radius: 12px; padding: 16px; background: #F8FAFC; }}
+  .kpi span {{ font-size: 12px; color: #64748B; display: block; margin-bottom: 4px; }}
   .kpi strong {{ font-size: 20px; font-variant-numeric: tabular-nums; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}
-  th, td {{ border-bottom: 1px solid #E4E4E7; padding: 10px; text-align: left; }}
-  .meta {{ color: #71717A; font-size: 12px; }}
+  th, td {{ border-bottom: 1px solid #E2E8F0; padding: 10px 12px; text-align: left; }}
+  th {{ background: #F8FAFC; font-weight: 600; color: #475569; }}
+  .meta {{ color: #64748B; font-size: 12px; }}
+  .btn {{ padding: 8px 14px; border-radius: 8px; border: 1px solid #CBD5E1;
+          background: #0F172A; color: #fff; cursor: pointer; }}
+  @media print {{ .no-print {{ display: none; }} }}
 </style></head><body>
-<h1>Harbourline Advertiser Decision Report</h1>
+<div style="display:flex;justify-content:space-between;align-items:center;">
+  <h1>Harbourline 商業決策報告</h1>
+  <button class="no-print btn" onclick="window.print()">列印 / 儲存 PDF</button>
+</div>
 <p class="meta">{meta_line}</p>
 <div class="grid">
-  <div class="kpi"><span>Top Platform</span><strong>{top_plat}</strong></div>
-  <div class="kpi"><span>Allocated</span><strong>HK${s["allocated_budget_hkd"]:,}</strong></div>
-  <div class="kpi"><span>Base ROAS</span><strong>{s["expected_roas"] or "—"}×</strong></div>
-  <div class="kpi"><span>Est. Payback</span><strong>{payback}</strong></div>
+  <div class="kpi"><span>首選平台</span><strong>{top_plat}</strong></div>
+  <div class="kpi"><span>建議投放預算</span><strong>HK${s["allocated_budget_hkd"]:,}</strong></div>
+  <div class="kpi"><span>預期 ROAS</span><strong>{s["expected_roas"] or "—"}×</strong></div>
+  <div class="kpi"><span>預計回本期</span><strong>{payback}</strong></div>
 </div>
-<h2>Top Scraped KOL Recommendations</h2>
+<h2>精選 KOL 推薦名單</h2>
 <table>
-  <thead><tr><th>Creator</th><th>Platform</th><th>Views</th><th>Quote Basis</th></tr></thead>
+  <thead><tr><th>創作者</th><th>平台</th><th>近期觀看次數</th><th>報價基準</th></tr></thead>
   <tbody>{kol_rows}</tbody>
 </table>
-<p class="meta" style="margin-top:32px">Evidence Provenance Job ID: {prov_job}</p>
+<p class="meta" style="margin-top:32px">審計溯源編號：{prov_job}</p>
 </body></html>"""

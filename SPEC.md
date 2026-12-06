@@ -1,45 +1,39 @@
-# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v2.1`)
+# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v2.2`)
 
 ## Problem Statement
-1. **Paying advertisers (Hong Kong SMBs & brands)** do not want to enter URLs, CSS selectors, or manage scrapers. They want a Google Trends–style starting point: pick a sector, enter a product/keyword, set a budget and goal, and receive a clear, defensible marketing decision report telling them **which KOLs to pick and why, which social media platform to advertise on, how to split budget, expected clicks/conversions/ROAS/ROI, and how long it takes to break even (Payback Period)**.
-2. **Collection operators & FYP evaluators** still require a real, observable, scalable scraping core underneath: `Scrapling` extraction, replicated Celery workers (1/2/4 scaling), SHA-256 raw capture provenance, validation/quarantine, and authorised proxy failover—completely hidden from ordinary advertisers.
-3. **External AI agents** need scoped MCP tools to run the exact same advertiser intelligence workflow or inspect Collection Core provenance without direct database access.
+1. **Paying advertisers (Hong Kong SMBs & brands)** want a clean, professional SaaS dashboard—not a scraper console. Starting from a Google Trends–style search across all 26+ industry categories and multi-platform choices, they want to pick one or multiple KOLs interactively, immediately see animated budget, reach, clicks, ROAS, and 30-day payback curves, inspect KOL deep-dive drawers (evidence, brand safety, AI rationale, actual quote entry), save & compare campaign plans, record post-campaign actuals vs predicted ROI, and export executive PDF/HTML & CSV reports—with **zero machine jargon** on primary screens.
+2. **Collection operators & FYP evaluators** need an observable, dark-accented real-time telemetry console underneath: animated 5-stage scraping pipeline (`Redis Queue -> Proxy A/B -> Scrapling -> Validator/Quarantine -> SHA-256`), interactive charts, dark live execution log terminal, worker scaling / NFR01 benchmark visualization, proxy health controls, and an interactive **MCP Agent Tool Preview** proving scoped HTTP-only access without direct database coupling.
+3. **External AI agents** consume the platform exclusively through 12 scoped MCP 2.x tools over authenticated HTTP.
 
-## Solution
-A clean, two-role local-first platform running via **Docker Compose** (Windows 11 / WSL 2, 8 GB RAM target) + **MCP 2.x Server**:
+## Solution (`v2.2` Complete Final Product)
 
-### 1. Harbourline (Advertiser Workspace — Zero Technical Jargon)
-- **Google Trends–Style Search Entry:** Sector selector (`Dining`, `Skincare`, `Tech`, `Fashion`, `Fitness`, `Travel`), Product/Keyword input, Budget (HK$), Campaign Goal (`Brand Awareness`, `Conversions`, `Store Visits`), and Market/Language (`Hong Kong · Cantonese / English`). Zero URLs or scraper controls ever shown.
-- **Automatic Background Live Scraping (5–12s + Short-Term Cache):** Submitting a search automatically triggers a governed Collection Core Celery job using `Scrapling` to scrape **real YouTube public search results** (channels, video titles, view counts, publish recency, URLs) + **real public Hong Kong editorial/news RSS/HTML feeds** for that keyword, showing a clean 4-step business progress bar (`1. Discovering KOLs -> 2. Collecting Public Data -> 3. AI Insight Analysis -> 4. Computing Budget & Payback`). Identical queries within the cache window return instantaneously.
-- **Comprehensive Paid-Grade Decision Report:**
-  1. **Executive KPI Strip:** Top recommended platform, optimal spend (HK$), expected impressions/clicks/conversions, projected ROAS & Contribution ROI, and **Estimated Payback Period (Days / Weeks to Break Even)**.
-  2. **Sector Trend & Topic Heat:** Recent publication momentum, recurring Cantonese/HK themes, and winning content angles derived from the scraped cohort.
-  3. **Platform Strategy Matrix (YouTube vs Instagram vs Threads/Xiaohongshu):** Comparative CPM, CTR, conversion efficiency, and suitability score tailored to sector, goal, and budget.
-  4. **Top KOL Recommendations:** Real scraped observations (`Observed · Track A`), AI rationale (`AI Insight`: why pick, suggested content format/hook, brand-safety/risk flags — or honest `AI Unconfigured` banner when `LLM_API_KEY` is not set in `.env`), and transparent pricing:
-     - **Dual-Track Pricing:** KOLs with authorised partner quotes display `Verified Firm Quote (Track B)`. Newly scraped KOLs without a firm quote automatically receive a transparent HK market CPM estimate badged `Market Estimate` so every keyword immediately produces a full budget, ROI, and payback plan—and advertisers can click **"Enter Actual Quote"** on any KOL card to upgrade it into Track B.
-  5. **Deterministic Full & Test Budget Plans:** Pure Python 0/1 Knapsack DP optimizer (zero LLM math) cleanly distinguishing `Verified Track B` vs `Market Estimate` allocations.
-  6. **Sensitivity Scenarios (Conservative / Base / Optimistic) & Payback Curve:** Interactive sliders for CTR, CVR, Value/Conversion, and Margin recalculating clicks, conversions, revenue, ROAS, Contribution ROI, and **Payback Days** deterministically.
-  7. **Phased Launch Timeline (Weeks 1–4: Test -> Measure -> Scale)** & **1-Click Executive Proposal Export** (clean printable HTML + reproducible JSON) with a subtle **Evidence Provenance ID** footer for supervisor auditability.
+### 1. Harbourline (Advertiser SaaS Dashboard — Linear / Stripe Inspired)
+- **Fixed Left Sidebar Navigation:** `Discovery & Plan Builder`, `Saved Plans & ROI Tracking`, `Executive Report`.
+- **Zero Machine Jargon:** Never surface `Track A/B`, `LLM_API_KEY`, `.env`, or raw UUIDs in primary advertiser screens. Subtle `Audit Details` popover reveals provenance metadata on demand.
+- **Google Trends–Style Full Search:**
+  - All **26+ Google Trends categories** (searchable dropdown with Cantonese/English labels & HK CPM benchmarks).
+  - **Multi-platform selector** (`YouTube`, `Instagram`, `Threads`, `Xiaohongshu`, `HK Media`) using real public scraping (YouTube HK + HK Media RSS + cross-platform public mentions) and transparent cross-platform budget strategy labeling for login-gated platforms.
+  - Budget (HK$), Campaign Goal (`Brand Awareness`, `Conversions`, `Store Visits`), and Language (`Cantonese` / `English`).
+- **Interactive Single-KOL vs Multi-KOL Plan Builder:**
+  - Every KOL card supports `+ Add to Plan / ✓ Selected` plus a `✨ Auto-Pick Best Mix` DP optimizer button.
+  - Selecting/deselecting KOLs calls `POST /api/harbourline/simulate-plan` (pure deterministic Python) to recalculate spend, remaining budget bar, reach, clicks, conversions, ROAS, ROI, Conservative/Base/Optimistic Payback Days, and a **30-day cumulative payback curve** (`recharts` `AreaChart` with break-even reference line).
+- **KOL Deep-Dive Slide-Over Drawer (`framer-motion`):**
+  - Audience & engagement metrics, recent scraped content links, brand-safety risk rating, live Gemini 2.5 Flash Cantonese commercial rationale & cooperation angle, and 1-click **Enter Actual Quote** (upgrades estimate to verified firm quote in DB and recalculates deterministically).
+- **Saved Campaign Plans & Post-Campaign ROI Tracking (`MKT-10`):**
+  - `campaign_plans` table (Alembic `0006_v22_campaign_plans`, strictly isolated by `company_id`).
+  - Save current KOL mix as a named plan, compare any 2 saved plans side-by-side, and log actual post-campaign spend/clicks/conversions/revenue to visualize **Predicted vs Actual ROI** variance.
+- **Exports:** 1-click Printable PDF/HTML Executive Proposal + CSV export for any active or saved plan.
 
-### 2. Collection Core (Operator / Admin Workspace — Technical Grading Engine)
-- Hidden from advertiser accounts (`403` enforced). Accessible to `operator` / `admin` accounts.
-- Retains full Slice 1–3 engineering capabilities: approved sources & profile versioning, live Scrapling preview, replicated Celery workers (`NFR01` 1/2/4 scaling), raw HTML capture storage with SHA-256 provenance (`FR15`), Quarantine with field-level errors (`FR10`), authorised Proxy A/B health & failover (`FR08`), CSV/JSON export, and `benchmark_site` controlled NFR fixture.
+### 2. Collection Core (Operator / Admin Dark-Accented Telemetry Console)
+- Hidden from advertiser accounts (`403` enforced).
+- **Animated 5-Stage Pipeline:** `Redis Queue -> Proxy A/B -> Scrapling -> Validator / Quarantine -> SHA-256 Storage` with live stage status and counts.
+- **Interactive Telemetry Charts (`recharts`):** Job throughput & success bar chart, Accepted vs Quarantined donut chart, and NFR01 multi-worker horizontal scaling chart (1x / 2x / 4x measured benchmarks).
+- **Dark Live Event Terminal:** Streaming `execution_events` feed with stage badges and latency timings.
+- **MCP Agent Interactive Preview Tab:** Lists all 12 scoped MCP tools, role permissions, HTTP endpoint mapping, and allows running safe live preview calls through the authenticated API.
+- Retains full Slice 1–3 engineering capabilities (Source/Profile management, Live Scrapling preview, Quarantine inspector, Proxy A/B health & failover).
 
-### 3. First-Class MCP Server (`backend/mcp_server/server.py`)
-- Strict HTTP-only client (zero direct DB imports, enforced by AST guardrail test).
-- Exposes `harbourline_analyze_campaign` (end-to-end Google Trends–style search + decision report) alongside existing Harbourline and Collection Core scoped tools.
-
-## Implementation Plan (v2.1 Upgrade on Top of Existing Slices 1–5)
-- **Upgrade A (Backend Live Keyword Scraper + Decision Engine):**
-  - `backend/app/core/live_discovery.py`: Real `Scrapling` scraper for public YouTube search pages (`ytInitialData` JSON inside public HTML — zero API key, zero login) + real public HK RSS/editorial feeds (e.g. HK01 / Google News HK RSS), storing real `RawEvidence` (HTML + SHA-256) and `AcceptedRecord` rows linked to a real `CollectionJob`.
-  - `backend/app/harbourline/advisor.py`: Full deterministic Decision Report builder (Executive KPIs, Sector Trend Heat, Platform Strategy Matrix, Dual-Track KOL ranking + HK CPM Market Estimate + Track B override, DP Full/Test allocation, Conservative/Base/Optimistic Sensitivity + Payback Period days/weeks, Week 1–4 Phased Timeline, and printable HTML/JSON export).
-  - New Harbourline endpoints: `POST /api/harbourline/analyze` (triggers/caches real scrape + builds full report), `GET /api/harbourline/analyze/{run_id}` (polls progress / fetches report), `POST /api/harbourline/analyze/{run_id}/quote` (upgrades a KOL from Market Estimate to Track B Firm Quote and recomputes), `GET /api/harbourline/analyze/{run_id}/export?format=html|json`.
-- **Upgrade B (Harbourline Advertiser UI Redesign):**
-  - Replace the admin-like Harbourline tabs with the **Google Trends–style Search Hero** + **4-Step Live Progress Bar** + **Full Executive Decision Report Dashboard** (KPI strip, Platform Matrix, KOL Recommendation Cards with 1-click Quote Upgrade, Sensitivity & Payback Calculator, Week 1–4 Timeline, Printable Report Export, and subtle Evidence Provenance ID footer).
-- **Upgrade C (MCP + Tests + Live Docker E2E Verification):**
-  - Add `harbourline_analyze_campaign` MCP tool, comprehensive pytest coverage (including real YouTube HTML parser & payback math tests), independent Code Reviewer audit, and live Chromium E2E verification on `http://localhost:3000`.
-
-## Out of Scope
-- Direct ad purchasing / live payment execution on social platforms.
-- Bypassing logins, paywalls, or CAPTCHAs.
-- Fake/heuristic text pretending to be LLM AI output when `LLM_API_KEY` is unconfigured.
+### 3. Invariants Preserved
+- **Strict Company Isolation:** All `campaign_plans`, `commercial_evidence`, and `research_runs` scoped by `company_id`.
+- **Deterministic Financial Math:** Zero LLM arithmetic; all DP optimization, ROAS/ROI, and 30-day payback curves are pure deterministic Python.
+- **Honest Provenance & AI:** Every scraped record links `(job_id, raw_evidence_id, config_hash)` + SHA-256 digest. Real Gemini 2.5 Flash runs via `.env` (`x-goog-api-key` header, redacted on errors).
+- **HTTP-Only MCP:** Zero DB imports in `backend/mcp_server/`.
