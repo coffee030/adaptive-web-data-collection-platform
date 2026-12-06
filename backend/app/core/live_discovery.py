@@ -101,6 +101,26 @@ def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
     return None
 
 
+SOCIAL_URL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("instagram", re.compile(r"https?://(?:www\.)?instagram\.com/[A-Za-z0-9_.]+/?", re.IGNORECASE)),
+    ("threads", re.compile(r"https?://(?:www\.)?threads\.net/@?[A-Za-z0-9_.]+/?", re.IGNORECASE)),
+    ("x", re.compile(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/?", re.IGNORECASE)),
+]
+
+
+def extract_social_links(text: str, channel_url: str | None = None) -> dict[str, str]:
+    links: dict[str, str] = {}
+    if channel_url and channel_url.startswith(("http://", "https://")):
+        links["youtube"] = channel_url
+    if not text:
+        return links
+    for platform_key, pattern in SOCIAL_URL_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            links[platform_key] = m.group(0).rstrip(".,);")
+    return links
+
+
 def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, Any]]:
     data = _extract_yt_initial_data(html)
     if not data:
@@ -121,6 +141,28 @@ def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, A
                     title = "".join(r.get("text", "") for r in title_runs).strip()
                     owner_runs = vr.get("ownerText", {}).get("runs", [])
                     creator = "".join(r.get("text", "") for r in owner_runs).strip()
+
+                    channel_url: str | None = None
+                    if owner_runs and isinstance(owner_runs[0], dict):
+                        browse = (
+                            owner_runs[0].get("navigationEndpoint", {}).get("browseEndpoint", {})
+                        )
+                        canon = str(browse.get("canonicalBaseUrl") or "").strip()
+                        bid = str(browse.get("browseId") or "").strip()
+                        if canon.startswith("/"):
+                            channel_url = f"https://www.youtube.com{canon}"
+                        elif bid.startswith("UC"):
+                            channel_url = f"https://www.youtube.com/channel/{bid}"
+
+                    snippet_parts: list[str] = []
+                    for snip in vr.get("detailedMetadataSnippets") or []:
+                        runs = snip.get("snippetText", {}).get("runs", [])
+                        snippet_parts.append("".join(r.get("text", "") for r in runs))
+                    desc_runs = vr.get("descriptionSnippet", {}).get("runs", [])
+                    if desc_runs:
+                        snippet_parts.append("".join(r.get("text", "") for r in desc_runs))
+                    social_links = extract_social_links(" ".join(snippet_parts), channel_url)
+
                     views_text = vr.get("viewCountText", {}).get("simpleText") or "".join(
                         r.get("text", "") for r in vr.get("viewCountText", {}).get("runs", [])
                     )
@@ -132,6 +174,8 @@ def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, A
                             {
                                 "title": title,
                                 "creator": creator,
+                                "channel_url": channel_url,
+                                "social_links": social_links,
                                 "views": parse_view_count(views_text or ""),
                                 "views_raw": views_text or "",
                                 "published_at": published_text
@@ -346,9 +390,7 @@ def run_live_keyword_scrape(
                     job.pages_fetched += 1
 
                     remaining = max(1, yt_cap - yt_collected)
-                    yt_items = parse_youtube_search_html(
-                        yt_resp.text, limit=min(30, remaining)
-                    )
+                    yt_items = parse_youtube_search_html(yt_resp.text, limit=min(30, remaining))
                     added_in_wave = 0
                     for item in yt_items:
                         if yt_collected >= yt_cap:
@@ -422,9 +464,7 @@ def run_live_keyword_scrape(
                 ev2.storage_path = save_capture_bytes(job.id, ev2.id, content_bytes)
                 job.pages_fetched += 1
 
-                rss_items = parse_hk_rss_xml(
-                    rss_resp.text, limit=max(1, min(max_rss_items, 20))
-                )
+                rss_items = parse_hk_rss_xml(rss_resp.text, limit=max(1, min(max_rss_items, 20)))
                 log_event(
                     db,
                     job.id,

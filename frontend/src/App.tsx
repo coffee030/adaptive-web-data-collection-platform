@@ -1,6 +1,8 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  Bot,
+  Command,
   Database,
   Lock,
   LogOut,
@@ -8,6 +10,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { CollectionCoreWorkspace } from "./components/CollectionCoreWorkspace";
+import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
+import { CopilotSidebar } from "./components/CopilotSidebar";
 import { HarbourlineWorkspace } from "./components/HarbourlineWorkspace";
 import { Button, Card, Input } from "./components/ui";
 import {
@@ -61,6 +65,19 @@ export default function App() {
   const [coreOverview, setCoreOverview] = useState<CoreOverview | null>(null);
   const [accessDeniedMessage, setAccessDeniedMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -258,27 +275,73 @@ export default function App() {
 
   const canHarbourline = user.allowed_workspaces.includes("harbourline");
   const canCore = user.allowed_workspaces.includes("core");
+  const isDarkCore = activeWorkspace === "core" && canCore;
+
+  const paletteActions: CommandPaletteAction[] = [
+    {
+      id: "open-copilot",
+      label: "開啟 AI Copilot (Scoped MCP Control)",
+      hint: "用廣東話或英文直接指揮平台執行 MCP 工具",
+      group: "AI Copilot",
+      onSelect: () => setCopilotOpen(true),
+    },
+    {
+      id: "go-harbourline",
+      label: "切換至 Harbourline 廣告主決策平台",
+      hint: "探索香港 KOL、2 層行業樹、PK 對比與回本報告",
+      group: "Harbourline",
+      onSelect: () => handleSwitchWorkspace("harbourline"),
+    },
+    {
+      id: "go-core",
+      label: "切換至 Collection Core 暗黑遙測指揮室",
+      hint: "主動爬蟲、Worker 併發、Proxy 容錯演練與排程管理",
+      group: "Collection Core",
+      onSelect: () => handleSwitchWorkspace("core"),
+    },
+    {
+      id: "sign-out",
+      label: "登出目前帳號 (切換角色 / 公司)",
+      hint: `目前帳號：${user.username} (${user.role})`,
+      group: "Account",
+      onSelect: () => void handleLogout(),
+    },
+  ];
 
   return (
-    <div className="min-h-screen bg-[#FAFAFA]">
-      <header className="sticky top-0 z-10 border-b border-[#E4E4E7] bg-white/90 backdrop-blur">
+    <div className={isDarkCore ? "min-h-screen bg-[#04070E]" : "min-h-screen bg-[#F8FAFC]"}>
+      <header
+        className={`sticky top-0 z-20 border-b backdrop-blur-xl transition-colors ${
+          isDarkCore
+            ? "border-cyan-500/20 bg-[#070B14]/90 text-slate-100"
+            : "border-[#E4E4E7] bg-white/85 text-[#09090B]"
+        }`}
+      >
         <div className="mx-auto flex min-h-14 max-w-[1360px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
           <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-            <div className="flex items-center gap-2 whitespace-nowrap font-semibold tracking-tight text-[#09090B]">
-              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#09090B] text-white">
+            <div className="flex items-center gap-2 whitespace-nowrap font-semibold tracking-tight">
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-600 to-cyan-500 text-white shadow-xs">
                 <Sparkles className="h-3.5 w-3.5" />
               </div>
-              <span>Platform v2</span>
+              <span>Platform v3.0</span>
             </div>
 
-            <nav className="flex items-center rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-0.5">
+            <nav
+              className={`flex items-center rounded-lg border p-0.5 ${
+                isDarkCore
+                  ? "border-slate-700 bg-slate-900"
+                  : "border-[#E4E4E7] bg-[#FAFAFA]"
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => handleSwitchWorkspace("harbourline")}
                 className={`flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-all duration-150 cursor-pointer ${
                   activeWorkspace === "harbourline"
                     ? "bg-white text-[#09090B] shadow-xs"
-                    : "text-[#71717A] hover:text-[#09090B]"
+                    : isDarkCore
+                      ? "text-slate-400 hover:text-white"
+                      : "text-[#71717A] hover:text-[#09090B]"
                 }`}
               >
                 {!canHarbourline && <Lock className="h-3 w-3 text-[#A1A1AA]" />}
@@ -289,8 +352,12 @@ export default function App() {
                 onClick={() => handleSwitchWorkspace("core")}
                 className={`flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-all duration-150 cursor-pointer ${
                   activeWorkspace === "core"
-                    ? "bg-white text-[#09090B] shadow-xs"
-                    : "text-[#71717A] hover:text-[#09090B]"
+                    ? isDarkCore
+                      ? "bg-cyan-500/20 text-cyan-200 shadow-xs"
+                      : "bg-white text-[#09090B] shadow-xs"
+                    : isDarkCore
+                      ? "text-slate-400 hover:text-white"
+                      : "text-[#71717A] hover:text-[#09090B]"
                 }`}
               >
                 {!canCore && <Lock className="h-3 w-3 text-[#A1A1AA]" />}
@@ -299,10 +366,38 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-3">
-            <div className="max-w-[180px] text-right sm:max-w-none">
-              <div className="truncate text-xs font-medium text-[#09090B]">{user.display_name}</div>
-              <div className="flex items-center justify-end gap-1.5 truncate text-[11px] text-[#71717A]">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className={`hidden items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition sm:inline-flex cursor-pointer ${
+                isDarkCore
+                  ? "border-slate-700 bg-slate-900/90 text-slate-300 hover:border-cyan-500/40"
+                  : "border-slate-200 bg-slate-50 text-slate-500 hover:border-slate-300 hover:text-slate-800"
+              }`}
+              title="快速指令面板 (Ctrl+K / ⌘K)"
+            >
+              <Command className="h-3 w-3" />
+              <span>K</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCopilotOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-cyan-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:from-indigo-500 hover:to-cyan-500 cursor-pointer"
+            >
+              <Bot className="h-3.5 w-3.5" />
+              <span>AI Copilot</span>
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-300 shadow-[0_0_6px_#6ee7b7]" />
+            </button>
+
+            <div className="max-w-[160px] text-right sm:max-w-none">
+              <div className="truncate text-xs font-medium">{user.display_name}</div>
+              <div
+                className={`flex items-center justify-end gap-1.5 truncate text-[11px] ${
+                  isDarkCore ? "text-slate-400" : "text-[#71717A]"
+                }`}
+              >
                 <span className="font-mono">{user.role}</span>
                 {user.company_name && (
                   <>
@@ -312,7 +407,16 @@ export default function App() {
                 )}
               </div>
             </div>
-            <Button variant="secondary" size="sm" onClick={handleLogout} className="whitespace-nowrap">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleLogout}
+              className={`whitespace-nowrap ${
+                isDarkCore
+                  ? "border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+                  : ""
+              }`}
+            >
               <LogOut className="h-3.5 w-3.5" />
               Sign out
             </Button>
@@ -345,6 +449,19 @@ export default function App() {
           <CollectionCoreWorkspace overview={coreOverview} onError={setActionError} />
         )}
       </main>
+
+      <CopilotSidebar
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
+        user={user}
+        dark={isDarkCore}
+      />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        actions={paletteActions}
+        dark={isDarkCore}
+      />
     </div>
   );
 }

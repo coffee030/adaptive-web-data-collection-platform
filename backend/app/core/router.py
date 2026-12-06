@@ -1,7 +1,8 @@
 import csv
 import io
 import json
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -11,8 +12,8 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.orm import Session
 
-from app.celery_app import run_collection_job_task
-from app.core.live_discovery import run_live_keyword_scrape
+from app.celery_app import celery_app, run_collection_job_task
+from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
 from app.core.proxies import ordered_enabled_proxies
 from app.core.scraper import (
     compute_config_hash,
@@ -32,8 +33,10 @@ from app.models import (
     ProxyEndpoint,
     QuarantinedRecord,
     RawEvidence,
+    ScheduledJob,
     Source,
     User,
+    utcnow,
 )
 
 DbSession = Annotated[Session, Depends(get_db)]
@@ -44,6 +47,7 @@ class ProfileConfigPayload(BaseModel):
     start_url: str = Field(min_length=8, max_length=1024)
     item_selector: str = Field(min_length=1, max_length=256)
     fields: dict[str, str]
+    required_fields: list[str] | None = None
     next_page_selector: str = ""
     max_pages: int = Field(default=3, ge=1, le=20)
 
@@ -52,8 +56,40 @@ class SourceCreateRequest(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
     base_url: str = Field(min_length=8, max_length=512)
     is_fixture: bool = False
-    rate_limit_ms: int = Field(default=200, ge=0, le=10_000)
+    rate_limit_ms: int = Field(default=200, ge=0, le=60_000)
+    domain_prompt: str | None = Field(default=None, max_length=2000)
     configuration: ProfileConfigPayload
+
+
+class SourceSettingsUpdateRequest(BaseModel):
+    rate_limit_ms: int | None = Field(default=None, ge=0, le=60_000)
+    req_per_min: int | None = Field(default=None, ge=1, le=600)
+    domain_prompt: str | None = Field(default=None, max_length=2000)
+
+
+class WorkerConcurrencyRequest(BaseModel):
+    target_concurrency: int = Field(ge=1, le=8)
+
+
+class ScheduledJobCreateRequest(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
+    source_id: str
+    interval_minutes: int = Field(default=60, ge=1, le=10_080)
+    cron_expr: str | None = Field(default=None, max_length=64)
+
+
+class ScheduledJobItem(BaseModel):
+    id: str
+    name: str
+    source_id: str
+    source_name: str
+    interval_minutes: int
+    cron_expr: str | None
+    is_enabled: bool
+    last_run_at: datetime | None
+    next_run_at: datetime | None
+    last_job_id: str | None
+    created_at: datetime
 
 
 class ProfileVersionItem(BaseModel):
@@ -73,6 +109,7 @@ class SourceItem(BaseModel):
     approval_status: str
     is_fixture: bool
     rate_limit_ms: int
+    domain_prompt: str | None = None
     latest_profile: ProfileVersionItem | None
 
 
@@ -100,6 +137,7 @@ class JobItem(BaseModel):
     quarantined_count: int
     duplicate_count: int
     error_message: str | None
+    next_url: str | None = None
     created_at: datetime
     updated_at: datetime
     source_name: str = ""
@@ -122,6 +160,7 @@ class CustomScrapePreviewRequest(BaseModel):
     start_url: str = Field(min_length=8, max_length=1024)
     item_selector: str = Field(min_length=1, max_length=256)
     fields: dict[str, str]
+    required_fields: list[str] | None = None
     next_page_selector: str = ""
     max_pages: int = Field(default=2, ge=1, le=10)
     proxy_mode: str = Field(default="auto", max_length=64)
@@ -129,6 +168,7 @@ class CustomScrapePreviewRequest(BaseModel):
 
 class CustomScrapeRunRequest(CustomScrapePreviewRequest):
     source_name: str | None = Field(default=None, max_length=128)
+    domain_prompt: str | None = Field(default=None, max_length=2000)
     run_inline: bool = True
 
 
@@ -208,6 +248,7 @@ def serialize_job(
         quarantined_count=j.quarantined_count,
         duplicate_count=j.duplicate_count,
         error_message=j.error_message,
+        next_url=j.next_url,
         created_at=j.created_at,
         updated_at=j.updated_at,
         source_name=source_name,
@@ -229,9 +270,7 @@ def _enrich_jobs(db: Session, jobs: list[CollectionJob]) -> list[JobItem]:
     }
     profiles_by_id = {
         p.id: p
-        for p in db.scalars(
-            select(ProfileVersion).where(ProfileVersion.id.in_(profile_ids))
-        ).all()
+        for p in db.scalars(select(ProfileVersion).where(ProfileVersion.id.in_(profile_ids))).all()
     }
     queued_events = db.scalars(
         select(ExecutionEvent)
@@ -317,6 +356,7 @@ def build_core_router(require_core_user) -> APIRouter:
                 approval_status=s.approval_status,
                 is_fixture=s.is_fixture,
                 rate_limit_ms=s.rate_limit_ms,
+                domain_prompt=s.domain_prompt,
                 latest_profile=(
                     serialize_profile(latest_by_source[s.id]) if s.id in latest_by_source else None
                 ),
@@ -342,6 +382,7 @@ def build_core_router(require_core_user) -> APIRouter:
             approval_status="approved",
             is_fixture=payload.is_fixture,
             rate_limit_ms=payload.rate_limit_ms,
+            domain_prompt=payload.domain_prompt,
         )
         db.add(source)
         db.flush()
@@ -365,7 +406,42 @@ def build_core_router(require_core_user) -> APIRouter:
             approval_status=source.approval_status,
             is_fixture=source.is_fixture,
             rate_limit_ms=source.rate_limit_ms,
+            domain_prompt=source.domain_prompt,
             latest_profile=serialize_profile(profile),
+        )
+
+    @router.patch("/sources/{source_id}/settings", response_model=SourceItem)
+    def update_source_settings(
+        source_id: str,
+        payload: SourceSettingsUpdateRequest,
+        _: CoreUser,
+        db: DbSession,
+    ) -> SourceItem:
+        source = db.get(Source, source_id)
+        if source is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
+        if payload.req_per_min is not None:
+            source.rate_limit_ms = max(0, int(round(60_000 / payload.req_per_min)))
+        elif payload.rate_limit_ms is not None:
+            source.rate_limit_ms = payload.rate_limit_ms
+        if payload.domain_prompt is not None:
+            source.domain_prompt = payload.domain_prompt.strip() or None
+        db.commit()
+        db.refresh(source)
+        latest = db.scalar(
+            select(ProfileVersion)
+            .where(ProfileVersion.source_id == source.id)
+            .order_by(ProfileVersion.version.desc())
+        )
+        return SourceItem(
+            id=source.id,
+            name=source.name,
+            base_url=source.base_url,
+            approval_status=source.approval_status,
+            is_fixture=source.is_fixture,
+            rate_limit_ms=source.rate_limit_ms,
+            domain_prompt=source.domain_prompt,
+            latest_profile=serialize_profile(latest) if latest else None,
         )
 
     @router.post(
@@ -554,7 +630,7 @@ def build_core_router(require_core_user) -> APIRouter:
         parsed = urlparse(start_url)
         base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
         proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
-        cfg = {
+        cfg: dict[str, Any] = {
             "start_url": start_url,
             "item_selector": payload.item_selector,
             "fields": payload.fields,
@@ -562,6 +638,8 @@ def build_core_router(require_core_user) -> APIRouter:
             "max_pages": payload.max_pages,
             "proxy_mode": payload.proxy_mode,
         }
+        if payload.required_fields:
+            cfg["required_fields"] = payload.required_fields
         try:
             return preview_profile(base_url, cfg, allow_fixture=False, proxy_url=proxy_url)
         except Exception as exc:
@@ -594,11 +672,14 @@ def build_core_router(require_core_user) -> APIRouter:
                 approval_status="approved",
                 is_fixture=False,
                 rate_limit_ms=250,
+                domain_prompt=(payload.domain_prompt or "").strip() or None,
             )
             db.add(source)
             db.flush()
+        elif payload.domain_prompt is not None:
+            source.domain_prompt = payload.domain_prompt.strip() or None
 
-        cfg = {
+        cfg: dict[str, Any] = {
             "start_url": start_url,
             "item_selector": payload.item_selector,
             "fields": payload.fields,
@@ -606,6 +687,8 @@ def build_core_router(require_core_user) -> APIRouter:
             "max_pages": payload.max_pages,
             "proxy_mode": payload.proxy_mode,
         }
+        if payload.required_fields:
+            cfg["required_fields"] = payload.required_fields
         cfg_hash = compute_config_hash(cfg)
         profile = db.scalar(
             select(ProfileVersion).where(
@@ -721,14 +804,15 @@ def build_core_router(require_core_user) -> APIRouter:
                 raise HTTPException(status_code=400, detail=f"Cannot pause job in state {current}")
             job.status = JobStatus.PAUSED.value
         elif action == "resume":
-            if current != JobStatus.PAUSED:
+            if current not in {JobStatus.PAUSED, JobStatus.PARTIAL}:
                 raise HTTPException(status_code=400, detail=f"Cannot resume job in state {current}")
             job.status = JobStatus.QUEUED.value
+            job.error_message = None
             db.commit()
             try:
                 run_collection_job_task.delay(job.id)
             except Exception as exc:
-                job.status = JobStatus.PAUSED.value
+                job.status = current.value
                 db.commit()
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1092,6 +1176,15 @@ def build_core_router(require_core_user) -> APIRouter:
                     "Retrieve SHA-256 verified raw HTML capture snapshot for auditability."
                 ),
             },
+            {
+                "name": "core_list_schedules",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "GET /api/core/schedules",
+                "description": (
+                    "List recurring scheduled scraping jobs, intervals, and next run timestamps."
+                ),
+            },
         ]
         return {
             "transport": "stdio (MCP 2.x)",
@@ -1099,5 +1192,239 @@ def build_core_router(require_core_user) -> APIRouter:
             "tool_count": len(tools),
             "tools": tools,
         }
+
+    def _extract_live_concurrency(pool: dict[str, Any]) -> int:
+        processes = pool.get("processes")
+        if isinstance(processes, list) and len(processes) > 0:
+            return len(processes)
+        return int(pool.get("max-concurrency") or 0)
+
+    @router.get("/workers/control")
+    def get_worker_control(_: CoreUser) -> dict[str, Any]:
+        workers_info: list[dict[str, Any]] = []
+        total_concurrency = 0
+        broker_reachable = True
+        try:
+            insp = celery_app.control.inspect(timeout=1.5)
+            stats = insp.stats() or {}
+            active = insp.active() or {}
+            for name, st in stats.items():
+                pool = st.get("pool") or {}
+                live_conc = _extract_live_concurrency(pool)
+                total_concurrency += live_conc
+                workers_info.append(
+                    {
+                        "name": name,
+                        "max_concurrency": live_conc,
+                        "active_tasks": len(active.get(name) or []),
+                        "processes": len(pool.get("processes") or []),
+                    }
+                )
+        except Exception:
+            broker_reachable = False
+        return {
+            "broker_reachable": broker_reachable,
+            "online_workers": len(workers_info),
+            "total_concurrency": total_concurrency,
+            "workers": workers_info,
+            "min_concurrency": 1,
+            "max_concurrency": 8,
+        }
+
+    @router.post("/workers/concurrency")
+    def set_worker_concurrency(payload: WorkerConcurrencyRequest, _: CoreUser) -> dict[str, Any]:
+        target = payload.target_concurrency
+        adjusted: list[dict[str, Any]] = []
+        any_changed = False
+        try:
+            insp = celery_app.control.inspect(timeout=1.5)
+            stats = insp.stats() or {}
+            for name, st in stats.items():
+                pool = st.get("pool") or {}
+                current = _extract_live_concurrency(pool) or 2
+                delta = target - current
+                if delta > 0:
+                    celery_app.control.pool_grow(
+                        n=delta, destination=[name], reply=True, timeout=3.0
+                    )
+                    any_changed = True
+                elif delta < 0:
+                    celery_app.control.pool_shrink(
+                        n=abs(delta), destination=[name], reply=True, timeout=3.0
+                    )
+                    any_changed = True
+                adjusted.append(
+                    {
+                        "worker": name,
+                        "previous_concurrency": current,
+                        "target_concurrency": target,
+                        "delta": delta,
+                    }
+                )
+            if any_changed:
+                for _ in range(4):
+                    time.sleep(0.25)
+                    post_stats = celery_app.control.inspect(timeout=1.0).stats() or {}
+                    if post_stats and all(
+                        _extract_live_concurrency((st or {}).get("pool") or {}) == target
+                        for st in post_stats.values()
+                    ):
+                        break
+        except Exception as exc:
+            return {
+                "ok": False,
+                "target_concurrency": target,
+                "adjusted": [],
+                "message": f"Celery control broadcast unavailable: {exc}",
+            }
+        return {
+            "ok": True,
+            "target_concurrency": target,
+            "adjusted": adjusted,
+            "message": (
+                f"Adjusted {len(adjusted)} worker(s) to concurrency={target}"
+                if adjusted
+                else "No online Celery workers responded"
+            ),
+        }
+
+    def _serialize_schedule(s: ScheduledJob, source_name: str) -> ScheduledJobItem:
+        return ScheduledJobItem(
+            id=s.id,
+            name=s.name,
+            source_id=s.source_id,
+            source_name=source_name,
+            interval_minutes=s.interval_minutes,
+            cron_expr=s.cron_expr,
+            is_enabled=s.is_enabled,
+            last_run_at=s.last_run_at,
+            next_run_at=s.next_run_at,
+            last_job_id=s.last_job_id,
+            created_at=s.created_at,
+        )
+
+    @router.get("/schedules", response_model=list[ScheduledJobItem])
+    def list_schedules(_: CoreUser, db: DbSession) -> list[ScheduledJobItem]:
+        rows = db.scalars(select(ScheduledJob).order_by(ScheduledJob.created_at.desc())).all()
+        source_ids = list({r.source_id for r in rows})
+        sources = (
+            {
+                s.id: s.name
+                for s in db.scalars(select(Source).where(Source.id.in_(source_ids))).all()
+            }
+            if source_ids
+            else {}
+        )
+        return [_serialize_schedule(r, sources.get(r.source_id, "")) for r in rows]
+
+    @router.post("/schedules", response_model=ScheduledJobItem, status_code=status.HTTP_201_CREATED)
+    def create_schedule(
+        payload: ScheduledJobCreateRequest, _: CoreUser, db: DbSession
+    ) -> ScheduledJobItem:
+        source = db.get(Source, payload.source_id)
+        if source is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
+        now = utcnow()
+        sched = ScheduledJob(
+            name=payload.name,
+            source_id=source.id,
+            interval_minutes=payload.interval_minutes,
+            cron_expr=(payload.cron_expr or "").strip() or None,
+            is_enabled=True,
+            next_run_at=now + timedelta(minutes=payload.interval_minutes),
+        )
+        db.add(sched)
+        db.commit()
+        db.refresh(sched)
+        return _serialize_schedule(sched, source.name)
+
+    @router.post("/schedules/{schedule_id}/toggle", response_model=ScheduledJobItem)
+    def toggle_schedule(schedule_id: str, _: CoreUser, db: DbSession) -> ScheduledJobItem:
+        sched = db.get(ScheduledJob, schedule_id)
+        if sched is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
+        sched.is_enabled = not sched.is_enabled
+        if sched.is_enabled:
+            sched.next_run_at = utcnow() + timedelta(minutes=sched.interval_minutes)
+        db.commit()
+        db.refresh(sched)
+        src = db.get(Source, sched.source_id)
+        return _serialize_schedule(sched, src.name if src else "")
+
+    @router.post("/schedules/{schedule_id}/run-now", response_model=JobItem)
+    def run_schedule_now(
+        schedule_id: str,
+        _: CoreUser,
+        db: DbSession,
+        run_inline: bool = Query(default=False),
+    ) -> JobItem:
+        sched = db.get(ScheduledJob, schedule_id)
+        if sched is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
+        source = db.get(Source, sched.source_id)
+        if source is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
+        profile = db.scalar(
+            select(ProfileVersion)
+            .where(ProfileVersion.source_id == source.id, ProfileVersion.is_active.is_(True))
+            .order_by(ProfileVersion.version.desc())
+        )
+        if profile is None:
+            raise HTTPException(status_code=400, detail="No active profile version for source")
+
+        now = utcnow()
+        if source.name == LIVE_DISCOVERY_SOURCE_NAME:
+            job, _ = run_live_keyword_scrape(
+                db,
+                keyword=sched.name or "香港熱門",
+                sector="General",
+                language="Cantonese",
+                max_youtube_items=15,
+                max_rss_items=6,
+            )
+            sched.last_run_at = now
+            sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
+            sched.last_job_id = job.id
+            db.commit()
+            db.refresh(job)
+            return _enrich_jobs(db, [job])[0]
+
+        job = CollectionJob(
+            source_id=source.id,
+            profile_version_id=profile.id,
+            config_hash=profile.config_hash,
+            status=JobStatus.QUEUED.value,
+        )
+        db.add(job)
+        db.flush()
+        sched.last_run_at = now
+        sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
+        sched.last_job_id = job.id
+        db.commit()
+        db.refresh(job)
+
+        if run_inline:
+            job = execute_collection_job(db, job.id, worker_id="inline-scheduler")
+        else:
+            try:
+                run_collection_job_task.delay(job.id)
+            except Exception as exc:
+                job.status = JobStatus.FAILED.value
+                job.error_message = f"Broker enqueue failed: {exc}"
+                db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Task queue broker unavailable",
+                ) from exc
+        return _enrich_jobs(db, [job])[0]
+
+    @router.delete("/schedules/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_schedule(schedule_id: str, _: CoreUser, db: DbSession) -> Response:
+        sched = db.get(ScheduledJob, schedule_id)
+        if sched is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
+        db.delete(sched)
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return router

@@ -1,11 +1,21 @@
 import socket
+from datetime import timedelta
 
 from celery import Celery
 from celery.signals import worker_ready
+from sqlalchemy import select
 
 from app.config import settings
 from app.db import SessionLocal
-from app.models import WorkerHeartbeat, utcnow
+from app.models import (
+    CollectionJob,
+    JobStatus,
+    ProfileVersion,
+    ScheduledJob,
+    Source,
+    WorkerHeartbeat,
+    utcnow,
+)
 
 celery_app = Celery("platform_worker", broker=settings.redis_url, backend=settings.redis_url)
 celery_app.conf.update(
@@ -14,6 +24,12 @@ celery_app.conf.update(
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],
+    beat_schedule={
+        "dispatch-due-scheduled-jobs": {
+            "task": "platform.dispatch_due_scheduled_jobs",
+            "schedule": 60.0,
+        },
+    },
 )
 
 
@@ -66,5 +82,85 @@ def run_collection_job_task(self, job_id: str) -> dict[str, str | int]:
             "accepted_count": job.accepted_count,
             "quarantined_count": job.quarantined_count,
         }
+    finally:
+        db.close()
+
+
+def dispatch_due_scheduled_jobs(db, *, enqueue_async: bool = True) -> int:
+    from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
+
+    now = utcnow()
+    due_rows = db.scalars(
+        select(ScheduledJob).where(
+            ScheduledJob.is_enabled.is_(True),
+            ScheduledJob.next_run_at.is_not(None),
+            ScheduledJob.next_run_at <= now,
+        )
+    ).all()
+    dispatched = 0
+    for sched in due_rows:
+        source = db.get(Source, sched.source_id)
+        if source is None or source.approval_status != "approved":
+            continue
+        if source.name == LIVE_DISCOVERY_SOURCE_NAME:
+            job, _ = run_live_keyword_scrape(
+                db,
+                keyword=sched.name or "香港熱門",
+                sector="General",
+                language="Cantonese",
+                max_youtube_items=15,
+                max_rss_items=6,
+            )
+            sched.last_run_at = now
+            sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
+            sched.last_job_id = job.id
+            db.commit()
+            dispatched += 1
+            continue
+
+        profile = db.scalar(
+            select(ProfileVersion)
+            .where(ProfileVersion.source_id == source.id, ProfileVersion.is_active.is_(True))
+            .order_by(ProfileVersion.version.desc())
+        )
+        if profile is None:
+            continue
+        job = CollectionJob(
+            source_id=source.id,
+            profile_version_id=profile.id,
+            config_hash=profile.config_hash,
+            status=JobStatus.QUEUED.value,
+        )
+        db.add(job)
+        db.flush()
+        sched.last_run_at = now
+        sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
+        sched.last_job_id = job.id
+        db.commit()
+        if enqueue_async:
+            run_collection_job_task.delay(job.id)
+        dispatched += 1
+    return dispatched
+
+
+@celery_app.task(bind=True, name="platform.dispatch_due_scheduled_jobs")
+def dispatch_due_scheduled_jobs_task(self) -> dict[str, int]:
+    db = SessionLocal()
+    try:
+        count = dispatch_due_scheduled_jobs(db, enqueue_async=True)
+        return {"dispatched": count}
+    finally:
+        db.close()
+
+
+@celery_app.task(bind=True, name="platform.analyze_job_insights")
+def analyze_job_insights_task(self, job_id: str, limit: int = 12) -> dict[str, int]:
+    from app.ai.analyzer import analyze_pending_records
+
+    hostname = self.request.hostname or socket.gethostname()
+    record_worker_heartbeat(instance_id=hostname, hostname=hostname)
+    db = SessionLocal()
+    try:
+        return analyze_pending_records(db, job_id=job_id, limit=limit)
     finally:
         db.close()

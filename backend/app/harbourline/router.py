@@ -1,3 +1,4 @@
+import contextlib
 import json
 from datetime import datetime, timedelta
 from typing import Annotated, Any
@@ -7,8 +8,8 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai.analyzer import analyze_pending_records
-from app.celery_app import run_collection_job_task
+from app.ai.analyzer import analyze_record, analyze_top_cohort
+from app.celery_app import analyze_job_insights_task, run_collection_job_task
 from app.config import settings
 from app.core.live_discovery import run_live_keyword_scrape
 from app.db import get_db
@@ -607,7 +608,16 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         )
         ai_configured = bool(settings.llm_api_key.strip())
         if ai_configured and scraped_records:
-            analyze_pending_records(db, job_id=job.id)
+            cohort_counts = analyze_top_cohort(
+                db,
+                scraped_records,
+                limit=4,
+                total_budget_seconds=10.0,
+                per_request_timeout=6.5,
+            )
+            if len(scraped_records) > 4 or cohort_counts["skipped_timeout"] > 0:
+                with contextlib.suppress(Exception):
+                    analyze_job_insights_task.delay(job.id, 12)
 
         record_ids = [r.id for r in scraped_records]
         insights_by_record = (
@@ -776,15 +786,40 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
         company_name = user.company.name if user.company else (user.company_id or "Advertiser")
-        html_doc = render_printable_html_report(
-            run.allocation_result, company_name, sim=export_sim
-        )
+        html_doc = render_printable_html_report(run.allocation_result, company_name, sim=export_sim)
         filename = f"harbourline_proposal_{run.id[:8]}.html"
         return Response(
             content=html_doc,
             media_type="text/html; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    @router.post("/analyze/{run_id}/creator-ai/{record_id}")
+    def analyze_single_creator(
+        run_id: str,
+        record_id: str,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        run = db.get(ResearchRun, run_id)
+        if run is None or run.company_id != user.company_id or not run.linked_job_id:
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+        rec = db.get(AcceptedRecord, record_id)
+        if rec is None or rec.job_id != run.linked_job_id:
+            raise HTTPException(status_code=404, detail="Creator record not found for this run")
+        ins = analyze_record(db, rec)
+        return {
+            "status": ins.status,
+            "provider": ins.provider,
+            "model": ins.model,
+            "summary": ins.summary,
+            "brand_fit_notes": ins.brand_fit_notes,
+            "hk_relevance_score": ins.hk_relevance_score,
+            "creator_style": ins.creator_style,
+            "topics": ins.topics,
+            "risk_flags": ins.risk_flags,
+            "error_message": ins.error_message,
+        }
 
     @router.get("/catalog")
     def get_harbourline_catalog(_: CompanyUser) -> dict[str, Any]:
@@ -798,6 +833,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     "best_platform": c["best_platform"],
                     "avg_order_hkd": c["avg_order_hkd"],
                     "margin": c["margin"],
+                    "subcategories": c.get("subcategories", []),
                 }
                 for c in GOOGLE_TRENDS_CATEGORIES
             ],

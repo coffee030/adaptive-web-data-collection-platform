@@ -13,28 +13,23 @@ import {
   YAxis,
 } from "recharts";
 import {
-  AlertTriangle,
   BookmarkCheck,
   Check,
-  CheckCircle2,
   ChevronRight,
-  Clock,
   Compass,
   Download,
   ExternalLink,
   FileSpreadsheet,
   FileText,
   FolderKanban,
+  GitCompare,
   Info,
   Layers,
   Plus,
   Search,
-  ShieldCheck,
   Sparkles,
   Trash2,
   TrendingUp,
-  Users,
-  X,
 } from "lucide-react";
 import {
   api,
@@ -48,6 +43,7 @@ import {
   type SimulatedPlanResponse,
   type UserProfile,
 } from "../lib/api";
+import { AnimatedNumber, CreatorProfileView, KolCompareModal } from "./CreatorProfileView";
 import { Button, Card, Input } from "./ui";
 
 interface Props {
@@ -60,7 +56,7 @@ interface Props {
 const PROGRESS_STEPS = [
   "搜尋香港公開創作者與頻道",
   "即時擷取熱門影片與本地媒體趨勢",
-  "Gemini AI 商業契合度與風險分析",
+  "OpenRouter / Gemini AI 商業契合度分析",
   "運算最佳預算配搭與 30 日回本曲線",
 ];
 
@@ -100,9 +96,17 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [platformsCatalog, setPlatformsCatalog] = useState<CatalogPlatform[]>([]);
 
   const [sector, setSector] = useState("Dining");
+  const [selectedSubcategory, setSelectedSubcategory] = useState<string>("");
   const [customSectorName, setCustomSectorName] = useState("");
   const [categorySearch, setCategorySearch] = useState("");
   const [categoryOpen, setCategoryOpen] = useState(false);
+
+  // Discovery Filtering, Sorting & Side-by-Side PK Compare
+  const [kolSearch, setKolSearch] = useState("");
+  const [kolPricingFilter, setKolPricingFilter] = useState<"all" | "verified" | "estimate">("all");
+  const [kolSortBy, setKolSortBy] = useState<"views" | "quote_asc" | "roi" | "videos">("views");
+  const [pkCompareNames, setPkCompareNames] = useState<string[]>([]);
+  const [pkCompareOpen, setPkCompareOpen] = useState(false);
   const [keyword, setKeyword] = useState("深水埗點心");
   const [budgetHkd, setBudgetHkd] = useState("20000");
   const [goal, setGoal] = useState<"awareness" | "conversions" | "store_visits">("conversions");
@@ -135,10 +139,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     };
   }, []);
 
-  // KOL Deep-Dive Slide-Over Drawer
+  // KOL Dedicated Profile View
   const [activeKol, setActiveKol] = useState<KolRecommendationItem | null>(null);
-  const [quoteInput, setQuoteInput] = useState("");
-  const [savingQuote, setSavingQuote] = useState(false);
 
   // Subtle Audit Details popover
   const [showAudit, setShowAudit] = useState(false);
@@ -271,7 +273,9 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       const budgetNum = Math.max(3000, Number(budgetHkd) || 20000);
       const platformsToUse = selectedPlatforms.length > 0 ? selectedPlatforms : ["YouTube"];
       const effectiveSector =
-        sector === "Custom" ? customSectorName.trim() || "Custom" : sector;
+        sector === "Custom"
+          ? customSectorName.trim() || "Custom"
+          : selectedSubcategory || sector;
       const res = await api.analyzeCampaign({
         sector: effectiveSector,
         keyword: keyword.trim(),
@@ -370,21 +374,14 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     });
   };
 
-  const handleUpgradeQuote = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!runId || !activeKol) return;
-    const val = Number(quoteInput);
-    if (!val || val < 500) return;
-    setSavingQuote(true);
+  const handleUpgradeQuoteForCreator = async (creatorName: string, val: number) => {
+    if (!runId || !val || val < 500) return;
     try {
-      const updated = await api.upgradeKolQuote(runId, activeKol.creator_name, val);
+      const updated = await api.upgradeKolQuote(runId, creatorName, val);
       setReport(updated.report);
       const refreshedKol =
-        updated.report.kol_recommendations.find(
-          (k) => k.creator_name === activeKol.creator_name
-        ) ?? null;
+        updated.report.kol_recommendations.find((k) => k.creator_name === creatorName) ?? null;
       setActiveKol(refreshedKol);
-      setQuoteInput("");
       await runSimulation(
         pickedNames,
         updated.report,
@@ -394,9 +391,47 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       );
     } catch (err) {
       onError(err instanceof ApiError ? err.message : "更新報價失敗");
-    } finally {
-      setSavingQuote(false);
     }
+  };
+
+  const togglePkCompare = (creatorName: string) => {
+    setPkCompareNames((prev) => {
+      if (prev.includes(creatorName)) return prev.filter((n) => n !== creatorName);
+      if (prev.length >= 3) return prev;
+      return [...prev, creatorName];
+    });
+  };
+
+  const handleCreatorInsightUpdated = (
+    creatorName: string,
+    insight: KolRecommendationItem["ai_insight"]
+  ) => {
+    setReport((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        kol_recommendations: prev.kol_recommendations.map((k) =>
+          k.creator_name === creatorName
+            ? {
+                ...k,
+                ai_insight: insight,
+                brand_safety:
+                  insight && insight.risk_flags.length > 0 ? "review_recommended" : "low_risk",
+              }
+            : k
+        ),
+      };
+    });
+    setActiveKol((prev) =>
+      prev && prev.creator_name === creatorName
+        ? {
+            ...prev,
+            ai_insight: insight,
+            brand_safety:
+              insight && insight.risk_flags.length > 0 ? "review_recommended" : "low_risk",
+          }
+        : prev
+    );
   };
 
   const handleSavePlan = async () => {
@@ -480,6 +515,48 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const comparedPlans = useMemo(
     () => savedPlans.filter((p) => compareIds.includes(p.id)).slice(0, 2),
     [savedPlans, compareIds]
+  );
+
+  const activeAssumptions = useMemo(() => {
+    const ov = currentMoneyOverrides();
+    return {
+      aov: ov.aov ?? report?.assumptions?.aov_hkd ?? 350,
+      margin: ov.margin ?? (report?.assumptions?.margin_pct ?? 55) / 100,
+      ctr: (report?.assumptions?.ctr_pct ?? 1.8) / 100,
+      cvr: (report?.assumptions?.cvr_pct ?? 3.0) / 100,
+    };
+  }, [currentMoneyOverrides, report]);
+
+  const filteredSortedKols = useMemo(() => {
+    if (!report) return [];
+    const q = kolSearch.trim().toLowerCase();
+    const list = report.kol_recommendations.filter((k) => {
+      if (kolPricingFilter === "verified" && k.pricing_basis !== "verified_track_b") return false;
+      if (kolPricingFilter === "estimate" && k.pricing_basis !== "market_estimate") return false;
+      if (q) {
+        const hay = `${k.creator_name} ${k.sample_title} ${k.platform} ${k.ai_insight?.summary ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (kolSortBy === "quote_asc") return a.quote_hkd - b.quote_hkd;
+      if (kolSortBy === "videos") return b.videos_found - a.videos_found;
+      if (kolSortBy === "roi") {
+        const roiA = (a.observed_views ?? 10000) / Math.max(1, a.quote_hkd);
+        const roiB = (b.observed_views ?? 10000) / Math.max(1, b.quote_hkd);
+        return roiB - roiA;
+      }
+      return (b.observed_views ?? 0) - (a.observed_views ?? 0);
+    });
+  }, [report, kolSearch, kolPricingFilter, kolSortBy]);
+
+  const pkCompareKols = useMemo(
+    () =>
+      (report?.kol_recommendations ?? []).filter((k) =>
+        pkCompareNames.includes(k.creator_name)
+      ),
+    [report, pkCompareNames]
   );
 
   const roiComparisonData = useMemo(() => {
@@ -606,10 +683,26 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
       {/* Main Content Area */}
       <div className="min-w-0 flex-1 space-y-6">
-        {nav === "discover" && (
+        {nav === "discover" && activeKol && (
+          <CreatorProfileView
+            kol={activeKol}
+            runId={runId}
+            assumptions={activeAssumptions}
+            isSelected={pickedNames.includes(activeKol.creator_name)}
+            isInCompare={pkCompareNames.includes(activeKol.creator_name)}
+            compareFull={pkCompareNames.length >= 3}
+            onBack={() => setActiveKol(null)}
+            onToggleSelect={() => toggleKolSelection(activeKol.creator_name)}
+            onToggleCompare={() => togglePkCompare(activeKol.creator_name)}
+            onUpgradeQuote={handleUpgradeQuoteForCreator}
+            onInsightUpdated={handleCreatorInsightUpdated}
+          />
+        )}
+
+        {nav === "discover" && !activeKol && (
           <>
             {/* Google Trends–Style Search Hero */}
-            <Card className="overflow-visible border-[#E2E8F0] bg-white p-6 shadow-xs">
+            <Card className="overflow-visible border-slate-200/80 bg-white/85 p-6 shadow-[0_8px_30px_rgb(15,23,42,0.04)] backdrop-blur-md">
               <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h1 className="text-xl font-semibold tracking-tight text-[#0F172A]">
@@ -694,6 +787,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                                 type="button"
                                 onClick={() => {
                                   setSector(c.id);
+                                  setSelectedSubcategory("");
                                   if (c.id !== "Custom") setCustomSectorName("");
                                   setCategoryOpen(false);
                                   setCategorySearch("");
@@ -782,6 +876,48 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   </div>
                 </div>
 
+                {/* 2-Level Sub-Category Tree Pills */}
+                {sector !== "Custom" &&
+                  activeCategoryObj?.subcategories &&
+                  activeCategoryObj.subcategories.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2">
+                      <span className="mr-1 text-[11px] font-medium text-slate-500">
+                        細分子分類 ({activeCategoryObj.label_zh})：
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedSubcategory("")}
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition cursor-pointer ${
+                          selectedSubcategory === ""
+                            ? "bg-blue-600 text-white shadow-2xs"
+                            : "bg-white text-slate-600 hover:bg-slate-100"
+                        }`}
+                      >
+                        全部子類
+                      </button>
+                      {activeCategoryObj.subcategories.map((sub) => {
+                        const isSubActive = selectedSubcategory === sub.id;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedSubcategory(sub.id);
+                              if (sub.suggested_keyword) setKeyword(sub.suggested_keyword);
+                            }}
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition cursor-pointer ${
+                              isSubActive
+                                ? "bg-blue-600 text-white shadow-2xs"
+                                : "border border-slate-200 bg-white text-slate-600 hover:border-blue-300 hover:text-blue-700"
+                            }`}
+                          >
+                            {sub.label_zh}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                 {/* Multi-Platform Selector + Goal + Language */}
                 <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[#F1F5F9] pt-4">
                   <div className="space-y-1.5">
@@ -795,7 +931,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                             { id: "YouTube", name: "YouTube", badge: "即時公開數據" },
                             { id: "Instagram", name: "Instagram", badge: "跨平台策略" },
                             { id: "Threads", name: "Threads", badge: "跨平台策略" },
-                            { id: "Xiaohongshu", name: "Xiaohongshu", badge: "跨平台策略" },
+                            { id: "X", name: "X", badge: "跨平台策略" },
                             { id: "HK Media", name: "HK Media", badge: "即時公開數據" },
                           ]
                       ).map((plat) => {
@@ -949,7 +1085,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                             isOverBudget ? "text-[#E11D48]" : "text-[#0F172A]"
                           }`}
                         >
-                          {formatHkd(totalSpend)}
+                          <AnimatedNumber value={totalSpend} prefix="HK$" />
                         </div>
                         <div className="text-[11px] text-[#64748B]">
                           {pickedNames.length} 位 KOL · 佔預算 {Math.round(utilPct)}%
@@ -959,9 +1095,11 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       <div className="rounded-xl border border-[#F1F5F9] bg-[#F8FAFC] p-3">
                         <div className="text-[11px] text-[#64748B]">基準預測 ROAS</div>
                         <div className="mt-1 text-lg font-bold text-[#059669] tabular-nums">
-                          {activeBase?.roas !== null && activeBase?.roas !== undefined
-                            ? `${activeBase.roas}×`
-                            : "—"}
+                          {activeBase?.roas !== null && activeBase?.roas !== undefined ? (
+                            <AnimatedNumber value={activeBase.roas} suffix="×" decimals={2} />
+                          ) : (
+                            "—"
+                          )}
                         </div>
                         <div className="text-[11px] text-[#64748B]">
                           預估營業額 {formatHkd(activeBase?.attributed_revenue_hkd)}
@@ -971,9 +1109,11 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       <div className="rounded-xl border border-[#F1F5F9] bg-[#F8FAFC] p-3">
                         <div className="text-[11px] text-[#64748B]">預計回本期</div>
                         <div className="mt-1 text-lg font-bold text-[#2563EB] tabular-nums">
-                          {activeBase?.payback_days !== null && activeBase?.payback_days !== undefined
-                            ? `${activeBase.payback_days} 日`
-                            : "—"}
+                          {activeBase?.payback_days !== null && activeBase?.payback_days !== undefined ? (
+                            <AnimatedNumber value={activeBase.payback_days} suffix=" 日" />
+                          ) : (
+                            "—"
+                          )}
                         </div>
                         <div className="text-[11px] text-[#64748B]">
                           {activeBase?.payback_weeks
@@ -985,7 +1125,11 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       <div className="rounded-xl border border-[#F1F5F9] bg-[#F8FAFC] p-3">
                         <div className="text-[11px] text-[#64748B]">預估點擊 / 轉化</div>
                         <div className="mt-1 text-lg font-bold text-[#0F172A] tabular-nums">
-                          {formatNumber(activeBase?.expected_clicks)}
+                          {activeBase?.expected_clicks !== undefined ? (
+                            <AnimatedNumber value={activeBase.expected_clicks} />
+                          ) : (
+                            "—"
+                          )}
                         </div>
                         <div className="text-[11px] text-[#64748B]">
                           約 {formatNumber(activeBase?.expected_conversions)} 宗轉化
@@ -1126,56 +1270,117 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   </Card>
                 </div>
 
-                {/* Interactive KOL Recommendation Cards */}
+                {/* Interactive KOL Recommendation Cards + Filter/Sort + PK Compare */}
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h2 className="text-base font-semibold text-[#0F172A]">
-                        探索到的香港創作者（{report.kol_recommendations.length} 位）
+                        探索到的香港創作者（顯示 {filteredSortedKols.length} / {report.kol_recommendations.length} 位）
                       </h2>
                       <p className="text-xs text-[#64748B]">
-                        按「加入企劃」可自由配搭單一或多位 KOL；點擊卡片右側可打開深度檔案與報價升級。
+                        支援即時搜尋、按觀看／報價／性價比排序、1 鍵加入 PK 對比，或點擊「完整檔案」檢視影片走勢與跨平台連結。
                       </p>
                     </div>
-                    <div className="relative">
-                      <button
-                        type="button"
-                        onClick={() => setShowAudit((v) => !v)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer"
-                      >
-                        <Info className="h-3.5 w-3.5" />
-                        審計詳情
-                      </button>
-                      {showAudit && (
-                        <div className="absolute right-0 top-9 z-20 w-72 rounded-xl border border-[#E2E8F0] bg-white p-3.5 text-xs shadow-lg space-y-1.5">
-                          <div className="font-semibold text-[#0F172A]">公開數據擷取溯源</div>
-                          <div className="flex justify-between text-[#64748B]">
-                            <span>影片證據數</span>
-                            <span className="font-mono text-[#0F172A]">
-                              {report.provenance.kol_videos_scraped}
-                            </span>
-                          </div>
-                          <div className="flex justify-between text-[#64748B]">
-                            <span>香港媒體文章</span>
-                            <span className="font-mono text-[#0F172A]">
-                              {report.provenance.hk_editorial_articles_scraped}
-                            </span>
-                          </div>
-                          <div className="flex justify-between text-[#64748B]">
-                            <span>溯源編號</span>
-                            <span className="font-mono text-[11px] text-[#0F172A]">
-                              {report.provenance.linked_job_id.slice(0, 12)}…
-                            </span>
-                          </div>
-                        </div>
+                    <div className="flex items-center gap-2">
+                      {pkCompareNames.length > 0 && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => setPkCompareOpen(true)}
+                          className="rounded-xl bg-indigo-600 hover:bg-indigo-700"
+                        >
+                          <GitCompare className="h-3.5 w-3.5" />
+                          開始 PK 對比 ({pkCompareNames.length}/3)
+                        </Button>
                       )}
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={() => setShowAudit((v) => !v)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                        >
+                          <Info className="h-3.5 w-3.5" />
+                          審計詳情
+                        </button>
+                        {showAudit && (
+                          <div className="absolute right-0 top-9 z-20 w-72 rounded-xl border border-[#E2E8F0] bg-white p-3.5 text-xs shadow-lg space-y-1.5">
+                            <div className="font-semibold text-[#0F172A]">公開數據擷取溯源</div>
+                            <div className="flex justify-between text-[#64748B]">
+                              <span>影片證據數</span>
+                              <span className="font-mono text-[#0F172A]">
+                                {report.provenance.kol_videos_scraped}
+                              </span>
+                            </div>
+                            <div className="flex justify-between text-[#64748B]">
+                              <span>香港媒體文章</span>
+                              <span className="font-mono text-[#0F172A]">
+                                {report.provenance.hk_editorial_articles_scraped}
+                              </span>
+                            </div>
+                            <div className="flex justify-between text-[#64748B]">
+                              <span>溯源編號</span>
+                              <span className="font-mono text-[11px] text-[#0F172A]">
+                                {report.provenance.linked_job_id.slice(0, 12)}…
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Discovery Search, Pricing Filter & Sort Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-slate-200/80 bg-white/80 p-3 backdrop-blur-md">
+                    <div className="relative min-w-[200px] flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                      <input
+                        value={kolSearch}
+                        onChange={(e) => setKolSearch(e.target.value)}
+                        placeholder="搜尋創作者名稱、影片標題或 AI 標籤…"
+                        className="h-8 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-8 pr-3 text-xs focus:border-blue-500 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: "all", label: "全部" },
+                          { id: "verified", label: "已核實 Track B" },
+                          { id: "estimate", label: "市場基準估算" },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setKolPricingFilter(f.id)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                            kolPricingFilter === f.id
+                              ? "bg-slate-900 text-white"
+                              : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                      <select
+                        value={kolSortBy}
+                        onChange={(e) =>
+                          setKolSortBy(e.target.value as "views" | "quote_asc" | "roi" | "videos")
+                        }
+                        className="h-7 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700"
+                      >
+                        <option value="views">排序：最高觀看次數</option>
+                        <option value="roi">排序：最高性價比 (Views/HK$)</option>
+                        <option value="quote_asc">排序：最低報價優先</option>
+                        <option value="videos">排序：最多相關影片</option>
+                      </select>
                     </div>
                   </div>
 
                   <div className="grid gap-4 md:grid-cols-2">
-                    {report.kol_recommendations.map((kol) => {
+                    {filteredSortedKols.map((kol) => {
                       const picked = pickedNames.includes(kol.creator_name);
                       const isVerified = kol.pricing_basis === "verified_track_b";
+                      const inPk = pkCompareNames.includes(kol.creator_name);
                       return (
                         <motion.div
                           key={kol.creator_name}
@@ -1240,16 +1445,27 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                               <span>互動率 {(kol.interaction_rate * 100).toFixed(1)}%</span>
                             </div>
 
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setActiveKol(kol);
-                                  setQuoteInput(String(kol.quote_hkd));
-                                }}
+                                onClick={() => togglePkCompare(kol.creator_name)}
+                                disabled={!inPk && pkCompareNames.length >= 3}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 ${
+                                  inPk
+                                    ? "border-indigo-500 bg-indigo-50 text-indigo-700"
+                                    : "border-[#E2E8F0] text-[#475569] hover:bg-[#F8FAFC]"
+                                }`}
+                                title="加入 2-3 位 KOL 並排 PK 對比"
+                              >
+                                <GitCompare className="h-3 w-3" />
+                                {inPk ? "已PK" : "PK"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setActiveKol(kol)}
                                 className="rounded-lg border border-[#E2E8F0] px-2.5 py-1.5 text-xs font-medium text-[#475569] transition-colors hover:bg-[#F8FAFC] hover:text-[#0F172A] cursor-pointer"
                               >
-                                深度檔案
+                                完整檔案
                               </button>
                               <button
                                 type="button"
@@ -2006,184 +2222,14 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         )}
       </div>
 
-      {/* KOL Deep-Dive Slide-Over Drawer (framer-motion) */}
-      <AnimatePresence>
-        {activeKol && (
-          <motion.div key={activeKol.creator_name}>
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setActiveKol(null)}
-              className="fixed inset-0 z-40 bg-slate-950/35 backdrop-blur-[2px]"
-            />
-            <motion.aside
-              initial={{ x: "100%" }}
-              animate={{ x: 0 }}
-              exit={{ x: "100%" }}
-              transition={{ type: "spring", damping: 28, stiffness: 300 }}
-              className="fixed inset-y-0 right-0 z-50 flex w-full max-w-lg flex-col bg-white shadow-2xl"
-            >
-              <div className="flex items-center justify-between border-b border-[#E2E8F0] px-6 py-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-base font-bold text-[#0F172A]">{activeKol.creator_name}</h2>
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                      {activeKol.platform}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#64748B]">KOL 深度商業檔案與報價管理</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveKol(null)}
-                  className="rounded-lg p-1.5 text-[#64748B] hover:bg-[#F1F5F9] cursor-pointer"
-                >
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-6 space-y-5">
-                {/* Key Metrics Grid */}
-                <div className="grid grid-cols-3 gap-3 text-center">
-                  <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-                    <Users className="mx-auto h-4 w-4 text-[#2563EB]" />
-                    <div className="mt-1 text-sm font-bold text-[#0F172A] tabular-nums">
-                      {formatNumber(activeKol.observed_views)}
-                    </div>
-                    <div className="text-[11px] text-[#64748B]">近期觀看</div>
-                  </div>
-                  <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-                    <Clock className="mx-auto h-4 w-4 text-[#059669]" />
-                    <div className="mt-1 text-sm font-bold text-[#0F172A] tabular-nums">
-                      {Math.round(activeKol.hk_audience_share * 100)}%
-                    </div>
-                    <div className="text-[11px] text-[#64748B]">香港受眾佔比</div>
-                  </div>
-                  <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
-                    {activeKol.brand_safety === "review_recommended" ? (
-                      <AlertTriangle className="mx-auto h-4 w-4 text-[#D97706]" />
-                    ) : (
-                      <ShieldCheck className="mx-auto h-4 w-4 text-[#059669]" />
-                    )}
-                    <div className="mt-1 text-sm font-bold text-[#0F172A]">
-                      {activeKol.brand_safety === "review_recommended" ? "建議覆核" : "品牌安全"}
-                    </div>
-                    <div className="text-[11px] text-[#64748B]">風險評估</div>
-                  </div>
-                </div>
-
-                {/* Gemini AI Commercial Analysis */}
-                <div className="rounded-2xl border border-[#BFDBFE] bg-[#EFF6FF]/50 p-4 space-y-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#1D4ED8]">
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Gemini AI 商業洞察與合作建議
-                  </div>
-                  {activeKol.ai_insight ? (
-                    <div className="space-y-2 text-xs text-[#1E293B]">
-                      {activeKol.ai_insight.summary && <p>{activeKol.ai_insight.summary}</p>}
-                      {activeKol.ai_insight.brand_fit_notes && (
-                        <p className="rounded-lg bg-white/80 p-2.5 text-[#0F172A]">
-                          <strong>品牌契合度：</strong>
-                          {activeKol.ai_insight.brand_fit_notes}
-                        </p>
-                      )}
-                      {activeKol.ai_insight.topics.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {activeKol.ai_insight.topics.map((t) => (
-                            <span
-                              key={t}
-                              className="rounded-full bg-white px-2 py-0.5 text-[11px] text-[#475569] border border-[#E2E8F0]"
-                            >
-                              #{t}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-[#64748B]">
-                      此創作者尚未生成 AI 深度點評，建議格式：{activeKol.recommended_format}。
-                    </p>
-                  )}
-                </div>
-
-                {/* Actual Quote Upgrade Form */}
-                <form
-                  onSubmit={handleUpgradeQuote}
-                  className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#0F172A]">
-                      報價管理（目前：{formatHkd(activeKol.quote_hkd)}）
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        activeKol.pricing_basis === "verified_track_b"
-                          ? "bg-emerald-100 text-emerald-700"
-                          : "bg-amber-100 text-amber-700"
-                      }`}
-                    >
-                      {activeKol.pricing_basis === "verified_track_b"
-                        ? "已核實正式報價"
-                        : "市場基準估算"}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#64748B]">
-                    收到 KOL 或經理人正式報價後，直接輸入即可即時更新 ROI 與回本曲線。
-                  </p>
-                  <div className="flex gap-2">
-                    <Input
-                      type="number"
-                      min={500}
-                      value={quoteInput}
-                      onChange={(e) => setQuoteInput(e.target.value)}
-                      placeholder="輸入實際報價 (HK$)"
-                      className="h-9 text-xs tabular-nums"
-                      required
-                    />
-                    <Button type="submit" size="sm" disabled={savingQuote}>
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      {savingQuote ? "更新中" : "確認報價"}
-                    </Button>
-                  </div>
-                </form>
-
-                {/* Recent Scraped Content Evidence */}
-                <div className="space-y-2">
-                  <h3 className="text-xs font-semibold text-[#0F172A]">
-                    近期公開影片證據（{activeKol.all_videos?.length ?? 1} 條）
-                  </h3>
-                  <div className="divide-y divide-[#F1F5F9] rounded-xl border border-[#E2E8F0]">
-                    {(activeKol.all_videos ?? [
-                      {
-                        title: activeKol.sample_title,
-                        url: activeKol.sample_url,
-                        views: activeKol.observed_views,
-                        published_at: activeKol.published_at,
-                      },
-                    ]).map((v, idx) => (
-                      <a
-                        key={`${v.url}-${idx}`}
-                        href={v.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs hover:bg-[#F8FAFC]"
-                      >
-                        <span className="line-clamp-1 font-medium text-[#0F172A]">{v.title}</span>
-                        <span className="flex shrink-0 items-center gap-1.5 text-[#64748B] tabular-nums">
-                          {formatNumber(v.views)}
-                          <ExternalLink className="h-3 w-3" />
-                        </span>
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </motion.aside>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Side-by-Side PK Compare Modal */}
+      <KolCompareModal
+        open={pkCompareOpen}
+        kols={pkCompareKols}
+        assumptions={activeAssumptions}
+        onRemove={(name) => setPkCompareNames((prev) => prev.filter((n) => n !== name))}
+        onClose={() => setPkCompareOpen(false)}
+      />
     </div>
   );
 }

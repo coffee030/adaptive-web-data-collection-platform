@@ -43,6 +43,7 @@ export interface ProfileConfig {
   start_url: string;
   item_selector: string;
   fields: Record<string, string>;
+  required_fields?: string[];
   next_page_selector: string;
   max_pages: number;
 }
@@ -64,6 +65,7 @@ export interface SourceItem {
   approval_status: string;
   is_fixture: boolean;
   rate_limit_ms: number;
+  domain_prompt?: string | null;
   latest_profile: ProfileVersionItem | null;
 }
 
@@ -99,6 +101,7 @@ export interface JobItem {
   quarantined_count: number;
   duplicate_count: number;
   error_message: string | null;
+  next_url?: string | null;
   created_at: string;
   updated_at: string;
   source_name?: string;
@@ -180,6 +183,8 @@ export interface AIStatusResponse {
   provider: string;
   model: string;
   configured: boolean;
+  auto_detected?: boolean;
+  fallback_models?: string[];
 }
 
 export interface AIInsightItem {
@@ -387,6 +392,13 @@ export interface PaybackCurvePoint {
   net_position_hkd: number;
 }
 
+export interface CatalogSubcategory {
+  id: string;
+  name: string;
+  label_zh: string;
+  suggested_keyword: string;
+}
+
 export interface CatalogCategory {
   id: string;
   name: string;
@@ -395,6 +407,7 @@ export interface CatalogCategory {
   best_platform: string;
   avg_order_hkd?: number;
   margin?: number;
+  subcategories?: CatalogSubcategory[];
 }
 
 export interface CatalogPlatform {
@@ -417,6 +430,8 @@ export interface HarbourlineCatalog {
 export interface KolRecommendationItem {
   creator_name: string;
   platform: string;
+  channel_url?: string | null;
+  social_links?: Record<string, string>;
   sample_title: string;
   sample_url: string;
   published_at: string | null;
@@ -633,6 +648,74 @@ export interface AnalyzeCampaignResponse {
   created_at: string;
 }
 
+export interface WorkerControlStatus {
+  broker_reachable: boolean;
+  online_workers: number;
+  total_concurrency: number;
+  workers: {
+    name: string;
+    max_concurrency: number;
+    active_tasks: number;
+    processes: number;
+  }[];
+  min_concurrency: number;
+  max_concurrency: number;
+}
+
+export interface ScheduledJobItem {
+  id: string;
+  name: string;
+  source_id: string;
+  source_name: string;
+  interval_minutes: number;
+  cron_expr: string | null;
+  is_enabled: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_job_id: string | null;
+  created_at: string;
+}
+
+export interface ProxyFailoverDemoResponse {
+  ok: boolean;
+  failover_triggered: boolean;
+  failed_node?: string;
+  active_route: string;
+  steps: {
+    node: string;
+    proxy_url?: string;
+    status: string;
+    latency_ms?: number;
+    detail: string;
+  }[];
+}
+
+export interface CopilotToolSpec {
+  name: string;
+  scope: string;
+  method: string;
+  path: string;
+  description: string;
+  parameters: Record<string, string>;
+}
+
+export interface CopilotToolCallCard {
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  http_endpoint: string;
+  status: "ok" | "forbidden" | "error";
+  duration_ms: number;
+  summary: string;
+  data: unknown;
+}
+
+export interface CopilotChatResponse {
+  reply: string;
+  provider: string;
+  model: string;
+  tool_calls: CopilotToolCallCard[];
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -702,6 +785,7 @@ export const api = {
     start_url: string;
     item_selector: string;
     fields: Record<string, string>;
+    required_fields?: string[];
     next_page_selector?: string;
     max_pages?: number;
     proxy_mode?: string;
@@ -712,9 +796,11 @@ export const api = {
     }),
   customScrapeRun: (payload: {
     source_name?: string;
+    domain_prompt?: string;
     start_url: string;
     item_selector: string;
     fields: Record<string, string>;
+    required_fields?: string[];
     next_page_selector?: string;
     max_pages?: number;
     proxy_mode?: string;
@@ -886,4 +972,70 @@ export const api = {
     request<ExecutionEventItem[]>(`/api/core/events?limit=${limit}`),
   coreTelemetryOverview: () => request<CoreTelemetryOverview>("/api/core/telemetry/overview"),
   coreMcpCatalog: () => request<McpCatalogResponse>("/api/core/mcp/catalog"),
+  updateSourceSettings: (
+    sourceId: string,
+    payload: { rate_limit_ms?: number; req_per_min?: number; domain_prompt?: string }
+  ) =>
+    request<SourceItem>(`/api/core/sources/${sourceId}/settings`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  getWorkerControl: () => request<WorkerControlStatus>("/api/core/workers/control"),
+  setWorkerConcurrency: (target_concurrency: number) =>
+    request<{
+      ok: boolean;
+      target_concurrency: number;
+      adjusted: Record<string, unknown>[];
+      message: string;
+    }>("/api/core/workers/concurrency", {
+      method: "POST",
+      body: JSON.stringify({ target_concurrency }),
+    }),
+  proxyFailoverDemo: () =>
+    request<ProxyFailoverDemoResponse>("/api/core/proxies/failover-demo", { method: "POST" }),
+  listSchedules: () => request<ScheduledJobItem[]>("/api/core/schedules"),
+  createSchedule: (payload: {
+    name: string;
+    source_id: string;
+    interval_minutes: number;
+    cron_expr?: string;
+  }) =>
+    request<ScheduledJobItem>("/api/core/schedules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  toggleSchedule: (id: string) =>
+    request<ScheduledJobItem>(`/api/core/schedules/${id}/toggle`, { method: "POST" }),
+  runScheduleNow: (id: string, runInline = false) =>
+    request<JobItem>(`/api/core/schedules/${id}/run-now?run_inline=${runInline}`, {
+      method: "POST",
+    }),
+  deleteSchedule: (id: string) =>
+    request<void>(`/api/core/schedules/${id}`, { method: "DELETE" }),
+  analyzeSingleCreator: (runId: string, recordId: string) =>
+    request<{
+      status: string;
+      provider: string;
+      model: string;
+      summary: string | null;
+      brand_fit_notes: string | null;
+      hk_relevance_score: number | null;
+      creator_style: string | null;
+      topics: string[];
+      risk_flags: string[];
+      error_message: string | null;
+    }>(`/api/harbourline/analyze/${runId}/creator-ai/${recordId}`, { method: "POST" }),
+  copilotTools: () =>
+    request<{
+      configured: boolean;
+      provider: string;
+      model: string;
+      auto_detected: boolean;
+      tools: CopilotToolSpec[];
+    }>("/api/copilot/tools"),
+  copilotChat: (message: string, history: { role: "user" | "assistant"; content: string }[]) =>
+    request<CopilotChatResponse>("/api/copilot/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, history }),
+    }),
 };

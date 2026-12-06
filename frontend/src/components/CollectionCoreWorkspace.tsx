@@ -15,9 +15,11 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  CalendarClock,
   CheckCircle2,
   Clock,
   Code2,
+  Cpu,
   Download,
   ExternalLink,
   Eye,
@@ -26,13 +28,18 @@ import {
   Network,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   ShieldCheck,
+  Sliders,
   Sparkles,
   Square,
+  Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   api,
@@ -44,7 +51,11 @@ import {
   type JobInspectResponse,
   type JobItem,
   type PreviewResponse,
+  type ProxyFailoverDemoResponse,
   type ProxyItem,
+  type ScheduledJobItem,
+  type SourceItem,
+  type WorkerControlStatus,
 } from "../lib/api";
 import { Button, Card, Input } from "./ui";
 
@@ -53,7 +64,7 @@ interface Props {
   onError: (msg: string | null) => void;
 }
 
-type CoreTab = "command" | "charts";
+type CoreTab = "command" | "ops" | "charts";
 type LauncherMode = "live" | "custom";
 type InspectorTab = "records" | "quarantined" | "events" | "evidences";
 
@@ -86,10 +97,32 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [tab, setTab] = useState<CoreTab>("command");
   const [launcherMode, setLauncherMode] = useState<LauncherMode>("live");
   const [jobs, setJobs] = useState<JobItem[]>([]);
+  const [sources, setSources] = useState<SourceItem[]>([]);
+  const [schedules, setSchedules] = useState<ScheduledJobItem[]>([]);
+  const [workerCtrl, setWorkerCtrl] = useState<WorkerControlStatus | null>(null);
+  const [targetConcurrency, setTargetConcurrency] = useState(2);
+  const [scalingWorkers, setScalingWorkers] = useState(false);
+  const [scaleMessage, setScaleMessage] = useState<string | null>(null);
   const [proxies, setProxies] = useState<ProxyItem[]>([]);
+  const [failoverDemo, setFailoverDemo] = useState<ProxyFailoverDemoResponse | null>(null);
+  const [runningFailover, setRunningFailover] = useState(false);
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+  const [runningAiBatch, setRunningAiBatch] = useState(false);
+  const [aiBatchResult, setAiBatchResult] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<CoreTelemetryOverview | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // Schedule creation form
+  const [schedName, setSchedName] = useState("每小時香港趨勢定時擷取");
+  const [schedSourceId, setSchedSourceId] = useState("");
+  const [schedInterval, setSchedInterval] = useState("60");
+  const [schedCron, setSchedCron] = useState("0 * * * *");
+
+  // Source domain_prompt & rate-limit editing
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
+  const [editReqPerMin, setEditReqPerMin] = useState("60");
+  const [editDomainPrompt, setEditDomainPrompt] = useState("");
+  const [savingSource, setSavingSource] = useState(false);
 
   // Live Keyword Scrape form
   const [liveKeyword, setLiveKeyword] = useState("香港精品咖啡");
@@ -105,6 +138,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [customTitleSelector, setCustomTitleSelector] = useState("span.titleline > a");
   const [customUrlSelector, setCustomUrlSelector] = useState("span.titleline > a::attr(href)");
   const [customCreatorSelector, setCustomCreatorSelector] = useState("");
+  const [customExtraFields, setCustomExtraFields] = useState("");
+  const [customRequiredFields, setCustomRequiredFields] = useState("title,url");
+  const [customDomainPrompt, setCustomDomainPrompt] = useState("");
   const [customNextSelector, setCustomNextSelector] = useState("a.morelink");
   const [customMaxPages, setCustomMaxPages] = useState("1");
   const [customProxyMode, setCustomProxyMode] = useState("direct");
@@ -137,14 +173,26 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [jb, prx, ai, tel] = await Promise.all([
+      const [jb, srcList, schedList, wCtrl, prx, ai, tel] = await Promise.all([
         api.listJobs(false),
+        api.listSources(),
+        api.listSchedules(),
+        api.getWorkerControl(),
         api.listProxies(),
         api.aiStatus(),
         api.coreTelemetryOverview(),
       ]);
       const visibleJobs = jb.filter((j) => !j.is_fixture);
       setJobs(visibleJobs);
+      setSources(srcList);
+      setSchedules(schedList);
+      setWorkerCtrl(wCtrl);
+      if (wCtrl.total_concurrency >= 1 && wCtrl.total_concurrency <= 8) {
+        setTargetConcurrency(wCtrl.total_concurrency);
+      }
+      if (srcList.length > 0) {
+        setSchedSourceId((prev) => prev || srcList[0].id);
+      }
       setProxies(prx);
       setAiStatus(ai);
       setTelemetry(tel);
@@ -197,13 +245,26 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   };
 
   const buildCustomFields = () => {
-    const fields: Record<string, string> = {
-      title: customTitleSelector.trim(),
-      url: customUrlSelector.trim(),
-    };
+    const fields: Record<string, string> = {};
+    if (customTitleSelector.trim()) fields.title = customTitleSelector.trim();
+    if (customUrlSelector.trim()) fields.url = customUrlSelector.trim();
     if (customCreatorSelector.trim()) fields.creator = customCreatorSelector.trim();
+    for (const pair of customExtraFields.split(",")) {
+      const idx = pair.indexOf("=");
+      if (idx > 0) {
+        const k = pair.slice(0, idx).trim();
+        const v = pair.slice(idx + 1).trim();
+        if (k && v) fields[k] = v;
+      }
+    }
     return fields;
   };
+
+  const parseRequiredFields = () =>
+    customRequiredFields
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
 
   const handleCustomPreview = async () => {
     if (!customUrl.trim() || !customItemSelector.trim()) return;
@@ -211,10 +272,12 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     setPreviewing(true);
     setPreviewResult(null);
     try {
+      const reqFields = parseRequiredFields();
       const res = await api.customScrapePreview({
         start_url: customUrl.trim(),
         item_selector: customItemSelector.trim(),
         fields: buildCustomFields(),
+        required_fields: reqFields.length > 0 ? reqFields : undefined,
         next_page_selector: customNextSelector.trim(),
         max_pages: Math.max(1, Math.min(10, Number(customMaxPages) || 1)),
         proxy_mode: customProxyMode,
@@ -233,10 +296,13 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     onError(null);
     setRunningCustom(true);
     try {
+      const reqFields = parseRequiredFields();
       const job = await api.customScrapeRun({
         start_url: customUrl.trim(),
         item_selector: customItemSelector.trim(),
         fields: buildCustomFields(),
+        required_fields: reqFields.length > 0 ? reqFields : undefined,
+        domain_prompt: customDomainPrompt.trim() || undefined,
         next_page_selector: customNextSelector.trim(),
         max_pages: Math.max(1, Math.min(10, Number(customMaxPages) || 1)),
         proxy_mode: customProxyMode,
@@ -250,6 +316,81 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       onError(err instanceof ApiError ? err.message : "自訂爬蟲任務執行失敗");
     } finally {
       setRunningCustom(false);
+    }
+  };
+
+  const handleScaleConcurrency = async (nextVal: number) => {
+    setTargetConcurrency(nextVal);
+    setScalingWorkers(true);
+    setScaleMessage(null);
+    try {
+      const res = await api.setWorkerConcurrency(nextVal);
+      setScaleMessage(res.message);
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "調整 Worker 併發數失敗");
+    } finally {
+      setScalingWorkers(false);
+    }
+  };
+
+  const handleProxyFailoverDemo = async () => {
+    setRunningFailover(true);
+    setFailoverDemo(null);
+    try {
+      const res = await api.proxyFailoverDemo();
+      setFailoverDemo(res);
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "執行 Proxy 容錯演練失敗");
+    } finally {
+      setRunningFailover(false);
+    }
+  };
+
+  const handleRunAiBatch = async () => {
+    setRunningAiBatch(true);
+    setAiBatchResult(null);
+    try {
+      const res = await api.triggerAiAnalyze(selectedJobId ?? undefined);
+      setAiBatchResult(`完成 ${res.completed} / ${res.total} 筆 (失敗 ${res.failed})`);
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "執行 AI 批次分析失敗");
+    } finally {
+      setRunningAiBatch(false);
+    }
+  };
+
+  const handleCreateSchedule = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!schedName.trim() || !schedSourceId) return;
+    try {
+      await api.createSchedule({
+        name: schedName.trim(),
+        source_id: schedSourceId,
+        interval_minutes: Math.max(1, Number(schedInterval) || 60),
+        cron_expr: schedCron.trim() || undefined,
+      });
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "建立排程任務失敗");
+    }
+  };
+
+  const handleSaveSourceSettings = async (sourceId: string) => {
+    setSavingSource(true);
+    try {
+      await api.updateSourceSettings(sourceId, {
+        req_per_min: Math.max(1, Math.min(600, Number(editReqPerMin) || 60)),
+        domain_prompt: editDomainPrompt,
+      });
+      setEditingSourceId(null);
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "更新資料來源設定失敗");
+    } finally {
+      setSavingSource(false);
     }
   };
 
@@ -304,53 +445,67 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   );
 
   return (
-    <div className="space-y-6">
-      {/* Clean Action-First Command Center Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#E2E8F0] bg-white px-5 py-4 shadow-2xs">
+    <div className="core-dark-room space-y-6 rounded-3xl border border-cyan-500/20 bg-gradient-to-b from-[#070B14] via-[#0B1120] to-[#070B14] p-4 sm:p-6 shadow-[0_0_60px_rgba(6,182,212,0.08)]">
+      {/* Dark Neon Telemetry Command Center Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-cyan-500/25 bg-[#0F172A]/90 px-5 py-4 text-slate-100 shadow-[0_0_25px_rgba(6,182,212,0.08)] backdrop-blur-md">
         <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-lg font-bold tracking-tight text-[#0F172A]">
-              Collection Core 主動爬蟲指揮中心
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#34d399] animate-pulse" />
+            <h1 className="text-lg font-bold tracking-tight text-white">
+              Collection Core 暗黑遙測指揮室
             </h1>
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
+            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
               <Server className="h-3 w-3" />
-              {overview?.active_workers?.length ?? 0} Workers
+              {workerCtrl?.online_workers ?? overview?.active_workers?.length ?? 0} Workers (併發{" "}
+              {workerCtrl?.total_concurrency || targetConcurrency})
             </span>
-            <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-700">
+            <span className="inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-300">
               <Network className="h-3 w-3" />
               Proxy {healthyProxies}/{proxies.length}
             </span>
           </div>
-          <p className="mt-0.5 text-xs text-[#64748B]">
-            即時啟動關鍵字或自訂公開網址擷取任務、檢視每項任務的提取結果與異常錯誤、並驗證 SHA-256 原始存證。
+          <p className="mt-0.5 text-xs text-slate-400">
+            即時調整 Worker 併發與網域限速、啟動跨領域自訂規則與 AI 模板、容錯演練與斷點續傳 (Circuit Breaker)。
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-0.5">
+          <div className="flex rounded-xl border border-slate-700/80 bg-slate-900/90 p-0.5">
             <button
               type="button"
               onClick={() => setTab("command")}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                 tab === "command"
-                  ? "bg-white text-[#0F172A] shadow-2xs"
-                  : "text-[#64748B] hover:text-[#0F172A]"
+                  ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40"
+                  : "text-slate-400 hover:text-white"
               }`}
             >
               <Activity className="h-3.5 w-3.5" />
-              爬蟲控制與任務檢視
+              爬蟲與任務檢視
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("ops")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                tab === "ops"
+                  ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <CalendarClock className="h-3.5 w-3.5" />
+              排程與跨領域設定 ({schedules.length})
             </button>
             <button
               type="button"
               onClick={() => setTab("charts")}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                 tab === "charts"
-                  ? "bg-white text-[#0F172A] shadow-2xs"
-                  : "text-[#64748B] hover:text-[#0F172A]"
+                  ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40"
+                  : "text-slate-400 hover:text-white"
               }`}
             >
               <BarChart3 className="h-3.5 w-3.5" />
-              吞吐圖表與擴展基準
+              吞吐圖表
             </button>
           </div>
 
@@ -526,21 +681,19 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
                   <div className="grid gap-2.5 sm:grid-cols-4">
                     <div>
-                      <label className="mb-1 block text-[11px] text-[#64748B]">標題 Selector *</label>
+                      <label className="mb-1 block text-[11px] text-[#64748B]">標題 Selector</label>
                       <Input
                         value={customTitleSelector}
                         onChange={(e) => setCustomTitleSelector(e.target.value)}
                         className="font-mono text-xs"
-                        required
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-[#64748B]">連結 Selector *</label>
+                      <label className="mb-1 block text-[11px] text-[#64748B]">連結 Selector</label>
                       <Input
                         value={customUrlSelector}
                         onChange={(e) => setCustomUrlSelector(e.target.value)}
                         className="font-mono text-xs"
-                        required
                       />
                     </div>
                     <div>
@@ -559,6 +712,43 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                         onChange={(e) => setCustomNextSelector(e.target.value)}
                         placeholder="選填，如 a.next"
                         className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {/* 100% Cross-Domain Adaptability: Extra Fields + Custom Required Fields + Domain AI Prompt */}
+                  <div className="grid gap-2.5 sm:grid-cols-12">
+                    <div className="sm:col-span-4">
+                      <label className="mb-1 block text-[11px] text-[#64748B]">
+                        額外自訂欄位 (name=selector，逗號分隔)
+                      </label>
+                      <Input
+                        value={customExtraFields}
+                        onChange={(e) => setCustomExtraFields(e.target.value)}
+                        placeholder="price=.price, sku=.sku"
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="mb-1 block text-[11px] text-[#64748B]">
+                        必填驗證欄位 (required_fields)
+                      </label>
+                      <Input
+                        value={customRequiredFields}
+                        onChange={(e) => setCustomRequiredFields(e.target.value)}
+                        placeholder="title,url 或 price,sku"
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    <div className="sm:col-span-5">
+                      <label className="mb-1 block text-[11px] text-[#64748B]">
+                        跨領域 AI 分析 Prompt 模板（選填，覆蓋預設 KOL 模板）
+                      </label>
+                      <Input
+                        value={customDomainPrompt}
+                        onChange={(e) => setCustomDomainPrompt(e.target.value)}
+                        placeholder="例如：分析香港二手樓盤呎價、地段優勢與放盤風險"
+                        className="text-xs"
                       />
                     </div>
                   </div>
@@ -638,19 +828,76 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               )}
             </Card>
 
-            {/* Proxy A/B Control & AI Status */}
+            {/* Proxy A/B Control, Worker Concurrency & AI Status */}
             <Card className="border-[#E2E8F0] bg-white p-5 lg:col-span-4 flex flex-col justify-between space-y-4">
               <div className="space-y-3">
+                {/* Live Worker Concurrency (1-8) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-950 p-3 text-slate-100 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300">
+                      <Cpu className="h-3.5 w-3.5" />
+                      Worker 即時併發調節 (1–8)
+                    </span>
+                    <span className="font-mono text-[11px] text-emerald-300">
+                      目前：{workerCtrl?.total_concurrency || targetConcurrency} 線程
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {[1, 2, 4, 6, 8].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        disabled={scalingWorkers}
+                        onClick={() => void handleScaleConcurrency(n)}
+                        className={`flex-1 rounded-lg py-1 font-mono text-xs font-semibold transition cursor-pointer ${
+                          targetConcurrency === n
+                            ? "bg-cyan-500 text-slate-950 shadow-[0_0_10px_rgba(6,182,212,0.5)]"
+                            : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                        }`}
+                      >
+                        {n}x
+                      </button>
+                    ))}
+                  </div>
+                  {scaleMessage && (
+                    <div className="text-[10px] text-cyan-200/90">{scaleMessage}</div>
+                  )}
+                </div>
+
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-bold text-[#0F172A]">代理節點控制 (Proxy A/B)</h2>
-                  <button
-                    type="button"
-                    onClick={() => void handleCheckProxies()}
-                    className="text-xs font-medium text-[#2563EB] hover:underline cursor-pointer"
-                  >
-                    立即檢測
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={runningFailover}
+                      onClick={() => void handleProxyFailoverDemo()}
+                      className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700 hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+                    >
+                      <Zap className="h-3 w-3" />
+                      {runningFailover ? "演練中…" : "A→B 容錯演練"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCheckProxies()}
+                      className="text-xs font-medium text-[#2563EB] hover:underline cursor-pointer"
+                    >
+                      檢測
+                    </button>
+                  </div>
                 </div>
+                {failoverDemo && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 text-[11px] space-y-1">
+                    <div className="font-semibold text-amber-900">
+                      Failover 結果：{failoverDemo.ok ? "自動切換成功" : "已降級備援"} →{" "}
+                      <span className="font-mono">{failoverDemo.active_route}</span>
+                    </div>
+                    {failoverDemo.steps.map((st, idx) => (
+                      <div key={idx} className="text-slate-700">
+                        {idx + 1}. {st.detail}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="divide-y divide-[#F1F5F9]">
                   {proxies.map((p) => (
                     <div key={p.id} className="flex items-center justify-between gap-2 py-2.5 text-xs">
@@ -685,23 +932,38 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[#F1F5F9] bg-[#F8FAFC] p-3 text-xs space-y-1">
-                <div className="flex items-center justify-between">
+              <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 font-medium text-[#475569]">
-                    <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-                    AI 洞察分析引擎
+                    <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                    AI 分析引擎
                   </span>
                   <span
-                    className={`font-mono text-[11px] font-semibold ${
+                    className={`truncate font-mono text-[10px] font-semibold ${
                       aiStatus?.configured ? "text-emerald-700" : "text-amber-600"
                     }`}
                   >
-                    {aiStatus?.configured ? aiStatus.model : "未設定 API Key"}
+                    {aiStatus?.configured
+                      ? `${aiStatus.provider} · ${aiStatus.model}${aiStatus.auto_detected ? " (Auto)" : ""}`
+                      : "未設定 API Key"}
                   </span>
                 </div>
-                <div className="text-[11px] text-[#64748B]">
-                  已驗證存證：{totalAccepted.toLocaleString()} 筆 · 已隔離異常：{totalQuarantined} 筆
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#64748B]">
+                    通過：{totalAccepted.toLocaleString()} · 隔離：{totalQuarantined}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={runningAiBatch || !aiStatus?.configured}
+                    onClick={() => void handleRunAiBatch()}
+                    className="rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    {runningAiBatch ? "分析中…" : "執行 AI 洞察"}
+                  </button>
                 </div>
+                {aiBatchResult && (
+                  <div className="text-[10px] font-medium text-indigo-700">{aiBatchResult}</div>
+                )}
               </div>
             </Card>
           </div>
@@ -790,14 +1052,19 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                                 <Pause className="h-3 w-3" />
                               </button>
                             )}
-                            {j.status === "paused" && (
+                            {(j.status === "paused" || (j.status === "partial" && j.next_url)) && (
                               <button
                                 type="button"
                                 onClick={() => void handleControlJob(j.id, "resume")}
-                                title="恢復"
-                                className="rounded-md border border-[#E2E8F0] bg-white p-1 text-[#2563EB] hover:bg-blue-50 cursor-pointer"
+                                title={
+                                  j.status === "partial"
+                                    ? `從斷點續傳 (${j.next_url})`
+                                    : "恢復"
+                                }
+                                className="inline-flex items-center gap-0.5 rounded-md border border-cyan-200 bg-cyan-50 px-1.5 py-1 text-[10px] font-medium text-cyan-700 hover:bg-cyan-100 cursor-pointer"
                               >
-                                <Play className="h-3 w-3" />
+                                <RotateCcw className="h-3 w-3" />
+                                {j.status === "partial" ? "斷點續傳" : ""}
                               </button>
                             )}
                             {(j.status === "running" ||
@@ -1145,6 +1412,231 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   <Bar dataKey="jobs_per_sec" name="吞吐量 (jobs/s)" fill="#2563EB" radius={[6, 6, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 2: SCHEDULED JOBS & PER-SOURCE CROSS-DOMAIN SETTINGS */}
+      {tab === "ops" && (
+        <div className="grid gap-5 lg:grid-cols-12">
+          {/* Scheduled Jobs Manager */}
+          <Card className="border-[#E2E8F0] bg-white p-5 lg:col-span-6 space-y-4">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-bold text-[#0F172A]">
+                <CalendarClock className="h-4 w-4 text-blue-600" />
+                定時排程爬蟲管理 (Scheduled Jobs)
+              </h2>
+              <p className="text-xs text-[#64748B]">
+                設定週期性自動擷取排程（支援分鐘間隔或 Cron 表達式），亦可隨時手動即時觸發。
+              </p>
+            </div>
+
+            <form onSubmit={handleCreateSchedule} className="grid gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-12">
+              <div className="sm:col-span-6">
+                <label className="mb-1 block text-[11px] font-medium text-slate-600">排程名稱</label>
+                <Input
+                  value={schedName}
+                  onChange={(e) => setSchedName(e.target.value)}
+                  className="h-8 text-xs"
+                  required
+                />
+              </div>
+              <div className="sm:col-span-6">
+                <label className="mb-1 block text-[11px] font-medium text-slate-600">資料來源</label>
+                <select
+                  value={schedSourceId}
+                  onChange={(e) => setSchedSourceId(e.target.value)}
+                  className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2 text-xs text-slate-900"
+                >
+                  {sources.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-4">
+                <label className="mb-1 block text-[11px] font-medium text-slate-600">間隔 (分鐘)</label>
+                <Input
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={schedInterval}
+                  onChange={(e) => setSchedInterval(e.target.value)}
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+              <div className="sm:col-span-4">
+                <label className="mb-1 block text-[11px] font-medium text-slate-600">Cron (選填)</label>
+                <Input
+                  value={schedCron}
+                  onChange={(e) => setSchedCron(e.target.value)}
+                  placeholder="0 * * * *"
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+              <div className="flex items-end sm:col-span-4">
+                <Button type="submit" size="sm" className="w-full">
+                  <Plus className="h-3.5 w-3.5" /> 新增排程
+                </Button>
+              </div>
+            </form>
+
+            <div className="divide-y divide-slate-100">
+              {schedules.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-400">
+                  尚未建立定時排程任務。
+                </div>
+              ) : (
+                schedules.map((sc) => (
+                  <div key={sc.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 font-semibold text-slate-900">
+                        <span className="truncate">{sc.name}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] ${
+                            sc.is_enabled
+                              ? "bg-emerald-50 text-emerald-700"
+                              : "bg-slate-100 text-slate-500"
+                          }`}
+                        >
+                          {sc.is_enabled ? "啟用中" : "已暫停"}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">
+                        {sc.source_name} · 每 {sc.interval_minutes} 分鐘
+                        {sc.cron_expr ? ` (${sc.cron_expr})` : ""}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void api
+                            .runScheduleNow(sc.id, true)
+                            .then(() => refreshAll())
+                            .catch((e) => onError(e instanceof Error ? e.message : "觸發失敗"))
+                        }
+                      >
+                        <Play className="h-3 w-3" /> 立即執行
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void api.toggleSchedule(sc.id).then(() => refreshAll())}
+                      >
+                        {sc.is_enabled ? "暫停" : "啟用"}
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => void api.deleteSchedule(sc.id).then(() => refreshAll())}
+                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                        title="刪除排程"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+
+          {/* Per-Source Domain Rate-Limit (req/min) & AI domain_prompt Editor */}
+          <Card className="border-[#E2E8F0] bg-white p-5 lg:col-span-6 space-y-4">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-bold text-[#0F172A]">
+                <Sliders className="h-4 w-4 text-indigo-600" />
+                網域限速 (req/min) 與跨領域 AI Prompt 設定
+              </h2>
+              <p className="text-xs text-[#64748B]">
+                為每個資料來源獨立調整限速與 AI 分析指令，讓 Collection Core 100% 適配電商、地產、新聞或 KOL 領域。
+              </p>
+            </div>
+
+            <div className="max-h-[480px] divide-y divide-slate-100 overflow-y-auto">
+              {sources.map((src) => {
+                const rpm = src.rate_limit_ms > 0 ? Math.max(1, Math.round(60000 / src.rate_limit_ms)) : 300;
+                const isEditing = editingSourceId === src.id;
+                return (
+                  <div key={src.id} className="py-3 text-xs space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900">{src.name}</div>
+                        <div className="truncate font-mono text-[11px] text-slate-500">
+                          {src.base_url} · ~{rpm} req/min ({src.rate_limit_ms}ms)
+                        </div>
+                        {src.domain_prompt && !isEditing && (
+                          <div className="mt-1 rounded-lg bg-indigo-50/70 px-2.5 py-1 text-[11px] text-indigo-800">
+                            AI Prompt: {src.domain_prompt}
+                          </div>
+                        )}
+                      </div>
+                      {!isEditing && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setEditingSourceId(src.id);
+                            setEditReqPerMin(String(rpm));
+                            setEditDomainPrompt(src.domain_prompt ?? "");
+                          }}
+                        >
+                          編輯設定
+                        </Button>
+                      )}
+                    </div>
+                    {isEditing && (
+                      <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/30 p-3">
+                        <div className="grid gap-2 sm:grid-cols-3">
+                          <div>
+                            <label className="mb-1 block text-[11px] text-slate-600">
+                              限速 (req/min)
+                            </label>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={600}
+                              value={editReqPerMin}
+                              onChange={(e) => setEditReqPerMin(e.target.value)}
+                              className="h-8 font-mono text-xs"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="mb-1 block text-[11px] text-slate-600">
+                              自訂 AI Domain Prompt（留空使用預設）
+                            </label>
+                            <Input
+                              value={editDomainPrompt}
+                              onChange={(e) => setEditDomainPrompt(e.target.value)}
+                              placeholder="例如：分析電商商品定價競爭力與庫存風險"
+                              className="h-8 text-xs"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setEditingSourceId(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={savingSource}
+                            onClick={() => void handleSaveSourceSettings(src.id)}
+                          >
+                            {savingSource ? "儲存中…" : "儲存設定"}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </Card>
         </div>

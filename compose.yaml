@@ -101,7 +101,7 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    command: celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=2
+    command: celery -A app.celery_app:celery_app worker -B --schedule=/tmp/celerybeat-schedule --loglevel=info --concurrency=2
 
   web:
     build:

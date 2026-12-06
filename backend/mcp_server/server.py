@@ -208,5 +208,11 @@ def core_check_proxies() -> list[dict[str, Any]]:
     return _default_client.request("POST", "/api/core/proxies/check-all")
 
 
+@mcp.tool()
+def core_list_schedules() -> list[dict[str, Any]]:
+    """List recurring scheduled collection jobs (operator/admin only)."""
+    return _default_client.request("GET", "/api/core/schedules")
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")

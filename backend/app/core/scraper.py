@@ -157,33 +157,45 @@ def extract_field(node: Any, selector_spec: str) -> str:
 
 
 def validate_and_normalize(
-    raw_item: dict[str, str], page_url: str
+    raw_item: dict[str, str],
+    page_url: str,
+    *,
+    required_fields: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
     problems: list[dict[str, str]] = []
+    req_fields = (
+        [f.strip() for f in required_fields if f and f.strip()]
+        if required_fields is not None
+        else ["title", "url"]
+    )
+    if not req_fields:
+        req_fields = ["title", "url"]
 
-    title = raw_item.get("title", "").strip()
-    if not title:
-        problems.append({"field": "title", "reason": "Required field is empty"})
+    for req_field in req_fields:
+        if req_field == "url":
+            continue
+        if not str(raw_item.get(req_field, "")).strip():
+            problems.append({"field": req_field, "reason": "Required field is empty"})
 
-    raw_url = raw_item.get("url", "").strip()
+    raw_url = str(raw_item.get("url", "")).strip()
     normalized_url = ""
-    if not raw_url:
+    if "url" in req_fields and not raw_url:
         problems.append({"field": "url", "reason": "Required URL is missing"})
-    else:
+    elif raw_url:
         try:
             normalized_url = canonicalize_url(raw_url, page_url)
         except ValueError as exc:
             problems.append({"field": "url", "reason": str(exc)})
 
     views_val: int | None = None
-    raw_views = raw_item.get("views", "").replace(",", "").strip()
+    raw_views = str(raw_item.get("views", "")).replace(",", "").strip()
     if raw_views:
         if raw_views.isdigit():
             views_val = int(raw_views)
         else:
             problems.append({"field": "views", "reason": f"Expected integer, got '{raw_views}'"})
 
-    published_val = raw_item.get("published_at", "").strip()
+    published_val = str(raw_item.get("published_at", "")).strip()
     if published_val:
         try:
             date.fromisoformat(published_val)
@@ -198,14 +210,19 @@ def validate_and_normalize(
     if problems:
         return None, problems
 
-    return {
-        "title": title,
-        "creator": raw_item.get("creator", "").strip() or None,
+    normalized: dict[str, Any] = {
+        "title": str(raw_item.get("title", "")).strip() or None,
+        "creator": str(raw_item.get("creator", "")).strip() or None,
         "views": views_val,
         "published_at": published_val or None,
-        "url": normalized_url,
-        "summary": raw_item.get("summary", "").strip() or None,
-    }, []
+        "url": normalized_url or page_url,
+        "summary": str(raw_item.get("summary", "")).strip() or None,
+    }
+    for k, v in raw_item.items():
+        if k not in normalized:
+            cleaned = str(v).strip()
+            normalized[k] = cleaned or None
+    return normalized, []
 
 
 def parse_html_items(
@@ -214,12 +231,20 @@ def parse_html_items(
     selector = Selector(html)
     item_selector = config.get("item_selector", "").strip()
     fields: dict[str, str] = config.get("fields", {})
+    raw_req = config.get("required_fields")
+    required_fields: list[str] | None = (
+        [str(x).strip() for x in raw_req if str(x).strip()]
+        if isinstance(raw_req, list) and raw_req
+        else None
+    )
     nodes = selector.css(item_selector) if item_selector else []
 
     extracted: list[dict[str, Any]] = []
     for node in nodes:
         raw_item = {field: extract_field(node, spec) for field, spec in fields.items()}
-        normalized, problems = validate_and_normalize(raw_item, page_url)
+        normalized, problems = validate_and_normalize(
+            raw_item, page_url, required_fields=required_fields
+        )
         extracted.append(
             {
                 "raw": raw_item,
@@ -467,16 +492,65 @@ def execute_collection_job(
                 http_client=http_client,
                 proxy_mode=proxy_mode,
             )
-            if response.status_code >= 400:
-                had_page_error = True
-                job.error_message = f"HTTP {response.status_code} at {canonical_page}"
+            backoff_retries = 0
+            while response.status_code in {429, 403} and backoff_retries < 2:
+                backoff_retries += 1
+                retry_after_hdr = response.headers.get("retry-after", "")
+                try:
+                    wait_sec = min(float(retry_after_hdr), 2.0)
+                except ValueError:
+                    wait_sec = 0.2 * (2 ** (backoff_retries - 1))
                 db.add(
                     ExecutionEvent(
                         job_id=job.id,
-                        stage="fetching",
+                        stage="anti_flag",
+                        level="warning",
+                        message=(
+                            f"HTTP {response.status_code} anti-flag response at {canonical_page}; "
+                            f"adaptive backoff {wait_sec:.2f}s (retry {backoff_retries}/2)"
+                        ),
+                        details={
+                            "url": canonical_page,
+                            "status": response.status_code,
+                            "retry": backoff_retries,
+                            "backoff_sec": wait_sec,
+                        },
+                        occurred_at=utcnow(),
+                    )
+                )
+                db.commit()
+                if http_client is None:
+                    time.sleep(wait_sec)
+                response, used_proxy = fetch_with_proxy_failover(
+                    db,
+                    canonical_page,
+                    source.base_url,
+                    allow_fixture=source.is_fixture,
+                    http_client=http_client,
+                    proxy_mode=proxy_mode,
+                )
+
+            if response.status_code >= 400:
+                had_page_error = True
+                job.next_url = canonical_page
+                is_anti_flag = response.status_code in {429, 403}
+                job.error_message = (
+                    f"Circuit breaker tripped on HTTP {response.status_code} at {canonical_page} "
+                    f"(checkpoint saved for resume)"
+                    if is_anti_flag
+                    else f"HTTP {response.status_code} at {canonical_page}"
+                )
+                db.add(
+                    ExecutionEvent(
+                        job_id=job.id,
+                        stage="circuit_breaker" if is_anti_flag else "fetching",
                         level="error",
                         message=job.error_message,
-                        details={"url": canonical_page, "status": response.status_code},
+                        details={
+                            "url": canonical_page,
+                            "status": response.status_code,
+                            "checkpoint_next_url": canonical_page,
+                        },
                         occurred_at=utcnow(),
                     )
                 )
@@ -521,7 +595,12 @@ def execute_collection_job(
                     continue
 
                 normalized = item["normalized"]
-                dedup_key = hashlib.sha256(normalized["url"].encode("utf-8")).hexdigest()
+                dedup_basis = (
+                    normalized["url"]
+                    if normalized.get("url") and normalized["url"] != str(response.url)
+                    else json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+                )
+                dedup_key = hashlib.sha256(dedup_basis.encode("utf-8")).hexdigest()
                 if dedup_key in seen_dedup_keys:
                     job.duplicate_count += 1
                     continue
@@ -534,7 +613,7 @@ def execute_collection_job(
                         source_id=source.id,
                         config_hash=job.config_hash,
                         deduplication_key=dedup_key,
-                        url=normalized["url"],
+                        url=str(normalized.get("url") or response.url),
                         payload=normalized,
                         captured_at=utcnow(),
                     )

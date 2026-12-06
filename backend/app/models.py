@@ -136,9 +136,11 @@ class Source(Base):
     approval_status: Mapped[str] = mapped_column(String(16), default="approved", nullable=False)
     is_fixture: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     rate_limit_ms: Mapped[int] = mapped_column(Integer, default=200, nullable=False)
+    domain_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     profiles: Mapped[list["ProfileVersion"]] = relationship(back_populates="source")
+    schedules: Mapped[list["ScheduledJob"]] = relationship(back_populates="source")
 
 
 class ProfileVersion(Base):
@@ -390,3 +392,24 @@ class CampaignPlan(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class ScheduledJob(Base):
+    __tablename__ = "scheduled_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("sources.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    cron_expr: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_job_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("collection_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    source: Mapped[Source] = relationship(back_populates="schedules")

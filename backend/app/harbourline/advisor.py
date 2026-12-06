@@ -339,11 +339,461 @@ GOOGLE_TRENDS_CATEGORIES: list[dict[str, Any]] = [
     },
 ]
 
-SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {
-    cat["id"]: cat for cat in GOOGLE_TRENDS_CATEGORIES
+CATEGORY_SUBCATEGORIES: dict[str, list[dict[str, str]]] = {
+    "Dining": [
+        {
+            "id": "Dining:ChaChaanTeng",
+            "name": "Cha Chaan Teng & Dim Sum",
+            "label_zh": "茶餐廳 / 點心 / 冰室",
+            "suggested_keyword": "深水埗點心",
+        },
+        {
+            "id": "Dining:JapaneseKorean",
+            "name": "Japanese & Omakase",
+            "label_zh": "日韓料理 / Omakase / 拉麵",
+            "suggested_keyword": "香港 Omakase",
+        },
+        {
+            "id": "Dining:HotpotBBQ",
+            "name": "Hotpot & BBQ",
+            "label_zh": "火鍋 / 燒肉 / 放題",
+            "suggested_keyword": "香港打邊爐",
+        },
+        {
+            "id": "Dining:DessertBakery",
+            "name": "Dessert & Bakery",
+            "label_zh": "甜品 / 烘焙 / 麵包店",
+            "suggested_keyword": "香港甜品推介",
+        },
+    ],
+    "Skincare": [
+        {
+            "id": "Skincare:Hydration",
+            "name": "Serums & Masks",
+            "label_zh": "保濕精華 / 面膜 / 敏感肌",
+            "suggested_keyword": "保濕精華 香港",
+        },
+        {
+            "id": "Skincare:Sunscreen",
+            "name": "Sunscreen & Whitening",
+            "label_zh": "防曬 / 美白 / 去斑",
+            "suggested_keyword": "香港防曬實測",
+        },
+        {
+            "id": "Skincare:Devices",
+            "name": "Beauty Devices & MedSpa",
+            "label_zh": "家用美容儀 / 醫美療程",
+            "suggested_keyword": "美容儀 實測",
+        },
+        {
+            "id": "Skincare:Makeup",
+            "name": "Makeup & Cosmetics",
+            "label_zh": "底妝 / 彩妝 / 氣墊粉底",
+            "suggested_keyword": "香港底妝推介",
+        },
+    ],
+    "Tech": [
+        {
+            "id": "Tech:Mobile",
+            "name": "Smartphones & Tablets",
+            "label_zh": "手機 / 平板 / 配件評測",
+            "suggested_keyword": "手機評測 香港",
+        },
+        {
+            "id": "Tech:PC",
+            "name": "Laptops & PC Hardware",
+            "label_zh": "筆電 / 電腦硬件 / 螢幕",
+            "suggested_keyword": "手提電腦 推介",
+        },
+        {
+            "id": "Tech:SmartHome",
+            "name": "Smart Home & Audio",
+            "label_zh": "智能家居 / 耳機 / 音響",
+            "suggested_keyword": "無線耳機 實測",
+        },
+        {
+            "id": "Tech:AITools",
+            "name": "AI Apps & Productivity",
+            "label_zh": "AI 工具 / 軟件教學",
+            "suggested_keyword": "AI 工具 教學",
+        },
+    ],
+    "Fashion": [
+        {
+            "id": "Fashion:Streetwear",
+            "name": "Streetwear & Sneakers",
+            "label_zh": "街頭潮流 / 波鞋穿搭",
+            "suggested_keyword": "香港穿搭 波鞋",
+        },
+        {
+            "id": "Fashion:Office",
+            "name": "Workwear & Minimalist",
+            "label_zh": "上班穿搭 / 輕奢簡約",
+            "suggested_keyword": "OL 穿搭 香港",
+        },
+        {
+            "id": "Fashion:BagsJewelry",
+            "name": "Bags, Watches & Jewelry",
+            "label_zh": "手袋 / 腕錶 / 飾物",
+            "suggested_keyword": "輕奢手袋 推介",
+        },
+    ],
+    "Fitness": [
+        {
+            "id": "Fitness:Gym",
+            "name": "Gym & Strength Training",
+            "label_zh": "健身室 / 重訓 / 增肌減脂",
+            "suggested_keyword": "香港健身 減脂",
+        },
+        {
+            "id": "Fitness:Running",
+            "name": "Running & Hiking",
+            "label_zh": "跑步 / 行山 / 戶外裝備",
+            "suggested_keyword": "香港行山 裝備",
+        },
+        {
+            "id": "Fitness:YogaPilates",
+            "name": "Yoga & Pilates",
+            "label_zh": "瑜伽 / 普拉提 / 伸展",
+            "suggested_keyword": "普拉提 香港",
+        },
+    ],
+    "Travel": [
+        {
+            "id": "Travel:JapanKorea",
+            "name": "Japan & Korea Travel",
+            "label_zh": "日本 / 韓國自由行攻略",
+            "suggested_keyword": "東京自由行 香港",
+        },
+        {
+            "id": "Travel:Staycation",
+            "name": "HK Staycation & Hotels",
+            "label_zh": "香港 Staycation / 酒店自助餐",
+            "suggested_keyword": "香港酒店 Staycation",
+        },
+        {
+            "id": "Travel:GreaterBay",
+            "name": "Weekend Short Trips",
+            "label_zh": "周末短線遊 / 親子旅遊",
+            "suggested_keyword": "周末好去處 香港",
+        },
+    ],
+    "Arts & Entertainment": [
+        {
+            "id": "Arts:Concerts",
+            "name": "Concerts & Exhibitions",
+            "label_zh": "演唱會 / 展覽 / 文化活動",
+            "suggested_keyword": "香港展覽 推介",
+        },
+        {
+            "id": "Arts:FilmMusic",
+            "name": "Film, TV & Music",
+            "label_zh": "電影影評 / 廣東歌 / 劇集",
+            "suggested_keyword": "香港電影 影評",
+        },
+    ],
+    "Autos & Vehicles": [
+        {
+            "id": "Autos:EV",
+            "name": "Electric Vehicles (EV)",
+            "label_zh": "電動車 / 充電體驗",
+            "suggested_keyword": "香港電動車 試車",
+        },
+        {
+            "id": "Autos:UsedCars",
+            "name": "Used Cars & Maintenance",
+            "label_zh": "二手車 / 養車保養",
+            "suggested_keyword": "香港買車 養車",
+        },
+    ],
+    "Books & Literature": [
+        {
+            "id": "Books:SelfHelp",
+            "name": "Business & Self-Growth",
+            "label_zh": "商業思維 / 個人成長書評",
+            "suggested_keyword": "好書推介 廣東話",
+        },
+        {
+            "id": "Books:Fiction",
+            "name": "Fiction & Local Culture",
+            "label_zh": "小說 / 香港文化出版",
+            "suggested_keyword": "香港書店 推介",
+        },
+    ],
+    "Business & Industrial": [
+        {
+            "id": "Business:SME",
+            "name": "HK SME & Startups",
+            "label_zh": "中小企創業 / 數碼轉型",
+            "suggested_keyword": "香港創業 SME",
+        },
+        {
+            "id": "Business:Ecommerce",
+            "name": "E-commerce & Retail",
+            "label_zh": "網店營運 / 零售方案",
+            "suggested_keyword": "香港開網店",
+        },
+    ],
+    "Finance": [
+        {
+            "id": "Finance:CreditCards",
+            "name": "Credit Cards & Miles",
+            "label_zh": "信用卡回贈 / 儲里數",
+            "suggested_keyword": "香港信用卡 2026",
+        },
+        {
+            "id": "Finance:Investing",
+            "name": "Stocks, ETF & MPF",
+            "label_zh": "美股港股 / ETF / 強積金",
+            "suggested_keyword": "香港投資 ETF",
+        },
+        {
+            "id": "Finance:Insurance",
+            "name": "Insurance & Tax",
+            "label_zh": "醫療保險 / 扣稅儲蓄",
+            "suggested_keyword": "自願醫保 比較",
+        },
+    ],
+    "Games": [
+        {
+            "id": "Games:Console",
+            "name": "Console & PC Gaming",
+            "label_zh": "PS5 / Switch / PC 遊戲",
+            "suggested_keyword": "遊戲評測 廣東話",
+        },
+        {
+            "id": "Games:Mobile",
+            "name": "Mobile Games & Esports",
+            "label_zh": "手機遊戲 / 電競裝備",
+            "suggested_keyword": "手遊推介 香港",
+        },
+    ],
+    "Health": [
+        {
+            "id": "Health:Supplements",
+            "name": "Vitamins & Supplements",
+            "label_zh": "保健品 / 益生菌 / 維他命",
+            "suggested_keyword": "香港保健品 推介",
+        },
+        {
+            "id": "Health:Sleep",
+            "name": "Sleep & Mental Wellness",
+            "label_zh": "睡眠質素 / 減壓養生",
+            "suggested_keyword": "改善睡眠 香港",
+        },
+    ],
+    "Hobbies & Leisure": [
+        {
+            "id": "Hobbies:Photography",
+            "name": "Photography & Cameras",
+            "label_zh": "攝影 / 相機鏡頭評測",
+            "suggested_keyword": "相機評測 香港",
+        },
+        {
+            "id": "Hobbies:Crafts",
+            "name": "DIY Crafts & Collectibles",
+            "label_zh": "手作工作坊 / 模型玩具",
+            "suggested_keyword": "香港手作 工作坊",
+        },
+    ],
+    "Home & Garden": [
+        {
+            "id": "Home:Renovation",
+            "name": "HK Flat Renovation",
+            "label_zh": "香港裝修 / 納米樓收納",
+            "suggested_keyword": "香港裝修 設計",
+        },
+        {
+            "id": "Home:Appliances",
+            "name": "Home Appliances",
+            "label_zh": "抽濕機 / 空氣清新機 / 家電",
+            "suggested_keyword": "抽濕機 評測 香港",
+        },
+    ],
+    "Internet & Telecom": [
+        {
+            "id": "Telecom:MobilePlans",
+            "name": "5G SIM & Travel eSIM",
+            "label_zh": "5G 上台 / 外遊上網卡 eSIM",
+            "suggested_keyword": "日本上網卡 香港",
+        },
+        {
+            "id": "Telecom:VPNCloud",
+            "name": "VPN, Broadband & SaaS",
+            "label_zh": "家居寬頻 / VPN / 雲端工具",
+            "suggested_keyword": "香港寬頻 比較",
+        },
+    ],
+    "Jobs & Education": [
+        {
+            "id": "Edu:Languages",
+            "name": "English, Japanese & IELTS",
+            "label_zh": "英語 / 日語 / IELTS 進修",
+            "suggested_keyword": "學英文 香港",
+        },
+        {
+            "id": "Edu:Career",
+            "name": "Career & Tech Upskilling",
+            "label_zh": "轉行進修 / 數據分析 / 編程",
+            "suggested_keyword": "香港轉行 進修",
+        },
+    ],
+    "Law & Government": [
+        {
+            "id": "Law:PropertyTax",
+            "name": "Property & Estate Law",
+            "label_zh": "樓宇買賣 / 遺產規劃諮詢",
+            "suggested_keyword": "香港買樓 法律",
+        },
+        {
+            "id": "Law:Corporate",
+            "name": "Company Secretarial & Tax",
+            "label_zh": "開公司 / 報稅會計服務",
+            "suggested_keyword": "香港開公司 報稅",
+        },
+    ],
+    "News": [
+        {
+            "id": "News:Local",
+            "name": "HK Local & Lifestyle News",
+            "label_zh": "香港本地生活與消費資訊",
+            "suggested_keyword": "香港新店 情報",
+        },
+        {
+            "id": "News:TechBiz",
+            "name": "Business & Tech Trends",
+            "label_zh": "財經科技趨勢分析",
+            "suggested_keyword": "香港科技 趨勢",
+        },
+    ],
+    "Online Communities": [
+        {
+            "id": "Comm:Parenting",
+            "name": "Parenting & Baby Gear",
+            "label_zh": "親子好去處 / 母嬰用品",
+            "suggested_keyword": "香港親子 好去處",
+        },
+        {
+            "id": "Comm:Deals",
+            "name": "HK Deals & Promo Codes",
+            "label_zh": "著數優惠 / 開倉情報",
+            "suggested_keyword": "香港優惠 開倉",
+        },
+    ],
+    "People & Society": [
+        {
+            "id": "Society:Vlog",
+            "name": "Daily Lifestyle Vlogs",
+            "label_zh": "香港生活日常 Vlog",
+            "suggested_keyword": "香港生活 Vlog",
+        },
+        {
+            "id": "Society:Interviews",
+            "name": "Founder & Career Stories",
+            "label_zh": "人物專訪 / 職場故事",
+            "suggested_keyword": "香港人物 專訪",
+        },
+    ],
+    "Pets & Animals": [
+        {
+            "id": "Pets:Food",
+            "name": "Pet Food & Treats",
+            "label_zh": "貓狗糧 / 天然寵物零食",
+            "suggested_keyword": "貓糧推介 香港",
+        },
+        {
+            "id": "Pets:Care",
+            "name": "Pet Grooming & Cafes",
+            "label_zh": "寵物美容 / 寵物友善好去處",
+            "suggested_keyword": "香港寵物友善",
+        },
+    ],
+    "Real Estate": [
+        {
+            "id": "RealEstate:NewFlat",
+            "name": "New Developments & Inspections",
+            "label_zh": "新盤開箱 / 驗樓實測",
+            "suggested_keyword": "香港新盤 驗樓",
+        },
+        {
+            "id": "RealEstate:Rent",
+            "name": "Renting & District Guides",
+            "label_zh": "租樓攻略 / 地區生活評測",
+            "suggested_keyword": "香港租樓 攻略",
+        },
+    ],
+    "Reference": [
+        {
+            "id": "Ref:Notion",
+            "name": "Notion & Workspace Systems",
+            "label_zh": "Notion / 筆記效率工具",
+            "suggested_keyword": "Notion 教學 廣東話",
+        },
+        {
+            "id": "Ref:Templates",
+            "name": "Design & Content Tools",
+            "label_zh": "剪片軟件 / 設計工具教學",
+            "suggested_keyword": "剪片教學 廣東話",
+        },
+    ],
+    "Science": [
+        {
+            "id": "Science:Eco",
+            "name": "Eco & Zero-Waste Living",
+            "label_zh": "環保產品 / 可持續生活",
+            "suggested_keyword": "香港環保 生活",
+        },
+        {
+            "id": "Science:Explainer",
+            "name": "Science & Tech Explainers",
+            "label_zh": "科普知識 / 成分實測",
+            "suggested_keyword": "科學實測 廣東話",
+        },
+    ],
+    "Coffee & Beverages": [
+        {
+            "id": "Coffee:Cafe",
+            "name": "HK Specialty Cafes",
+            "label_zh": "香港精品咖啡店探店",
+            "suggested_keyword": "香港 Cafe 推介",
+        },
+        {
+            "id": "Coffee:HomeBrew",
+            "name": "Coffee Beans & Machines",
+            "label_zh": "手沖咖啡豆 / 家用咖啡機",
+            "suggested_keyword": "咖啡機 評測 香港",
+        },
+        {
+            "id": "Coffee:Tea",
+            "name": "Matcha & Hand-Shaken Tea",
+            "label_zh": "抹茶 / 手搖茶飲 / 養生茶",
+            "suggested_keyword": "香港抹茶 推介",
+        },
+    ],
+    "Custom": [
+        {
+            "id": "Custom:Niche",
+            "name": "Custom Niche Keyword",
+            "label_zh": "自訂細分行業 / 利基市場",
+            "suggested_keyword": "香港手作",
+        },
+    ],
 }
+
+for _cat in GOOGLE_TRENDS_CATEGORIES:
+    _cat["subcategories"] = CATEGORY_SUBCATEGORIES.get(_cat["id"], [])
+
+SECTOR_BENCHMARKS: dict[str, dict[str, Any]] = {cat["id"]: cat for cat in GOOGLE_TRENDS_CATEGORIES}
 for _cat in GOOGLE_TRENDS_CATEGORIES:
     SECTOR_BENCHMARKS[_cat["name"]] = _cat
+    for _sub in _cat.get("subcategories", []):
+        _sub_bench = dict(_cat)
+        _sub_bench["id"] = _sub["id"]
+        _sub_bench["name"] = _sub["name"]
+        _sub_bench["label_zh"] = f"{_cat['label_zh']} · {_sub['label_zh']}"
+        _sub_bench["parent_id"] = _cat["id"]
+        SECTOR_BENCHMARKS[_sub["id"]] = _sub_bench
+        SECTOR_BENCHMARKS[_sub["label_zh"]] = _sub_bench
 
 SUPPORTED_PLATFORMS: list[dict[str, Any]] = [
     {
@@ -380,15 +830,15 @@ SUPPORTED_PLATFORMS: list[dict[str, Any]] = [
         "recommended_for": "新店試水溫、限時優惠、本地生活討論",
     },
     {
-        "id": "Xiaohongshu",
-        "name": "Xiaohongshu",
-        "label_zh": "小紅書種草",
+        "id": "X",
+        "name": "X",
+        "label_zh": "X (Twitter) 即時話題",
         "data_mode": "cross_platform_strategy",
         "badge": "跨平台策略分配",
-        "cpm_multiplier": 0.78,
-        "ctr_multiplier": 1.02,
-        "strength": "高搜尋意圖旅遊與消費攻略、覆蓋港人及訪港旅客",
-        "recommended_for": "餐飲探店、護膚彩妝、旅遊及零售門市引流",
+        "cpm_multiplier": 0.76,
+        "ctr_multiplier": 1.04,
+        "strength": "科技、財經、遊戲及國際趨勢 KOL 集中，轉發擴散快",
+        "recommended_for": "科技產品發布、SaaS / AI 工具、投資理財與即時熱點",
     },
     {
         "id": "HK Media",
@@ -518,7 +968,7 @@ def build_platform_matrix(
     active_ids = (
         [p for p in selected_platforms if p in PLATFORM_BY_ID]
         if selected_platforms
-        else ["YouTube", "Instagram", "Threads", "Xiaohongshu", "HK Media"]
+        else ["YouTube", "Instagram", "Threads", "X", "HK Media"]
     )
     if not active_ids:
         active_ids = ["YouTube", "Instagram", "HK Media"]
@@ -533,7 +983,7 @@ def build_platform_matrix(
             pid == "Instagram" and goal == "awareness"
         ):
             score += 6
-        elif pid in {"Threads", "Xiaohongshu"} and (goal == "store_visits" or budget_hkd <= 15000):
+        elif pid in {"Threads", "X"} and (goal == "store_visits" or budget_hkd <= 15000):
             score += 7
         elif pid == "HK Media" and goal == "awareness":
             score += 4
@@ -807,9 +1257,17 @@ def build_decision_report(
             risk_flags = list(ins.risk_flags) if (ins and ins.risk_flags) else []
             safety_level = "review_recommended" if risk_flags else "low_risk"
 
+            rec_social = rec.payload.get("social_links")
+            social_links: dict[str, str] = dict(rec_social) if isinstance(rec_social, dict) else {}
+            channel_url = rec.payload.get("channel_url")
+            if channel_url and "youtube" not in social_links:
+                social_links["youtube"] = str(channel_url)
+
             creator_map[key] = {
                 "creator_name": creator_name,
                 "platform": str(rec.payload.get("platform") or "YouTube"),
+                "channel_url": channel_url,
+                "social_links": social_links,
                 "sample_title": video_item["title"],
                 "sample_url": rec.url,
                 "published_at": rec.payload.get("published_at"),
@@ -842,12 +1300,38 @@ def build_decision_report(
         else:
             entry["videos_found"] += 1
             entry["all_videos"].append(video_item)
-            if views_int is not None and (
+            rec_social = rec.payload.get("social_links")
+            if isinstance(rec_social, dict):
+                for sk, sv in rec_social.items():
+                    if sv and sk not in entry["social_links"]:
+                        entry["social_links"][sk] = str(sv)
+            if not entry.get("channel_url") and rec.payload.get("channel_url"):
+                entry["channel_url"] = rec.payload.get("channel_url")
+                entry["social_links"].setdefault("youtube", str(entry["channel_url"]))
+            is_new_top = views_int is not None and (
                 entry["observed_views"] is None or views_int > entry["observed_views"]
-            ):
+            )
+            if is_new_top:
                 entry["observed_views"] = views_int
+                entry["sample_title"] = video_item["title"]
+                entry["sample_url"] = rec.url
+                entry["published_at"] = rec.payload.get("published_at")
+                entry["raw_evidence_id"] = rec.raw_evidence_id
+                entry["record_id"] = rec.id
                 if entry["pricing_basis"] == "market_estimate":
                     entry["quote_hkd"] = estimate_kol_quote_hkd(views_int, cpm_hkd)
+            if ins and ins.status == "completed" and (entry["ai_insight"] is None or is_new_top):
+                risk_flags = list(ins.risk_flags) if ins.risk_flags else []
+                entry["brand_safety"] = "review_recommended" if risk_flags else "low_risk"
+                entry["ai_insight"] = {
+                    "status": ins.status,
+                    "summary": ins.summary,
+                    "brand_fit_notes": ins.brand_fit_notes,
+                    "hk_relevance_score": ins.hk_relevance_score,
+                    "creator_style": ins.creator_style,
+                    "topics": ins.topics,
+                    "risk_flags": risk_flags,
+                }
 
     kol_candidates = sorted(
         creator_map.values(),
@@ -1117,9 +1601,7 @@ def render_printable_html_report(
     )
     net_profit = float(base.get("net_profit_hkd") or 0.0)
     net_profit_color = "#059669" if net_profit >= 0 else "#E11D48"
-    net_profit_txt = (
-        f"+HK${net_profit:,.0f}" if net_profit >= 0 else f"-HK${abs(net_profit):,.0f}"
-    )
+    net_profit_txt = f"+HK${net_profit:,.0f}" if net_profit >= 0 else f"-HK${abs(net_profit):,.0f}"
     roi_pct_txt = (
         f"{round(base['contribution_roi'] * 100, 1)}%"
         if base.get("contribution_roi") is not None
@@ -1224,18 +1706,18 @@ def render_printable_html_report(
   <div class="kpi">
     <span>投放總成本 (Total Spend)</span>
     <strong>HK${total_spend:,}</strong>
-    <small>預算上限 HK${q['budget_hkd']:,} · 使用率 {active_sim['utilization_pct']}%</small>
+    <small>預算上限 HK${q["budget_hkd"]:,} · 使用率 {active_sim["utilization_pct"]}%</small>
   </div>
   <div class="kpi">
     <span>預計總觀看 / 點擊</span>
     <strong>{total_views:,} 次</strong>
-    <small>約 {base['expected_clicks']:,.0f} 點擊 ·
-      {base['expected_conversions']:,.1f} 宗訂單</small>
+    <small>約 {base["expected_clicks"]:,.0f} 點擊 ·
+      {base["expected_conversions"]:,.1f} 宗訂單</small>
   </div>
   <div class="kpi">
     <span>預計帶動營業額 (Revenue)</span>
-    <strong>HK${base['attributed_revenue_hkd']:,.0f}</strong>
-    <small>預期 ROAS {base['roas'] or '—'}× · 回本需 {break_even_txt}</small>
+    <strong>HK${base["attributed_revenue_hkd"]:,.0f}</strong>
+    <small>預期 ROAS {base["roas"] or "—"}× · 回本需 {break_even_txt}</small>
   </div>
   <div class="kpi">
     <span>扣除廣告費後淨利潤 (Net Profit)</span>
@@ -1256,7 +1738,7 @@ def render_printable_html_report(
   <tbody>{scenario_rows}</tbody>
 </table>
 
-<h2>已選 KOL 貢獻與使用媒體明細（{active_sim['selected_count']} 位）</h2>
+<h2>已選 KOL 貢獻與使用媒體明細（{active_sim["selected_count"]} 位）</h2>
 <table>
   <thead>
     <tr>

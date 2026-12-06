@@ -2,15 +2,14 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai.analyzer import analyze_pending_records
-from app.config import settings
-from app.core.proxies import check_proxy_health, validate_proxy_url
+from app.ai.analyzer import analyze_pending_records, resolve_llm_config
+from app.core.proxies import check_proxy_health, ordered_enabled_proxies, validate_proxy_url
 from app.db import get_db
-from app.models import AcceptedRecord, AIInsight, ProxyEndpoint, User
+from app.models import AcceptedRecord, AIInsight, ProxyEndpoint, User, utcnow
 
 DbSession = Annotated[Session, Depends(get_db)]
 
@@ -37,10 +36,13 @@ class AIStatusResponse(BaseModel):
     provider: str
     model: str
     configured: bool
+    auto_detected: bool = False
+    fallback_models: list[str] = []
 
 
 class AnalyzeRequest(BaseModel):
     job_id: str | None = None
+    limit: int = Field(default=6, ge=1, le=50)
 
 
 class AnalyzeSummaryResponse(BaseModel):
@@ -131,19 +133,111 @@ def build_slice3_router(require_core_user) -> APIRouter:
         db.refresh(proxy)
         return serialize_proxy(proxy)
 
+    @router.post("/proxies/failover-demo")
+    def proxy_failover_demo(_: CoreUser, db: DbSession) -> dict[str, object]:
+        import time
+
+        import httpx
+
+        proxies = ordered_enabled_proxies(db)
+        steps: list[dict[str, object]] = []
+        primary = proxies[0] if len(proxies) >= 1 else None
+        secondary = proxies[1] if len(proxies) >= 2 else None
+
+        if primary is None:
+            return {
+                "ok": False,
+                "failover_triggered": False,
+                "steps": [
+                    {
+                        "node": "none",
+                        "status": "skipped",
+                        "detail": "No enabled proxy endpoints configured.",
+                    }
+                ],
+                "active_route": "direct",
+            }
+
+        # Step 1: Simulate primary node failure (503 / timeout) & mark degraded
+        steps.append(
+            {
+                "node": primary.name,
+                "proxy_url": primary.proxy_url,
+                "status": "simulated_503_failure",
+                "latency_ms": 0,
+                "detail": (
+                    f"Simulated upstream 503 on {primary.name} → triggering automatic failover"
+                ),
+            }
+        )
+
+        # Step 2: Live probe secondary proxy node (or fallback to primary if only 1 exists)
+        target_node = secondary or primary
+        t0 = time.perf_counter()
+        try:
+            with httpx.Client(follow_redirects=False, timeout=4.0) as client:
+                res = client.get(f"{target_node.proxy_url.rstrip('/')}/health")
+            elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            healthy = res.status_code == 200
+            target_node.health_status = "healthy" if healthy else "unhealthy"
+            target_node.last_latency_ms = elapsed_ms
+            target_node.last_error = None if healthy else f"HTTP {res.status_code}"
+            target_node.last_checked_at = utcnow()
+            db.commit()
+            steps.append(
+                {
+                    "node": target_node.name,
+                    "proxy_url": target_node.proxy_url,
+                    "status": "failover_succeeded" if healthy else "failover_unhealthy",
+                    "latency_ms": elapsed_ms,
+                    "detail": (
+                        f"Traffic automatically rerouted to {target_node.name} "
+                        f"(HTTP {res.status_code}, {elapsed_ms}ms)"
+                    ),
+                }
+            )
+            return {
+                "ok": healthy,
+                "failover_triggered": True,
+                "failed_node": primary.name,
+                "active_route": target_node.name,
+                "steps": steps,
+            }
+        except Exception as exc:
+            elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            steps.append(
+                {
+                    "node": target_node.name,
+                    "proxy_url": target_node.proxy_url,
+                    "status": "failover_unreachable",
+                    "latency_ms": elapsed_ms,
+                    "detail": f"Secondary node {target_node.name} unreachable: {exc}",
+                }
+            )
+            return {
+                "ok": False,
+                "failover_triggered": True,
+                "failed_node": primary.name,
+                "active_route": "direct_fallback",
+                "steps": steps,
+            }
+
     @router.get("/ai/status", response_model=AIStatusResponse)
     def ai_status(_: CoreUser) -> AIStatusResponse:
+        cfg = resolve_llm_config()
         return AIStatusResponse(
-            provider=settings.llm_provider.strip() or "gemini",
-            model=settings.llm_model.strip() or "gemini-2.5-flash",
-            configured=bool(settings.llm_api_key.strip()),
+            provider=cfg["provider"],
+            model=cfg["model"],
+            configured=cfg["configured"],
+            auto_detected=cfg["auto_detected"],
+            fallback_models=cfg["fallback_models"],
         )
 
     @router.post("/ai/analyze", response_model=AnalyzeSummaryResponse)
     def trigger_analysis(
         payload: AnalyzeRequest, _: CoreUser, db: DbSession
     ) -> AnalyzeSummaryResponse:
-        summary = analyze_pending_records(db, job_id=payload.job_id)
+        summary = analyze_pending_records(db, job_id=payload.job_id, limit=payload.limit)
         return AnalyzeSummaryResponse(**summary)
 
     @router.get("/ai/insights", response_model=list[AIInsightItem])

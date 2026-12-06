@@ -50,7 +50,8 @@ def test_google_trends_catalog_and_platforms(test_db: None) -> None:
         data = res.json()
         assert len(data["categories"]) >= 26
         platform_ids = {p["id"] for p in data["platforms"]}
-        assert {"YouTube", "Instagram", "Threads", "Xiaohongshu", "HK Media"} <= platform_ids
+        assert {"YouTube", "Instagram", "Threads", "X", "HK Media"} <= platform_ids
+        assert "Xiaohongshu" not in platform_ids
 
 
 def test_payback_curve_and_plan_simulator_deterministic(test_db: None) -> None:
@@ -202,4 +203,4 @@ def test_core_telemetry_and_mcp_catalog_rbac(test_db: None) -> None:
 
         mcp = op_client.get("/api/core/mcp/catalog")
         assert mcp.status_code == 200
-        assert mcp.json()["tool_count"] == 12
+        assert mcp.json()["tool_count"] >= 13

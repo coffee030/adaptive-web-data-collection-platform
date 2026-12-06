@@ -1,13 +1,17 @@
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
+import httpx
 import redis
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app.ai.analyzer import resolve_llm_config
+from app.ai.copilot import list_tools_for_user, run_copilot_turn
 from app.ai.router import build_slice3_router
 from app.config import settings
 from app.core.router import build_core_router
@@ -351,6 +355,81 @@ def get_campaign(
         status=row.status,
         created_at=row.created_at,
     )
+
+
+class CopilotMessage(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class CopilotChatRequest(BaseModel):
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    history: list[CopilotMessage] = Field(default_factory=list, max_length=12)
+
+
+class _InternalAsgiTransport(httpx.BaseTransport):
+    def __init__(self, target_app: FastAPI) -> None:
+        self._client = TestClient(target_app)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("ascii")
+        res = self._client.request(
+            request.method,
+            path,
+            headers=dict(request.headers),
+            content=request.content,
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+
+@app.get("/api/copilot/tools")
+def copilot_tools(user: CurrentUser) -> dict[str, Any]:
+    cfg = resolve_llm_config()
+    return {
+        "configured": cfg["configured"],
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "auto_detected": cfg["auto_detected"],
+        "tools": list_tools_for_user(user),
+    }
+
+
+@app.post("/api/copilot/chat")
+def copilot_chat(
+    payload: CopilotChatRequest,
+    request: Request,
+    user: CurrentUser,
+    authorization: AuthHeader = None,
+) -> dict[str, Any]:
+    from mcp_server.server import ScopedPlatformClient
+
+    raw_token = extract_token(request, authorization) or ""
+    is_testclient = (request.url.hostname or "") == "testserver"
+    transport = _InternalAsgiTransport(app) if is_testclient else None
+    base_url = "http://internal-mcp" if is_testclient else "http://127.0.0.1:8000"
+    try:
+        scoped = ScopedPlatformClient(
+            base_url=base_url,
+            token=raw_token,
+            transport=transport,
+        )
+        return run_copilot_turn(
+            message=payload.message,
+            history=[m.model_dump() for m in payload.history],
+            user=user,
+            scoped_client=scoped,
+        )
+    finally:
+        if transport is not None:
+            transport.close()
 
 
 app.include_router(build_core_router(require_core_user))
