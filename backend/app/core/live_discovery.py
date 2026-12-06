@@ -238,6 +238,9 @@ def run_live_keyword_scrape(
     keyword: str,
     sector: str,
     language: str = "Cantonese",
+    max_youtube_items: int = 12,
+    max_rss_items: int = 6,
+    proxy_url: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> tuple[CollectionJob, list[AcceptedRecord]]:
     source, profile = ensure_live_discovery_source(db)
@@ -266,13 +269,18 @@ def run_live_keyword_scrape(
         job.id,
         "queued",
         f"Dispatched live keyword discovery for '{search_query}' (sector: {sector})",
-        details={"keyword": search_query, "sector": sector},
+        details={"keyword": search_query, "sector": sector, "proxy": proxy_url or "direct"},
     )
 
     owns_client = http_client is None
-    client = http_client or httpx.Client(
-        headers=YOUTUBE_HEADERS, follow_redirects=True, timeout=12.0
-    )
+    client_kwargs: dict[str, Any] = {
+        "headers": YOUTUBE_HEADERS,
+        "follow_redirects": True,
+        "timeout": 12.0,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    client = http_client or httpx.Client(**client_kwargs)
     accepted_rows: list[AcceptedRecord] = []
     seen_keys: set[str] = set()
 
@@ -301,7 +309,9 @@ def run_live_keyword_scrape(
                 ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
                 job.pages_fetched += 1
 
-                yt_items = parse_youtube_search_html(yt_resp.text, limit=12)
+                yt_items = parse_youtube_search_html(
+                    yt_resp.text, limit=max(1, min(max_youtube_items, 30))
+                )
                 log_event(
                     db,
                     job.id,
@@ -364,7 +374,9 @@ def run_live_keyword_scrape(
                 ev2.storage_path = save_capture_bytes(job.id, ev2.id, content_bytes)
                 job.pages_fetched += 1
 
-                rss_items = parse_hk_rss_xml(rss_resp.text, limit=6)
+                rss_items = parse_hk_rss_xml(
+                    rss_resp.text, limit=max(1, min(max_rss_items, 20))
+                )
                 log_event(
                     db,
                     job.id,

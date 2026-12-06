@@ -1,9 +1,10 @@
 import csv
 import io
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, StringConstraints
@@ -11,6 +12,8 @@ from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.orm import Session
 
 from app.celery_app import run_collection_job_task
+from app.core.live_discovery import run_live_keyword_scrape
+from app.core.proxies import ordered_enabled_proxies
 from app.core.scraper import (
     compute_config_hash,
     execute_collection_job,
@@ -99,6 +102,34 @@ class JobItem(BaseModel):
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+    source_name: str = ""
+    is_fixture: bool = False
+    target_label: str = ""
+    duration_ms: int | None = None
+
+
+class LiveScrapeRequest(BaseModel):
+    keyword: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    sector: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ] = "General"
+    language: str = Field(default="Cantonese", pattern="^(Cantonese|English)$")
+    max_pages: int = Field(default=2, ge=1, le=5)
+    proxy_mode: str = Field(default="auto", max_length=64)
+
+
+class CustomScrapePreviewRequest(BaseModel):
+    start_url: str = Field(min_length=8, max_length=1024)
+    item_selector: str = Field(min_length=1, max_length=256)
+    fields: dict[str, str]
+    next_page_selector: str = ""
+    max_pages: int = Field(default=2, ge=1, le=10)
+    proxy_mode: str = Field(default="auto", max_length=64)
+
+
+class CustomScrapeRunRequest(CustomScrapePreviewRequest):
+    source_name: str | None = Field(default=None, max_length=128)
+    run_inline: bool = True
 
 
 class AcceptedRecordItem(BaseModel):
@@ -148,7 +179,22 @@ def serialize_profile(p: ProfileVersion) -> ProfileVersionItem:
     )
 
 
-def serialize_job(j: CollectionJob) -> JobItem:
+def _compute_duration_ms(created_at: datetime, updated_at: datetime) -> int | None:
+    if not created_at or not updated_at:
+        return None
+    c = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
+    u = updated_at if updated_at.tzinfo else updated_at.replace(tzinfo=UTC)
+    diff = int((u - c).total_seconds() * 1000)
+    return max(0, diff)
+
+
+def serialize_job(
+    j: CollectionJob,
+    *,
+    source_name: str = "",
+    is_fixture: bool = False,
+    target_label: str = "",
+) -> JobItem:
     return JobItem(
         id=j.id,
         source_id=j.source_id,
@@ -164,7 +210,79 @@ def serialize_job(j: CollectionJob) -> JobItem:
         error_message=j.error_message,
         created_at=j.created_at,
         updated_at=j.updated_at,
+        source_name=source_name,
+        is_fixture=is_fixture,
+        target_label=target_label,
+        duration_ms=_compute_duration_ms(j.created_at, j.updated_at),
     )
+
+
+def _enrich_jobs(db: Session, jobs: list[CollectionJob]) -> list[JobItem]:
+    if not jobs:
+        return []
+    source_ids = list({j.source_id for j in jobs})
+    profile_ids = list({j.profile_version_id for j in jobs})
+    job_ids = [j.id for j in jobs]
+
+    sources_by_id = {
+        s.id: s for s in db.scalars(select(Source).where(Source.id.in_(source_ids))).all()
+    }
+    profiles_by_id = {
+        p.id: p
+        for p in db.scalars(
+            select(ProfileVersion).where(ProfileVersion.id.in_(profile_ids))
+        ).all()
+    }
+    queued_events = db.scalars(
+        select(ExecutionEvent)
+        .where(ExecutionEvent.job_id.in_(job_ids))
+        .order_by(ExecutionEvent.occurred_at.asc())
+    ).all()
+    keyword_by_job: dict[str, str] = {}
+    for ev in queued_events:
+        if ev.job_id in keyword_by_job:
+            continue
+        kw = ev.details.get("keyword") if isinstance(ev.details, dict) else None
+        if kw:
+            sec = ev.details.get("sector")
+            keyword_by_job[ev.job_id] = f"關鍵字：{kw}" + (f" ({sec})" if sec else "")
+        elif isinstance(ev.details, dict) and ev.details.get("start_url"):
+            keyword_by_job[ev.job_id] = str(ev.details["start_url"])
+
+    result: list[JobItem] = []
+    for j in jobs:
+        src = sources_by_id.get(j.source_id)
+        prof = profiles_by_id.get(j.profile_version_id)
+        target = keyword_by_job.get(j.id, "")
+        if not target and prof and isinstance(prof.configuration, dict):
+            target = str(prof.configuration.get("start_url") or "")
+        if not target and src:
+            target = src.base_url
+        result.append(
+            serialize_job(
+                j,
+                source_name=src.name if src else "",
+                is_fixture=src.is_fixture if src else False,
+                target_label=target,
+            )
+        )
+    return result
+
+
+def _resolve_proxy_url(db: Session, proxy_mode: str) -> str | None:
+    if proxy_mode in {"direct", ""}:
+        return None
+    proxies = ordered_enabled_proxies(db)
+    if proxy_mode == "auto":
+        healthy = [p for p in proxies if p.health_status == "healthy"]
+        return healthy[0].proxy_url if healthy else None
+    matched = [p for p in proxies if p.id == proxy_mode or p.name == proxy_mode]
+    if not matched:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Proxy route '{proxy_mode}' is not enabled or not found",
+        )
+    return matched[0].proxy_url
 
 
 def _validate_source_and_start_url(base_url: str, start_url: str, *, allow_fixture: bool) -> None:
@@ -305,11 +423,236 @@ def build_core_router(require_core_user) -> APIRouter:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     @router.get("/jobs", response_model=list[JobItem])
-    def list_jobs(_: CoreUser, db: DbSession) -> list[JobItem]:
-        jobs = db.scalars(
-            select(CollectionJob).order_by(CollectionJob.created_at.desc()).limit(50)
+    def list_jobs(
+        _: CoreUser,
+        db: DbSession,
+        include_fixtures: bool = Query(default=True),
+    ) -> list[JobItem]:
+        stmt = select(CollectionJob)
+        if not include_fixtures:
+            stmt = stmt.join(Source, Source.id == CollectionJob.source_id).where(
+                Source.is_fixture.is_(False)
+            )
+        jobs = list(db.scalars(stmt.order_by(CollectionJob.created_at.desc()).limit(50)).all())
+        return _enrich_jobs(db, jobs)
+
+    @router.get("/jobs/{job_id}/inspect")
+    def inspect_job(job_id: str, _: CoreUser, db: DbSession) -> dict[str, Any]:
+        job = db.get(CollectionJob, job_id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        enriched = _enrich_jobs(db, [job])[0]
+        profile = db.get(ProfileVersion, job.profile_version_id)
+        records = db.scalars(
+            select(AcceptedRecord)
+            .where(AcceptedRecord.job_id == job_id)
+            .order_by(AcceptedRecord.captured_at.desc())
+            .limit(100)
         ).all()
-        return [serialize_job(j) for j in jobs]
+        quarantined = db.scalars(
+            select(QuarantinedRecord)
+            .where(QuarantinedRecord.job_id == job_id)
+            .order_by(QuarantinedRecord.captured_at.desc())
+            .limit(100)
+        ).all()
+        events = db.scalars(
+            select(ExecutionEvent)
+            .where(ExecutionEvent.job_id == job_id)
+            .order_by(ExecutionEvent.occurred_at.asc())
+            .limit(100)
+        ).all()
+        evidences = db.scalars(
+            select(RawEvidence)
+            .where(RawEvidence.job_id == job_id)
+            .order_by(RawEvidence.captured_at.desc())
+            .limit(50)
+        ).all()
+        return {
+            "job": enriched.model_dump(mode="json"),
+            "profile_configuration": profile.configuration if profile else {},
+            "records": [
+                {
+                    "id": r.id,
+                    "job_id": r.job_id,
+                    "raw_evidence_id": r.raw_evidence_id,
+                    "source_id": r.source_id,
+                    "config_hash": r.config_hash,
+                    "url": r.url,
+                    "payload": r.payload,
+                    "captured_at": r.captured_at.isoformat(),
+                }
+                for r in records
+            ],
+            "quarantined": [
+                {
+                    "id": q.id,
+                    "job_id": q.job_id,
+                    "raw_evidence_id": q.raw_evidence_id,
+                    "config_hash": q.config_hash,
+                    "raw_payload": q.raw_payload,
+                    "problems": q.problems,
+                    "captured_at": q.captured_at.isoformat(),
+                }
+                for q in quarantined
+            ],
+            "events": [
+                {
+                    "id": e.id,
+                    "job_id": e.job_id,
+                    "stage": e.stage,
+                    "level": e.level,
+                    "message": e.message,
+                    "details": e.details,
+                    "occurred_at": e.occurred_at.isoformat(),
+                }
+                for e in events
+            ],
+            "evidences": [
+                {
+                    "id": ev.id,
+                    "url": ev.url,
+                    "http_status": ev.http_status,
+                    "content_hash": ev.content_hash,
+                    "byte_size": ev.byte_size,
+                    "captured_at": ev.captured_at.isoformat(),
+                }
+                for ev in evidences
+            ],
+        }
+
+    @router.post("/scrape/live", status_code=status.HTTP_201_CREATED)
+    def trigger_live_keyword_scrape(
+        payload: LiveScrapeRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        max_yt = min(30, payload.max_pages * 8)
+        max_rss = min(20, payload.max_pages * 4)
+        job, accepted = run_live_keyword_scrape(
+            db,
+            keyword=payload.keyword,
+            sector=payload.sector,
+            language=payload.language,
+            max_youtube_items=max_yt,
+            max_rss_items=max_rss,
+            proxy_url=proxy_url,
+        )
+        enriched = _enrich_jobs(db, [job])[0]
+        return {
+            "job": enriched.model_dump(mode="json"),
+            "accepted_count": len(accepted),
+        }
+
+    @router.post("/scrape/custom-preview")
+    def custom_url_preview(
+        payload: CustomScrapePreviewRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        start_url = payload.start_url.strip()
+        try:
+            validate_target_url(start_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        parsed = urlparse(start_url)
+        base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        cfg = {
+            "start_url": start_url,
+            "item_selector": payload.item_selector,
+            "fields": payload.fields,
+            "next_page_selector": payload.next_page_selector,
+            "max_pages": payload.max_pages,
+            "proxy_mode": payload.proxy_mode,
+        }
+        try:
+            return preview_profile(base_url, cfg, allow_fixture=False, proxy_url=proxy_url)
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.post("/scrape/custom-run", response_model=JobItem, status_code=status.HTTP_201_CREATED)
+    def custom_url_run(payload: CustomScrapeRunRequest, _: CoreUser, db: DbSession) -> JobItem:
+        start_url = payload.start_url.strip()
+        try:
+            validate_target_url(start_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        parsed = urlparse(start_url)
+        base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        if payload.proxy_mode not in {"auto", "direct", ""}:
+            _resolve_proxy_url(db, payload.proxy_mode)
+
+        default_name = f"Custom Web Target ({parsed.netloc.lower()})"
+        source_name = (payload.source_name or default_name).strip()
+        source = db.scalar(
+            select(Source).where(Source.base_url == base_url, Source.is_fixture.is_(False))
+        )
+        if source is None:
+            existing_name = db.scalar(select(Source).where(Source.name == source_name))
+            if existing_name is not None:
+                source_name = f"{source_name} [{parsed.netloc.lower()}]"
+            source = Source(
+                name=source_name,
+                base_url=base_url,
+                approval_status="approved",
+                is_fixture=False,
+                rate_limit_ms=250,
+            )
+            db.add(source)
+            db.flush()
+
+        cfg = {
+            "start_url": start_url,
+            "item_selector": payload.item_selector,
+            "fields": payload.fields,
+            "next_page_selector": payload.next_page_selector,
+            "max_pages": payload.max_pages,
+            "proxy_mode": payload.proxy_mode,
+        }
+        cfg_hash = compute_config_hash(cfg)
+        profile = db.scalar(
+            select(ProfileVersion).where(
+                ProfileVersion.source_id == source.id,
+                ProfileVersion.config_hash == cfg_hash,
+            )
+        )
+        if profile is None:
+            latest = db.scalar(
+                select(ProfileVersion)
+                .where(ProfileVersion.source_id == source.id)
+                .order_by(ProfileVersion.version.desc())
+            )
+            profile = ProfileVersion(
+                source_id=source.id,
+                version=(latest.version + 1) if latest else 1,
+                config_hash=cfg_hash,
+                configuration=cfg,
+                is_active=True,
+            )
+            db.add(profile)
+            db.flush()
+
+        job = CollectionJob(
+            source_id=source.id,
+            profile_version_id=profile.id,
+            config_hash=profile.config_hash,
+            status=JobStatus.QUEUED.value,
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+
+        if payload.run_inline:
+            job = execute_collection_job(db, job.id, worker_id="inline-custom-scraper")
+        else:
+            try:
+                run_collection_job_task.delay(job.id)
+            except Exception as exc:
+                job.status = JobStatus.FAILED.value
+                job.error_message = f"Broker enqueue failed: {exc}"
+                db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Task queue broker unavailable",
+                ) from exc
+        return _enrich_jobs(db, [job])[0]
 
     @router.post("/jobs", response_model=JobItem, status_code=status.HTTP_201_CREATED)
     def create_job(payload: JobCreateRequest, _: CoreUser, db: DbSession) -> JobItem:
@@ -364,7 +707,7 @@ def build_core_router(require_core_user) -> APIRouter:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Task queue broker unavailable",
                 ) from exc
-        return serialize_job(job)
+        return _enrich_jobs(db, [job])[0]
 
     @router.post("/jobs/{job_id}/{action}", response_model=JobItem)
     def control_job(job_id: str, action: str, _: CoreUser, db: DbSession) -> JobItem:
@@ -392,7 +735,7 @@ def build_core_router(require_core_user) -> APIRouter:
                     detail="Task queue broker unavailable",
                 ) from exc
             db.refresh(job)
-            return serialize_job(job)
+            return _enrich_jobs(db, [job])[0]
         elif action == "cancel":
             if current in TERMINAL_JOB_STATUSES:
                 raise HTTPException(
@@ -404,7 +747,7 @@ def build_core_router(require_core_user) -> APIRouter:
 
         db.commit()
         db.refresh(job)
-        return serialize_job(job)
+        return _enrich_jobs(db, [job])[0]
 
     @router.get("/records", response_model=list[AcceptedRecordItem])
     def list_records(
@@ -586,10 +929,17 @@ def build_core_router(require_core_user) -> APIRouter:
         ]
 
     @router.get("/telemetry/overview")
-    def telemetry_overview(_: CoreUser, db: DbSession) -> dict[str, Any]:
-        jobs = db.scalars(
-            select(CollectionJob).order_by(CollectionJob.created_at.desc()).limit(100)
-        ).all()
+    def telemetry_overview(
+        _: CoreUser,
+        db: DbSession,
+        include_fixtures: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        stmt = select(CollectionJob)
+        if not include_fixtures:
+            stmt = stmt.join(Source, Source.id == CollectionJob.source_id).where(
+                Source.is_fixture.is_(False)
+            )
+        jobs = db.scalars(stmt.order_by(CollectionJob.created_at.desc()).limit(100)).all()
         status_counts: dict[str, int] = {}
         total_accepted = 0
         total_quarantined = 0

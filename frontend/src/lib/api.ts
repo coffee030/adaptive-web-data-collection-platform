@@ -101,6 +101,26 @@ export interface JobItem {
   error_message: string | null;
   created_at: string;
   updated_at: string;
+  source_name?: string;
+  is_fixture?: boolean;
+  target_label?: string;
+  duration_ms?: number | null;
+}
+
+export interface JobInspectResponse {
+  job: JobItem;
+  profile_configuration: Record<string, unknown>;
+  records: AcceptedRecordItem[];
+  quarantined: QuarantinedRecordItem[];
+  events: ExecutionEventItem[];
+  evidences: {
+    id: string;
+    url: string;
+    http_status: number;
+    content_hash: string;
+    byte_size: number;
+    captured_at: string;
+  }[];
 }
 
 export interface AcceptedRecordItem {
@@ -318,15 +338,45 @@ export interface ExecutionEventItem {
 export interface PaybackScenarioItem {
   label: string;
   basis: string;
+  expected_views?: number;
   expected_clicks: number;
   expected_conversions: number;
   attributed_revenue_hkd: number;
   contribution_profit_hkd: number;
+  net_profit_hkd?: number;
+  break_even_orders?: number | null;
+  effective_cpm_hkd?: number | null;
+  effective_cpc_hkd?: number | null;
+  effective_cpa_hkd?: number | null;
   roas: number | null;
   contribution_roi: number | null;
   payback_days: number | null;
   payback_weeks: number | null;
   breaks_even_in_window: boolean;
+}
+
+export interface KolMoneyBreakdownItem {
+  creator_name: string;
+  platform: string;
+  active_media: string[];
+  recommended_format: string;
+  sample_url: string;
+  pricing_basis: string;
+  quote_hkd: number;
+  spend_share_pct: number;
+  expected_views: number;
+  cpm_hkd: number | null;
+  expected_clicks: number;
+  cpc_hkd: number | null;
+  expected_orders: number;
+  expected_revenue_hkd: number;
+  gross_profit_hkd: number;
+  net_profit_hkd: number;
+  individual_roas: number | null;
+  individual_roi_pct: number | null;
+  hk_audience_share: number;
+  interaction_rate: number;
+  rationale: string;
 }
 
 export interface PaybackCurvePoint {
@@ -343,6 +393,8 @@ export interface CatalogCategory {
   label_zh: string;
   cpm_hkd: number;
   best_platform: string;
+  avg_order_hkd?: number;
+  margin?: number;
 }
 
 export interface CatalogPlatform {
@@ -406,6 +458,12 @@ export interface DecisionReport {
     budget_hkd: number;
     platforms?: string[];
   };
+  assumptions?: {
+    aov_hkd: number;
+    margin_pct: number;
+    ctr_pct: number;
+    cvr_pct: number;
+  };
   provenance: {
     linked_job_id: string;
     total_scraped_records: number;
@@ -420,6 +478,9 @@ export interface DecisionReport {
     expected_impressions: number;
     expected_clicks: number;
     expected_conversions: number;
+    expected_revenue_hkd?: number;
+    net_profit_hkd?: number;
+    break_even_orders?: number | null;
     expected_roas: number | null;
     expected_roi: number | null;
     payback_days: number | null;
@@ -448,6 +509,7 @@ export interface DecisionReport {
     recommended_for: string;
   }[];
   kol_recommendations: KolRecommendationItem[];
+  kol_breakdown?: KolMoneyBreakdownItem[];
   full_plan: AllocationPlan;
   test_plan: AllocationPlan;
   scenarios: {
@@ -456,12 +518,6 @@ export interface DecisionReport {
     optimistic: PaybackScenarioItem;
   };
   payback_curve?: PaybackCurvePoint[];
-  launch_timeline: {
-    week: string;
-    phase: string;
-    action: string;
-    budget_share_pct: number;
-  }[];
 }
 
 export interface SimulatedPlanResponse {
@@ -472,6 +528,12 @@ export interface SimulatedPlanResponse {
   over_budget_hkd: number;
   utilization_pct: number;
   estimated_impressions: number;
+  assumptions?: {
+    aov_hkd: number;
+    margin_pct: number;
+    ctr_pct: number;
+    cvr_pct: number;
+  };
   scenarios: {
     conservative: PaybackScenarioItem;
     base: PaybackScenarioItem;
@@ -485,6 +547,7 @@ export interface SimulatedPlanResponse {
     share_pct: number;
     allocated_hkd: number;
   }[];
+  kol_breakdown?: KolMoneyBreakdownItem[];
 }
 
 export interface SavedCampaignPlan {
@@ -621,7 +684,46 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ source_id, configuration }),
     }),
-  listJobs: () => request<JobItem[]>("/api/core/jobs"),
+  listJobs: (includeFixtures = false) =>
+    request<JobItem[]>(`/api/core/jobs?include_fixtures=${includeFixtures}`),
+  inspectJob: (jobId: string) => request<JobInspectResponse>(`/api/core/jobs/${jobId}/inspect`),
+  triggerLiveScrape: (payload: {
+    keyword: string;
+    sector?: string;
+    language?: "Cantonese" | "English";
+    max_pages?: number;
+    proxy_mode?: string;
+  }) =>
+    request<{ job: JobItem; accepted_count: number }>("/api/core/scrape/live", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  customScrapePreview: (payload: {
+    start_url: string;
+    item_selector: string;
+    fields: Record<string, string>;
+    next_page_selector?: string;
+    max_pages?: number;
+    proxy_mode?: string;
+  }) =>
+    request<PreviewResponse>("/api/core/scrape/custom-preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  customScrapeRun: (payload: {
+    source_name?: string;
+    start_url: string;
+    item_selector: string;
+    fields: Record<string, string>;
+    next_page_selector?: string;
+    max_pages?: number;
+    proxy_mode?: string;
+    run_inline?: boolean;
+  }) =>
+    request<JobItem>("/api/core/scrape/custom-run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   createJob: (source_id: string) =>
     request<JobItem>("/api/core/jobs", {
       method: "POST",
@@ -724,6 +826,11 @@ export const api = {
       quote_hkd: number;
       observed_views: number | null;
       pricing_basis?: string;
+      hk_audience_share?: number;
+      interaction_rate?: number;
+      recommended_format?: string;
+      sample_url?: string;
+      rationale?: string;
     }[];
     ctr_override?: number;
     cvr_override?: number;

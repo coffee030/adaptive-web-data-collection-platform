@@ -19,6 +19,7 @@ from app.harbourline.advisor import (
     compute_payback_scenario,
     render_plan_csv,
     render_printable_html_report,
+    resolve_export_simulation,
     simulate_custom_plan,
 )
 from app.harbourline.optimizer import (
@@ -141,6 +142,11 @@ class SimulatePlanKol(BaseModel):
     quote_hkd: int = Field(ge=0, le=10_000_000)
     observed_views: int | None = Field(default=None, ge=0)
     pricing_basis: str = "market_estimate"
+    hk_audience_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    interaction_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    recommended_format: str | None = None
+    sample_url: str | None = None
+    rationale: str | None = None
 
 
 class SimulatePlanRequest(BaseModel):
@@ -734,26 +740,45 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         user: CompanyUser,
         db: DbSession,
         export_format: str = Query(default="html", alias="format"),
+        kol: Annotated[list[str] | None, Query()] = None,
+        kols: str | None = Query(default=None),
+        aov: float | None = Query(default=None, ge=1.0, le=1_000_000.0),
+        margin: float | None = Query(default=None, ge=0.05, le=1.0),
     ) -> Response:
         run = db.get(ResearchRun, run_id)
         if run is None or run.company_id != user.company_id:
             raise HTTPException(status_code=404, detail="Analysis run not found")
+        if kol:
+            selected_names: list[str] | None = [n.strip() for n in kol if n.strip()]
+        elif kols:
+            selected_names = [n.strip() for n in kols.split(",") if n.strip()]
+        else:
+            selected_names = None
+        export_sim = resolve_export_simulation(
+            run.allocation_result,
+            selected_kol_names=selected_names,
+            aov_override=aov,
+            margin_override=margin,
+        )
         if export_format == "json":
             filename = f"harbourline_proposal_{run.id[:8]}.json"
+            payload_json = {**run.allocation_result, "active_simulation": export_sim}
             return Response(
-                content=json.dumps(run.allocation_result, ensure_ascii=False, indent=2),
+                content=json.dumps(payload_json, ensure_ascii=False, indent=2),
                 media_type="application/json",
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
         if export_format == "csv":
             filename = f"harbourline_kols_{run.id[:8]}.csv"
             return Response(
-                content=render_plan_csv(run.allocation_result),
+                content=render_plan_csv(run.allocation_result, sim=export_sim),
                 media_type="text/csv; charset=utf-8",
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
-        company_name = user.company.name if user.company else user.company_id
-        html_doc = render_printable_html_report(run.allocation_result, company_name)
+        company_name = user.company.name if user.company else (user.company_id or "Advertiser")
+        html_doc = render_printable_html_report(
+            run.allocation_result, company_name, sim=export_sim
+        )
         filename = f"harbourline_proposal_{run.id[:8]}.html"
         return Response(
             content=html_doc,
@@ -771,6 +796,8 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     "label_zh": c["label_zh"],
                     "cpm_hkd": c["cpm_hkd"],
                     "best_platform": c["best_platform"],
+                    "avg_order_hkd": c["avg_order_hkd"],
+                    "margin": c["margin"],
                 }
                 for c in GOOGLE_TRENDS_CATEGORIES
             ],

@@ -6,7 +6,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.scraper import fetch_with_validated_redirects
+from app.core.scraper import DEFAULT_SCRAPER_HEADERS, fetch_with_validated_redirects
 from app.models import ProxyEndpoint, utcnow
 
 ALLOWED_INTERNAL_PROXIES = {"proxy_a", "proxy_b"}
@@ -89,6 +89,7 @@ def fetch_with_proxy_failover(
     *,
     allow_fixture: bool = False,
     http_client: httpx.Client | None = None,
+    proxy_mode: str = "auto",
 ) -> tuple[httpx.Response, str | None]:
     if http_client is not None:
         resp = fetch_with_validated_redirects(
@@ -96,9 +97,25 @@ def fetch_with_proxy_failover(
         )
         return resp, None
 
+    if proxy_mode == "direct":
+        with httpx.Client(
+            headers=DEFAULT_SCRAPER_HEADERS, follow_redirects=False, timeout=15.0
+        ) as direct:
+            resp = fetch_with_validated_redirects(
+                direct, target_url, allowed_base_url, allow_fixture=allow_fixture
+            )
+            return resp, None
+
     proxies = ordered_enabled_proxies(db)
+    if proxy_mode not in {"", "auto"}:
+        proxies = [p for p in proxies if p.id == proxy_mode or p.name == proxy_mode]
+        if not proxies:
+            raise RuntimeError(f"Requested proxy route '{proxy_mode}' is not enabled or not found")
+
     if not proxies:
-        with httpx.Client(follow_redirects=False, timeout=15.0) as direct:
+        with httpx.Client(
+            headers=DEFAULT_SCRAPER_HEADERS, follow_redirects=False, timeout=15.0
+        ) as direct:
             resp = fetch_with_validated_redirects(
                 direct, target_url, allowed_base_url, allow_fixture=allow_fixture
             )
@@ -109,7 +126,10 @@ def fetch_with_proxy_failover(
         start = time.perf_counter()
         try:
             with httpx.Client(
-                proxy=proxy.proxy_url, follow_redirects=False, timeout=10.0
+                proxy=proxy.proxy_url,
+                headers=DEFAULT_SCRAPER_HEADERS,
+                follow_redirects=False,
+                timeout=10.0,
             ) as proxied:
                 resp = fetch_with_validated_redirects(
                     proxied, target_url, allowed_base_url, allow_fixture=allow_fixture

@@ -18,6 +18,7 @@ from app.config import settings
 from app.models import (
     AcceptedRecord,
     CollectionJob,
+    ExecutionEvent,
     JobStatus,
     ProfileVersion,
     QuarantinedRecord,
@@ -28,6 +29,13 @@ from app.models import (
 
 ALLOWED_FIXTURE_HOSTS = {"benchmark_site", "test-pub.local"}
 MAX_REDIRECT_HOPS = 5
+DEFAULT_SCRAPER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-HK,zh;q=0.9,en;q=0.8",
+}
 
 
 def compute_config_hash(configuration: dict[str, Any]) -> str:
@@ -242,6 +250,7 @@ def preview_profile(
     *,
     allow_fixture: bool = False,
     http_client: httpx.Client | None = None,
+    proxy_url: str | None = None,
 ) -> dict[str, Any]:
     start_url = str(configuration.get("start_url") or base_url).strip()
     validate_target_url(base_url, allow_fixture=allow_fixture)
@@ -250,7 +259,14 @@ def preview_profile(
         raise ValueError("start_url must match approved source origin")
 
     owns_client = http_client is None
-    client = http_client or httpx.Client(follow_redirects=False, timeout=15.0)
+    client_kwargs: dict[str, Any] = {
+        "headers": DEFAULT_SCRAPER_HEADERS,
+        "follow_redirects": False,
+        "timeout": 15.0,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    client = http_client or httpx.Client(**client_kwargs)
     try:
         rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
         if rp is not None and not rp.can_fetch("*", start_url):
@@ -382,6 +398,7 @@ def execute_collection_job(
 
     config = profile.configuration
     max_pages = max(1, min(int(config.get("max_pages", 3)), 20))
+    proxy_mode = str(config.get("proxy_mode") or "auto")
     start_url = str(config.get("start_url") or source.base_url).strip()
     current_url: str | None = job.next_url or start_url
     visited: set[str] = set(
@@ -393,8 +410,22 @@ def execute_collection_job(
         ).all()
     )
 
+    db.add(
+        ExecutionEvent(
+            job_id=job.id,
+            stage="fetching",
+            level="info",
+            message=f"Started scraping {start_url} (max_pages={max_pages}, proxy={proxy_mode})",
+            details={"start_url": start_url, "max_pages": max_pages, "proxy_mode": proxy_mode},
+            occurred_at=utcnow(),
+        )
+    )
+    db.commit()
+
     owns_client = http_client is None
-    client = http_client or httpx.Client(follow_redirects=False, timeout=15.0)
+    client = http_client or httpx.Client(
+        headers=DEFAULT_SCRAPER_HEADERS, follow_redirects=False, timeout=15.0
+    )
     had_page_error = False
 
     try:
@@ -412,22 +443,43 @@ def execute_collection_job(
             if rp is not None and not rp.can_fetch("*", canonical_page):
                 had_page_error = True
                 job.error_message = f"Blocked by robots.txt: {canonical_page}"
+                db.add(
+                    ExecutionEvent(
+                        job_id=job.id,
+                        stage="fetching",
+                        level="warning",
+                        message=job.error_message,
+                        details={"url": canonical_page},
+                        occurred_at=utcnow(),
+                    )
+                )
                 break
 
             visited.add(canonical_page)
             if job.pages_fetched > 0 and source.rate_limit_ms > 0:
                 time.sleep(source.rate_limit_ms / 1000.0)
 
-            response, _used_proxy = fetch_with_proxy_failover(
+            response, used_proxy = fetch_with_proxy_failover(
                 db,
                 canonical_page,
                 source.base_url,
                 allow_fixture=source.is_fixture,
                 http_client=http_client,
+                proxy_mode=proxy_mode,
             )
             if response.status_code >= 400:
                 had_page_error = True
                 job.error_message = f"HTTP {response.status_code} at {canonical_page}"
+                db.add(
+                    ExecutionEvent(
+                        job_id=job.id,
+                        stage="fetching",
+                        level="error",
+                        message=job.error_message,
+                        details={"url": canonical_page, "status": response.status_code},
+                        occurred_at=utcnow(),
+                    )
+                )
                 break
 
             if not _is_attempt_still_owner(db, job.id, attempt):
@@ -450,6 +502,8 @@ def execute_collection_job(
             evidence.storage_path = save_capture_bytes(job.id, evidence.id, content_bytes)
 
             items, next_url = parse_html_items(response.text, str(response.url), config)
+            page_accepted = 0
+            page_quarantined = 0
             for item in items:
                 if not item["valid"]:
                     db.add(
@@ -463,6 +517,7 @@ def execute_collection_job(
                         )
                     )
                     job.quarantined_count += 1
+                    page_quarantined += 1
                     continue
 
                 normalized = item["normalized"]
@@ -485,10 +540,31 @@ def execute_collection_job(
                     )
                 )
                 job.accepted_count += 1
+                page_accepted += 1
 
             job.pages_fetched += 1
             job.next_url = next_url
             job.lease_expires_at = utcnow() + timedelta(minutes=5)
+            db.add(
+                ExecutionEvent(
+                    job_id=job.id,
+                    stage="parsing",
+                    level="info",
+                    message=(
+                        f"Page {job.pages_fetched} captured ({len(content_bytes):,} bytes, "
+                        f"accepted={page_accepted}, quarantined={page_quarantined}, "
+                        f"route={used_proxy or 'direct'})"
+                    ),
+                    details={
+                        "url": str(response.url),
+                        "accepted": page_accepted,
+                        "quarantined": page_quarantined,
+                        "proxy": used_proxy or "direct",
+                        "sha256": content_hash[:16],
+                    },
+                    occurred_at=utcnow(),
+                )
+            )
             db.commit()
             current_url = next_url
 
@@ -504,6 +580,27 @@ def execute_collection_job(
             job.status = JobStatus.COMPLETED.value
         job.lease_expires_at = None
         job.updated_at = datetime.now(UTC)
+        event_level = (
+            "warning" if job.status in {JobStatus.PARTIAL.value, JobStatus.FAILED.value} else "info"
+        )
+        db.add(
+            ExecutionEvent(
+                job_id=job.id,
+                stage="completed",
+                level=event_level,
+                message=(
+                    f"Finished job ({job.status}): {job.accepted_count} accepted, "
+                    f"{job.quarantined_count} quarantined, {job.pages_fetched} pages"
+                ),
+                details={
+                    "status": job.status,
+                    "accepted": job.accepted_count,
+                    "quarantined": job.quarantined_count,
+                    "pages": job.pages_fetched,
+                },
+                occurred_at=utcnow(),
+            )
+        )
         db.commit()
     except Exception as exc:
         db.rollback()
