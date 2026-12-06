@@ -6,10 +6,12 @@ import {
   Download,
   Eye,
   FileCode2,
+  Globe,
   Play,
   RefreshCw,
   Search,
   Server,
+  Sparkles,
   X,
 } from "lucide-react";
 import { Badge, Button, Card, Input } from "./ui";
@@ -17,15 +19,18 @@ import {
   api,
   ApiError,
   type AcceptedRecordItem,
+  type AIInsightItem,
+  type AIStatusResponse,
   type CoreOverview,
   type EvidenceDetailItem,
   type JobItem,
   type PreviewResponse,
+  type ProxyItem,
   type QuarantinedRecordItem,
   type SourceItem,
 } from "../lib/api";
 
-type CoreTab = "sources" | "jobs" | "records" | "quarantine";
+type CoreTab = "sources" | "jobs" | "records" | "quarantine" | "ai" | "proxies";
 
 function jobStatusTone(status: string): "emerald" | "amber" | "rose" | "blue" | "neutral" {
   if (status === "completed") return "emerald";
@@ -47,6 +52,11 @@ export function CollectionCoreWorkspace({
   const [jobs, setJobs] = useState<JobItem[]>([]);
   const [records, setRecords] = useState<AcceptedRecordItem[]>([]);
   const [quarantine, setQuarantine] = useState<QuarantinedRecordItem[]>([]);
+  const [proxies, setProxies] = useState<ProxyItem[]>([]);
+  const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+  const [insights, setInsights] = useState<AIInsightItem[]>([]);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [checkingProxies, setCheckingProxies] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
@@ -56,16 +66,22 @@ export function CollectionCoreWorkspace({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [s, j, r, q] = await Promise.all([
+      const [s, j, r, q, p, st, ins] = await Promise.all([
         api.listSources(),
         api.listJobs(),
         api.listRecords(searchQuery.trim() || undefined),
         api.listQuarantine(),
+        api.listProxies(),
+        api.aiStatus(),
+        api.listAiInsights(),
       ]);
       setSources(s);
       setJobs(j);
       setRecords(r);
       setQuarantine(q);
+      setProxies(p);
+      setAiStatus(st);
+      setInsights(ins);
     } catch (err) {
       onError(err instanceof ApiError ? err.message : "Failed to load Collection Core data");
     }
@@ -141,6 +157,41 @@ export function CollectionCoreWorkspace({
     }
   };
 
+  const handleAnalyzeRecords = async () => {
+    onError(null);
+    setAnalyzing(true);
+    try {
+      await api.triggerAiAnalyze();
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "AI analysis failed");
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleCheckProxies = async () => {
+    onError(null);
+    setCheckingProxies(true);
+    try {
+      setProxies(await api.checkAllProxies());
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "Proxy health check failed");
+    } finally {
+      setCheckingProxies(false);
+    }
+  };
+
+  const handleToggleProxy = async (proxyId: string) => {
+    onError(null);
+    try {
+      await api.toggleProxy(proxyId);
+      await refreshAll();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : "Failed to toggle proxy");
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -208,6 +259,8 @@ export function CollectionCoreWorkspace({
             ["jobs", `Jobs (${jobs.length})`],
             ["records", `Accepted Records (${records.length})`],
             ["quarantine", `Quarantine (${quarantine.length})`],
+            ["ai", `AI Insights (${insights.length})`],
+            ["proxies", `Proxies (${proxies.length})`],
           ] as [CoreTab, string][]
         ).map(([key, label]) => (
           <button
@@ -525,6 +578,183 @@ export function CollectionCoreWorkspace({
               </Card>
             ))
           )}
+        </div>
+      )}
+
+      {tab === "ai" && (
+        <div className="space-y-4">
+          <Card className="flex flex-wrap items-center justify-between gap-4 p-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Sparkles className="h-4 w-4 text-[#D97706]" />
+                <span className="text-sm font-semibold text-[#09090B]">
+                  AI Analysis Pipeline (Track A → AI Insights)
+                </span>
+                <Badge tone={aiStatus?.configured ? "emerald" : "amber"}>
+                  {aiStatus?.configured
+                    ? `${aiStatus.provider} · ${aiStatus.model} (Configured)`
+                    : `${aiStatus?.provider ?? "gemini"} · Unconfigured`}
+                </Badge>
+              </div>
+              <p className="text-xs text-[#71717A]">
+                AI insights are strictly labeled and separated from Track B commercial quotes.
+              </p>
+            </div>
+            <Button size="sm" disabled={analyzing} onClick={() => void handleAnalyzeRecords()}>
+              <Sparkles className="h-3.5 w-3.5" />
+              {analyzing ? "Analyzing…" : "Analyze Accepted Records"}
+            </Button>
+          </Card>
+
+          {insights.length === 0 ? (
+            <Card className="p-8 text-center text-sm text-[#71717A]">
+              No AI insights yet. Run a collection job, then click Analyze Accepted Records.
+            </Card>
+          ) : (
+            <div className="grid gap-4 md:grid-cols-2">
+              {insights.map((ins) => (
+                <Card key={ins.id} className="space-y-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone="amber">AI Insight</Badge>
+                        <Badge
+                          tone={
+                            ins.status === "completed"
+                              ? "emerald"
+                              : ins.status === "unconfigured"
+                                ? "neutral"
+                                : "rose"
+                          }
+                        >
+                          {ins.status}
+                        </Badge>
+                        {ins.hk_relevance_score != null && (
+                          <Badge tone="blue" className="tabular-nums">
+                            HK Fit {ins.hk_relevance_score}/100
+                          </Badge>
+                        )}
+                      </div>
+                      <h3 className="mt-1.5 text-sm font-semibold text-[#09090B]">
+                        {ins.record_title}
+                      </h3>
+                      <p className="text-xs text-[#71717A]">
+                        {ins.record_creator ?? "—"} · {ins.language ?? "—"}
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="shrink-0"
+                      onClick={() => void handleInspectEvidence(ins.raw_evidence_id)}
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" />
+                      Source
+                    </Button>
+                  </div>
+
+                  {ins.summary ? (
+                    <div className="space-y-2 text-xs text-[#52525B]">
+                      <p>{ins.summary}</p>
+                      {ins.brand_fit_notes && (
+                        <p className="rounded-lg bg-[#FAFAFA] p-2 border border-[#F4F4F5]">
+                          <strong className="text-[#09090B]">Brand Fit:</strong>{" "}
+                          {ins.brand_fit_notes}
+                        </p>
+                      )}
+                      {ins.topics.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {ins.topics.map((t, i) => (
+                            <Badge key={i} tone="neutral">
+                              {t}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="rounded-lg bg-amber-50/60 p-2.5 text-xs text-[#92400E]">
+                      {ins.error_message || "No AI summary generated."}
+                    </p>
+                  )}
+                </Card>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === "proxies" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#09090B]">
+                Authorised Proxy Pool & Failover (FR08)
+              </h2>
+              <p className="text-xs text-[#71717A]">
+                Workers route through the fastest healthy approved proxy and automatically fail over if a node drops.
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={checkingProxies}
+              onClick={() => void handleCheckProxies()}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              {checkingProxies ? "Checking…" : "Check All Health"}
+            </Button>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            {proxies.map((p) => (
+              <Card key={p.id} className="space-y-3 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold text-[#09090B]">{p.name}</h3>
+                      <Badge
+                        tone={
+                          p.health_status === "healthy"
+                            ? "emerald"
+                            : p.health_status === "unhealthy"
+                              ? "rose"
+                              : "neutral"
+                        }
+                      >
+                        {p.health_status}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 font-mono text-xs text-[#71717A]">{p.proxy_url}</p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleToggleProxy(p.id)}
+                  >
+                    {p.is_enabled ? "Disable" : "Enable"}
+                  </Button>
+                </div>
+
+                <div className="flex items-center justify-between border-t border-[#F4F4F5] pt-2.5 text-xs">
+                  <span className="text-[#71717A]">
+                    Latency:{" "}
+                    <strong className="font-mono tabular-nums text-[#09090B]">
+                      {p.last_latency_ms != null ? `${p.last_latency_ms} ms` : "—"}
+                    </strong>
+                  </span>
+                  <span className="text-[#71717A]">
+                    {p.is_enabled ? "Enabled" : "Disabled"}
+                  </span>
+                </div>
+                {p.last_error && (
+                  <p className="rounded bg-rose-50 px-2.5 py-1.5 font-mono text-[11px] text-[#E11D48]">
+                    {p.last_error}
+                  </p>
+                )}
+              </Card>
+            ))}
+          </div>
         </div>
       )}
 

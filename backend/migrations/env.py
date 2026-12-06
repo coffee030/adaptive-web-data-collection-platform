@@ -7,10 +7,12 @@ from app.config import settings
 from app.db import Base
 from app.models import (  # noqa: F401
     AcceptedRecord,
+    AIInsight,
     CollectionJob,
     Company,
     CompanyCampaign,
     ProfileVersion,
+    ProxyEndpoint,
     QuarantinedRecord,
     RawEvidence,
     SessionToken,

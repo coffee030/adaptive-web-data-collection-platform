@@ -145,6 +145,46 @@ export interface EvidenceDetailItem {
   raw_html_preview: string;
 }
 
+export interface ProxyItem {
+  id: string;
+  name: string;
+  proxy_url: string;
+  is_enabled: boolean;
+  health_status: string;
+  last_latency_ms: number | null;
+  last_error: string | null;
+  last_checked_at: string | null;
+}
+
+export interface AIStatusResponse {
+  provider: string;
+  model: string;
+  configured: boolean;
+}
+
+export interface AIInsightItem {
+  id: string;
+  accepted_record_id: string;
+  job_id: string;
+  raw_evidence_id: string;
+  config_hash: string;
+  record_title: string;
+  record_creator: string | null;
+  record_url: string;
+  provider: string;
+  model: string;
+  status: string;
+  topics: string[];
+  language: string | null;
+  hk_relevance_score: number | null;
+  creator_style: string | null;
+  summary: string | null;
+  brand_fit_notes: string | null;
+  risk_flags: string[];
+  error_message: string | null;
+  analyzed_at: string;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -211,4 +251,15 @@ export const api = {
   listQuarantine: () => request<QuarantinedRecordItem[]>("/api/core/quarantine"),
   getEvidence: (evidenceId: string) =>
     request<EvidenceDetailItem>(`/api/core/evidence/${evidenceId}`),
+  listProxies: () => request<ProxyItem[]>("/api/core/proxies"),
+  checkAllProxies: () => request<ProxyItem[]>("/api/core/proxies/check-all", { method: "POST" }),
+  toggleProxy: (proxyId: string) =>
+    request<ProxyItem>(`/api/core/proxies/${proxyId}/toggle`, { method: "POST" }),
+  aiStatus: () => request<AIStatusResponse>("/api/core/ai/status"),
+  triggerAiAnalyze: (job_id?: string) =>
+    request<{ total: number; completed: number; unconfigured: number; failed: number }>(
+      "/api/core/ai/analyze",
+      { method: "POST", body: JSON.stringify({ job_id: job_id ?? null }) }
+    ),
+  listAiInsights: () => request<AIInsightItem[]>("/api/core/ai/insights"),
 };

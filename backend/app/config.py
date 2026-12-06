@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     session_cookie_name: str = "platform_session"
     seed_demo_data: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
+    llm_provider: str = "gemini"
+    llm_api_key: str = ""
+    llm_model: str = "gemini-2.5-flash"
+    llm_base_url: str = "https://api.openai.com/v1"
 
 
 settings = Settings()

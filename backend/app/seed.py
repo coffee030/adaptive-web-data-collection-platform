@@ -4,7 +4,15 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.scraper import compute_config_hash
 from app.db import SessionLocal
-from app.models import Company, CompanyCampaign, ProfileVersion, Source, User, UserRole
+from app.models import (
+    Company,
+    CompanyCampaign,
+    ProfileVersion,
+    ProxyEndpoint,
+    Source,
+    User,
+    UserRole,
+)
 from app.security import hash_password
 
 DEMO_COMPANIES = [
@@ -119,6 +127,13 @@ def seed_demo_data(db: Session) -> None:
                 is_active=True,
             )
         )
+
+    for proxy_name, proxy_url in [
+        ("Proxy A (Primary)", "http://proxy_a:8888"),
+        ("Proxy B (Failover)", "http://proxy_b:8888"),
+    ]:
+        if db.scalar(select(ProxyEndpoint).where(ProxyEndpoint.name == proxy_name)) is None:
+            db.add(ProxyEndpoint(name=proxy_name, proxy_url=proxy_url, is_enabled=True))
 
     db.commit()
 

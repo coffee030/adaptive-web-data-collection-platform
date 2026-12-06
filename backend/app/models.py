@@ -253,3 +253,45 @@ class QuarantinedRecord(Base):
     raw_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     problems: Mapped[list[dict[str, str]]] = mapped_column(JSON, nullable=False)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ProxyEndpoint(Base):
+    __tablename__ = "proxy_endpoints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    proxy_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    health_status: Mapped[str] = mapped_column(String(16), default="unknown", nullable=False)
+    last_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AIInsight(Base):
+    __tablename__ = "ai_insights"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    accepted_record_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("accepted_records.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    raw_evidence_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    topics: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    language: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    hk_relevance_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    creator_style: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    brand_fit_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    risk_flags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analyzed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

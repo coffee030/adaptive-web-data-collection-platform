@@ -398,6 +398,8 @@ def execute_collection_job(
     had_page_error = False
 
     try:
+        from app.core.proxies import fetch_with_proxy_failover
+
         rp = load_robots_parser(client, source.base_url, allow_fixture=source.is_fixture)
 
         while current_url and job.pages_fetched < max_pages:
@@ -416,8 +418,12 @@ def execute_collection_job(
             if job.pages_fetched > 0 and source.rate_limit_ms > 0:
                 time.sleep(source.rate_limit_ms / 1000.0)
 
-            response = fetch_with_validated_redirects(
-                client, canonical_page, source.base_url, allow_fixture=source.is_fixture
+            response, _used_proxy = fetch_with_proxy_failover(
+                db,
+                canonical_page,
+                source.base_url,
+                allow_fixture=source.is_fixture,
+                http_client=http_client,
             )
             if response.status_code >= 400:
                 had_page_error = True

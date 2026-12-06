@@ -36,6 +36,28 @@ services:
       timeout: 3s
       retries: 10
 
+  proxy_a:
+    build:
+      context: ./proxy_node
+    environment:
+      PROXY_NODE_NAME: proxy-a
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8888/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  proxy_b:
+    build:
+      context: ./proxy_node
+    environment:
+      PROXY_NODE_NAME: proxy-b
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8888/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build:
       context: ./backend
