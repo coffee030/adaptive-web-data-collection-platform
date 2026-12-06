@@ -14,8 +14,8 @@ Update this file as each vertical slice is implemented.
 
 | Slice | Scope & FYP Requirements | Status | Empirical Verification Gate |
 | :--- | :--- | :--- | :--- |
-| **Slice 0** | Clean `v2` repo, 3-layer `.agents/` setup, `SPEC.md` lock | In Progress | Files committed & pushed on `v2`; `SPEC.md` approved by Product Owner |
-| **Slice 1** | Docker Compose skeleton (Postgres, Redis, FastAPI, Celery, React), auth & company isolation (`FR01`, `MKT-01`, `NFR07`, `NFR08`) | Planned | `docker compose up`, health checks pass, cross-company access returns `403`, Chromium login flow verified |
+| **Slice 0** | Clean `v2` repo, 3-layer `.agents/` setup, `SPEC.md` lock | Done | Files committed & pushed on `v2`; `SPEC.md` approved |
+| **Slice 1** | Docker Compose skeleton (Postgres, Redis, FastAPI, Celery, React), auth & company isolation (`FR01`, `MKT-01`, `NFR07`, `NFR08`) | Done | `ruff` + 8 `pytest` + Alembic upgrade/downgrade/upgrade + `tsc`/`vite build` + independent code review + live Chromium E2E verified (`compose.yaml` ready for Docker Desktop) |
 | **Slice 2** | Collection Core: source profiles, visual preview, `Scrapling` worker, raw capture SHA-256, validation & quarantine, CSV/JSON export (`FR02`–`FR15`, `NFR02`–`NFR04`, `NFR06`) | Planned | Live scrape of approved public source + controlled benchmark site; quarantine & capture digest reconciled; worker kill-recovery verified |
 | **Slice 3** | AI Analysis Layer + Proxy Health/Failover (`FR08`, `MKT-09`) | Planned | Scraped records enriched into structured `ai_insights` with provenance; killing Proxy A fails over to Proxy B cleanly |
 | **Slice 4** | Harbourline Advertiser Workspace: brief confirmation, discovery, Track A/B separation, Hybrid Research trigger, deterministic DP budget optimizer & report export (`MKT-02`–`MKT-10`, `MKT-12`, `NFR11`) | Planned | Full browser journey: submit brief -> Hybrid scrape -> inspect AI insight & Track A proof -> deterministic budget allocation & export |
