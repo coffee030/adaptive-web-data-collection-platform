@@ -103,13 +103,14 @@ def dispatch_due_scheduled_jobs(db, *, enqueue_async: bool = True) -> int:
         if source is None or source.approval_status != "approved":
             continue
         if source.name == LIVE_DISCOVERY_SOURCE_NAME:
+            yt_cap = max(5, min(int(sched.max_items or 30), 80))
             job, _ = run_live_keyword_scrape(
                 db,
-                keyword=sched.name or "香港熱門",
+                keyword=(sched.keyword_override or sched.name or "香港熱門").strip(),
                 sector="General",
                 language="Cantonese",
-                max_youtube_items=15,
-                max_rss_items=6,
+                max_youtube_items=yt_cap,
+                max_rss_items=8,
             )
             sched.last_run_at = now
             sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)

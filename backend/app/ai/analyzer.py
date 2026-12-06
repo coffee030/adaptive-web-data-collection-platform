@@ -96,17 +96,42 @@ def _extract_json_text(raw: str) -> str:
     return cleaned
 
 
-def _build_system_prompt(domain_prompt: str | None) -> str:
-    if not domain_prompt or not domain_prompt.strip():
-        return SYSTEM_PROMPT
-    return (
-        f"Domain Analysis Instructions: {domain_prompt.strip()}\n\n"
-        "Return ONLY valid JSON with keys: "
-        "topics (list of 1-4 concise tags), language (string), "
-        "hk_relevance_score (integer 0-100), creator_style (short domain classification phrase), "
-        "summary (1-2 concise sentences), brand_fit_notes (1 sentence actionable takeaway), "
-        "risk_flags (list of strings, empty if none). Do not fabricate prices or quotes."
+def _build_system_prompt(
+    domain_prompt: str | None,
+    brief_context: dict[str, Any] | None = None,
+) -> str:
+    base = SYSTEM_PROMPT
+    if domain_prompt and domain_prompt.strip():
+        base = (
+            f"Domain Analysis Instructions: {domain_prompt.strip()}\n\n"
+            "Return ONLY valid JSON with keys: "
+            "topics (list of 1-4 concise tags), language (string), "
+            "hk_relevance_score (integer 0-100), creator_style (short phrase), "
+            "summary (1-2 concise sentences), brand_fit_notes (1 sentence actionable takeaway), "
+            "risk_flags (list of strings, empty if none). Do not fabricate prices or quotes."
+        )
+    if not brief_context:
+        return base
+    lang = str(brief_context.get("language") or "Cantonese")
+    lang_hint = (
+        "Write summary and brand_fit_notes in crisp English."
+        if lang.lower().startswith("en")
+        else "Write summary and brand_fit_notes in natural Traditional Chinese (繁體中文)."
     )
+    parts = [
+        f"Campaign Goal: {brief_context.get('goal') or 'conversions'}",
+        f"Product Price (AOV): HK${brief_context.get('product_price_hkd')}"
+        if brief_context.get("product_price_hkd")
+        else "",
+        f"Target Audience: {brief_context.get('target_audience')}"
+        if brief_context.get("target_audience")
+        else "",
+        f"Preferred Format: {brief_context.get('content_format')}"
+        if brief_context.get("content_format")
+        else "",
+    ]
+    ctx_line = "; ".join(p for p in parts if p)
+    return f"{base}\nAdvertiser Brief Context: {ctx_line}\n{lang_hint}"
 
 
 def _call_gemini_chat(
@@ -559,6 +584,7 @@ def analyze_top_cohort(
     limit: int = 4,
     total_budget_seconds: float = 10.0,
     per_request_timeout: float = 6.5,
+    brief_context: dict[str, Any] | None = None,
     http_client: httpx.Client | None = None,
 ) -> dict[str, int]:
     cfg = resolve_llm_config()
@@ -586,7 +612,9 @@ def analyze_top_cohort(
     work_items: list[tuple[AcceptedRecord, list[dict[str, str]]]] = []
     for rec in cohort:
         src = sources_by_id.get(rec.source_id)
-        sys_prompt = _build_system_prompt(src.domain_prompt if src else None)
+        sys_prompt = _build_system_prompt(
+            src.domain_prompt if src else None, brief_context=brief_context
+        )
         prompt_input = json.dumps({"url": rec.url, "payload": rec.payload}, ensure_ascii=False)
         work_items.append(
             (

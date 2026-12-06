@@ -1,3 +1,4 @@
+import concurrent.futures
 import hashlib
 import json
 import re
@@ -5,7 +6,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, unquote
 
 import httpx
 from scrapling.parser import Selector
@@ -102,10 +103,38 @@ def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
 
 
 SOCIAL_URL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("instagram", re.compile(r"https?://(?:www\.)?instagram\.com/[A-Za-z0-9_.]+/?", re.IGNORECASE)),
-    ("threads", re.compile(r"https?://(?:www\.)?threads\.net/@?[A-Za-z0-9_.]+/?", re.IGNORECASE)),
-    ("x", re.compile(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/?", re.IGNORECASE)),
+    (
+        "instagram",
+        re.compile(r"https?://(?:www\.)?instagram\.com/([A-Za-z0-9_.]+)/?", re.IGNORECASE),
+    ),
+    (
+        "threads",
+        re.compile(r"https?://(?:www\.)?threads\.net/@?([A-Za-z0-9_.]+)/?", re.IGNORECASE),
+    ),
+    (
+        "x",
+        re.compile(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/?", re.IGNORECASE),
+    ),
 ]
+
+_IGNORED_SOCIAL_HANDLES = {
+    "p",
+    "reel",
+    "reels",
+    "stories",
+    "explore",
+    "accounts",
+    "about",
+    "legal",
+    "privacy",
+    "intent",
+    "share",
+    "home",
+    "search",
+    "i",
+    "hashtag",
+    "youtube",
+}
 
 
 def extract_social_links(text: str, channel_url: str | None = None) -> dict[str, str]:
@@ -114,11 +143,160 @@ def extract_social_links(text: str, channel_url: str | None = None) -> dict[str,
         links["youtube"] = channel_url
     if not text:
         return links
+    decoded = unquote(text)
     for platform_key, pattern in SOCIAL_URL_PATTERNS:
-        m = pattern.search(text)
-        if m:
+        for m in pattern.finditer(decoded):
+            handle = m.group(1).strip("._/")
+            if not handle or handle.lower() in _IGNORED_SOCIAL_HANDLES:
+                continue
             links[platform_key] = m.group(0).rstrip(".,);")
+            break
     return links
+
+
+def _fetch_channel_social_links(
+    channel_url: str, *, proxy_url: str | None = None, timeout: float = 3.5
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "headers": YOUTUBE_HEADERS,
+        "follow_redirects": True,
+        "timeout": timeout,
+    }
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    try:
+        with httpx.Client(**kwargs) as client:
+            resp = client.get(channel_url)
+            if resp.status_code != 200:
+                return {"links": {}, "status": "unavailable"}
+            links = extract_social_links(resp.text, channel_url)
+            return {
+                "links": {k: v for k, v in links.items() if k != "youtube"},
+                "status": "channel_linked" if len(links) > 1 else "youtube_only",
+            }
+    except Exception:
+        return {"links": {}, "status": "timeout"}
+
+
+def _fetch_public_social_og(
+    url: str, *, proxy_url: str | None = None, timeout: float = 2.5
+) -> dict[str, str]:
+    kwargs: dict[str, Any] = {
+        "headers": YOUTUBE_HEADERS,
+        "follow_redirects": True,
+        "timeout": timeout,
+    }
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    try:
+        with httpx.Client(**kwargs) as client:
+            resp = client.get(url)
+            final_url = str(resp.url).lower()
+            if resp.status_code in (401, 403) or any(
+                marker in final_url for marker in ("/accounts/login", "/login", "/i/flow/login")
+            ):
+                return {"status": "login_walled"}
+            if resp.status_code != 200:
+                return {"status": f"http_{resp.status_code}"}
+            sel = Selector(resp.text)
+            og_title = ""
+            og_desc = ""
+            for meta in sel.css("meta"):
+                prop = (meta.attrib.get("property") or meta.attrib.get("name") or "").lower()
+                content = (meta.attrib.get("content") or "").strip()
+                if prop == "og:title" and content:
+                    og_title = content[:160]
+                elif prop in ("og:description", "description") and content:
+                    og_desc = content[:260]
+            if not og_title and not og_desc:
+                if "login" in resp.text[:4000].lower():
+                    return {"status": "login_walled"}
+                return {"status": "channel_linked"}
+            return {"status": "public_metadata", "title": og_title, "snippet": og_desc}
+    except Exception:
+        return {"status": "channel_linked"}
+
+
+def enrich_public_social_links(
+    records: list[AcceptedRecord],
+    *,
+    proxy_url: str | None = None,
+    timeout_s: float = 5.5,
+) -> dict[str, int]:
+    """Enrich top YouTube creator records with real public IG/Threads/X links & OG snippets."""
+    channels: dict[str, list[AcceptedRecord]] = {}
+    for rec in records:
+        if rec.payload.get("platform") == "HK Web / Editorial":
+            continue
+        ch = rec.payload.get("channel_url")
+        if isinstance(ch, str) and ch.startswith(("http://", "https://")):
+            channels.setdefault(ch, []).append(rec)
+
+    top_channels = list(channels.keys())[:8]
+    if not top_channels:
+        return {"channels_checked": 0, "links_found": 0, "public_og": 0}
+
+    links_found = 0
+    public_og = 0
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(top_channels)))
+    try:
+        fut_to_ch = {
+            executor.submit(_fetch_channel_social_links, ch, proxy_url=proxy_url): ch
+            for ch in top_channels
+        }
+        done, _ = concurrent.futures.wait(fut_to_ch.keys(), timeout=max(1.5, timeout_s * 0.65))
+        discovered_profiles: list[tuple[str, str, str]] = []
+        for fut in done:
+            ch = fut_to_ch[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                continue
+            found_links: dict[str, str] = res.get("links") or {}
+            if not found_links:
+                continue
+            links_found += len(found_links)
+            for rec in channels.get(ch, []):
+                payload = dict(rec.payload)
+                existing = dict(payload.get("social_links") or {})
+                existing.update(found_links)
+                payload["social_links"] = existing
+                payload["social_enrichment_status"] = res.get("status", "channel_linked")
+                rec.payload = payload
+            for plat, url in found_links.items():
+                if len(discovered_profiles) < 4:
+                    discovered_profiles.append((ch, plat, url))
+
+        if discovered_profiles:
+            og_futs = {
+                executor.submit(_fetch_public_social_og, url, proxy_url=proxy_url): (ch, plat, url)
+                for ch, plat, url in discovered_profiles
+            }
+            done_og, _ = concurrent.futures.wait(og_futs.keys(), timeout=2.5)
+            for fut in done_og:
+                ch, plat, url = og_futs[fut]
+                try:
+                    og = fut.result()
+                except Exception:
+                    continue
+                if og.get("status") == "public_metadata":
+                    public_og += 1
+                for rec in channels.get(ch, []):
+                    payload = dict(rec.payload)
+                    profiles = dict(payload.get("social_profiles") or {})
+                    profiles[plat] = {"url": url, **og}
+                    payload["social_profiles"] = profiles
+                    if og.get("status") in ("public_metadata", "login_walled"):
+                        payload["social_enrichment_status"] = og["status"]
+                    rec.payload = payload
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    return {
+        "channels_checked": len(top_channels),
+        "links_found": links_found,
+        "public_og": public_og,
+    }
 
 
 def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, Any]]:
@@ -284,6 +462,8 @@ def run_live_keyword_scrape(
     language: str = "Cantonese",
     max_youtube_items: int = 50,
     max_rss_items: int = 15,
+    platforms: list[str] | None = None,
+    enrich_social: bool = True,
     proxy_url: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> tuple[CollectionJob, list[AcceptedRecord]]:
@@ -505,6 +685,88 @@ def run_live_keyword_scrape(
                 "fetching",
                 f"HK editorial RSS fetch skipped/failed: {exc}",
                 level="warning",
+            )
+
+        # 3. Optional bounded public social discovery (YouTube About + IG/Threads/X index)
+        if http_client is None and enrich_social and accepted_rows:
+            social_stats = enrich_public_social_links(
+                accepted_rows,
+                proxy_url=proxy_url,
+                timeout_s=5.0,
+            )
+            requested_social = [p for p in (platforms or []) if p in {"Instagram", "Threads", "X"}]
+            if requested_social:
+                site_clauses = " OR ".join(
+                    "site:instagram.com"
+                    if p == "Instagram"
+                    else ("site:threads.net" if p == "Threads" else "site:x.com")
+                    for p in requested_social
+                )
+                social_q = f"({site_clauses}) {search_query}"
+                social_rss = (
+                    f"https://news.google.com/rss/search?q={quote_plus(social_q)}"
+                    "&hl=zh-HK&gl=HK&ceid=HK:zh-Hant"
+                )
+                try:
+                    sr = client.get(social_rss, timeout=5.0)
+                    if sr.status_code == 200:
+                        s_items = parse_hk_rss_xml(sr.text, limit=6)
+                        if s_items:
+                            s_bytes = sr.content
+                            ev3 = RawEvidence(
+                                job_id=job.id,
+                                url=str(sr.url),
+                                http_status=sr.status_code,
+                                content_hash=hashlib.sha256(s_bytes).hexdigest(),
+                                storage_path="",
+                                byte_size=len(s_bytes),
+                                captured_at=utcnow(),
+                            )
+                            db.add(ev3)
+                            db.flush()
+                            ev3.storage_path = save_capture_bytes(job.id, ev3.id, s_bytes)
+                            job.pages_fetched += 1
+                            for s_it in s_items:
+                                link_u = s_it["url"].lower()
+                                plat = "HK Web / Editorial"
+                                if "instagram.com" in link_u:
+                                    plat = "Instagram"
+                                elif "threads.net" in link_u:
+                                    plat = "Threads"
+                                elif "x.com" in link_u or "twitter.com" in link_u:
+                                    plat = "X"
+                                s_it["platform"] = plat
+                                s_it["query_keyword"] = keyword.strip()
+                                s_it["sector"] = sector
+                                s_it["social_links"] = extract_social_links(s_it["url"])
+                                dedup_key = hashlib.sha256(s_it["url"].encode("utf-8")).hexdigest()
+                                if dedup_key in seen_keys:
+                                    continue
+                                seen_keys.add(dedup_key)
+                                rec = AcceptedRecord(
+                                    job_id=job.id,
+                                    raw_evidence_id=ev3.id,
+                                    source_id=source.id,
+                                    config_hash=job.config_hash,
+                                    deduplication_key=dedup_key,
+                                    url=s_it["url"],
+                                    payload=s_it,
+                                    captured_at=utcnow(),
+                                )
+                                db.add(rec)
+                                accepted_rows.append(rec)
+                                job.accepted_count += 1
+                except Exception:
+                    pass
+            db.commit()
+            log_event(
+                db,
+                job.id,
+                "parsing",
+                f"Social link enrichment checked {social_stats['channels_checked']} channels "
+                f"({social_stats['links_found']} IG/Threads/X links found, "
+                f"{social_stats['public_og']} public OG metadata)",
+                details=social_stats,
             )
 
         job.status = (

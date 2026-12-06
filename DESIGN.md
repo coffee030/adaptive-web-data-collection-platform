@@ -1,21 +1,25 @@
 # DESIGN.md
 
-## Visual Direction (`v2.2`)
-Two distinct, purpose-built visual modes unified by crisp typography, `tabular-nums`, and tactile `framer-motion` micro-interactions:
-1. **Harbourline (Advertiser Workspace — Clean Modern SaaS):** Inspired by Linear, Stripe, and Vercel. Bright light canvas (`#F8FAFC` / `#FAFAFA`), crisp white cards (`#FFFFFF`) with `1px solid #E4E4E7` hairlines, subtle elevation, fixed left sidebar (`240px`), cobalt/indigo accents (`#2563EB`), interactive `recharts` visualizations, and smooth `framer-motion` slide-over drawers. **Zero machine jargon** on primary advertiser views.
-2. **Collection Core (Operator Workspace — Dark-Accented Telemetry Console):** High-contrast operational aesthetic with deep slate/zinc telemetry panels (`#0B1120` / `#0F172A`), animated 5-stage pipeline flow with emerald/cyan live pulses, dark monospace live event terminal, and `recharts` operational metrics (Throughput, Quarantine Donut, NFR01 Scaling Benchmark).
+## Visual Direction (`v4.0`)
+Two distinct, purpose-built visual workspaces inspired by Refero studio aesthetics, unified by `Instrument Serif`, `Inter`, `JetBrains Mono`, `tabular-nums`, and tactile `framer-motion` micro-interactions:
 
-## Color System
-- **Harbourline Light Canvas:** `#F8FAFC` background, `#FFFFFF` surface, `#E2E8F0` hairline border, `#0F172A` primary text, `#64748B` muted text, `#2563EB` primary accent, `#059669` positive ROI/break-even, `#D97706` estimate/caution, `#E11D48` risk/over-budget.
-- **Collection Core Telemetry Panels:** `#0B1120` panel canvas, `#111827` surface, `#1E293B` border, `#F8FAFC` text, `#10B981` healthy/accepted, `#38BDF8` active pipeline stage, `#F59E0B` quarantined/warning, `#F43F5E` error/offline.
+1. **Harbourline (Editorial Studio + Bento Craft):**
+   - Warm alabaster paper canvas (`#FAF9F5`) with translucent top floating pill navigation (no standard left SaaS sidebar).
+   - Display serif headings (`Instrument Serif`, `.font-editorial`) paired with asymmetric crisp white Bento cards (`#FFFFFF`, `border-radius: 24px`, `1px solid #E7E5E0`, subtle warm drop shadows).
+   - **Money-First Creator Gallery:** Spots **Est. Spend vs Est. Revenue / Net Profit (HK$)** directly on each creator card, alongside verified cross-platform links (`YouTube`, `Instagram`, `Threads`, `X`), tier badges (`Nano`/`Micro`/`Mid`/`Macro`), and AI fit score.
+   - **Zero Unsolicited Clutter:** No uppercase eyebrow prefixes, no defensive prose boxes; provenance details live unobtrusively behind a subtle toggle pill.
 
-## Typography & Data Display
-- **UI Sans:** `Inter`, system-ui, sans-serif (`tracking-tight` on headings, clear 12px/14px/16px/24px scale).
-- **Monospace:** `JetBrains Mono`, ui-monospace (Collection Core terminal logs, SHA-256 digests, CSS selectors, MCP tool signatures).
-- **Numbers:** Always apply `tabular-nums` (`font-variant-numeric: tabular-nums`) for HK$ budgets, views, CTR/CVR, ROAS, payback days, and latency.
+2. **Collection Core (Apple Light Ceramic Bento Craft):**
+   - Smooth `#F5F5F7` Apple ceramic canvas with frosted glass Bento tiles (`rounded-[28px]`, `backdrop-blur-xl`, subtle borders) and high-contrast `#111113` obsidian primary pills.
+   - **Hero Active Scrape Launcher (`lg:col-span-7`):** Keyword discovery + custom public URL CSS scraper with custom extra fields, depth, proxy routing, and auto-AI enrichment.
+   - **Operational Bento Stack (`lg:col-span-5`):** Tactile segmented Worker Concurrency control (`1x–8x` with inline spinners), Proxy Pool + 1-click A→B failover simulator, AI batch queue, and enriched **Recurring Crawl Schedules** (`Inspect Last Job` direct jump).
+   - **Zero Fixtures in Primary UI:** Fixture sources and benchmark jobs are hidden by default (`include_fixtures=false`).
 
-## Interaction & Animation Standards (`.agents/skills/emil-design-eng/SKILL.md`)
-- Use `framer-motion` for snappy, physics-grounded transitions (`180–240ms`, `ease-out`): card selection states, animated budget utilization progress bar, KOL Deep-Dive Slide-Over Drawer, and tab/panel transitions.
-- Use `recharts` (`ResponsiveContainer`, custom clean tooltips) for the 30-day Cumulative Payback Curve, Predicted vs Actual ROI comparison, Pipeline Throughput, Quarantine Donut, and NFR01 Worker Scaling charts.
-- **Advertiser-Friendly Badges:** Display `Verified Quote` vs `Market Estimate` cleanly without exposing internal `Track A/B` jargon to advertisers; preserve full provenance inside a subtle `Audit Details` popover.
-- **Explicit Missing Data:** Always render unavailable numbers as `—` (never fake `0`).
+## Bilingual i18n & AI Agent Identity
+- **English Default + Traditional Chinese (`繁中`) Toggle:** Persisted via `LocaleProvider` (`localStorage["platform_locale"]`), accessible directly from the top bar and Sign-In screen.
+- **Scoped AI Agent:** Consistently named `AI Agent` across header, command palette (`⌘K`/`Ctrl+K`), and slide-over agent drawer, displaying live MCP tool-call cards without raw DB access.
+
+## Motion & Toast Feedback (`.agents/skills/emil-design-eng/SKILL.md`)
+- Floating bottom-right `framer-motion` toast notifications (`ToastProvider`) confirm every async mutation (worker scaling, prompt save, proxy failover, schedule creation/trigger, shortlist edits, plan saves).
+- All async controls show inline `Loader2` spinners and subtle tactile press scaling (`active:scale-[0.98]`).
+- Missing metrics render strictly as `—` (never fabricated `0`).

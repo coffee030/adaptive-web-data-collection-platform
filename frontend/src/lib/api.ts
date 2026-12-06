@@ -432,6 +432,12 @@ export interface KolRecommendationItem {
   platform: string;
   channel_url?: string | null;
   social_links?: Record<string, string>;
+  social_profiles?: Record<
+    string,
+    { url?: string; status?: string; title?: string; snippet?: string }
+  >;
+  social_enrichment_status?: string;
+  creator_tier?: "nano" | "micro" | "mid" | "macro" | string;
   sample_title: string;
   sample_url: string;
   published_at: string | null;
@@ -472,6 +478,17 @@ export interface DecisionReport {
     language: string;
     budget_hkd: number;
     platforms?: string[];
+    product_price_hkd?: number | null;
+    target_audience?: string | null;
+    content_format?: string | null;
+    creator_tier?: string | null;
+  };
+  brief_context?: {
+    goal: string;
+    product_price_hkd: number;
+    target_audience: string;
+    content_format: string;
+    creator_tier: string;
   };
   assumptions?: {
     aov_hkd: number;
@@ -669,10 +686,14 @@ export interface ScheduledJobItem {
   source_name: string;
   interval_minutes: number;
   cron_expr: string | null;
+  keyword_override?: string | null;
+  proxy_mode?: string;
+  max_items?: number;
   is_enabled: boolean;
   last_run_at: string | null;
   next_run_at: string | null;
   last_job_id: string | null;
+  last_job_status?: string | null;
   created_at: string;
 }
 
@@ -761,7 +782,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  listSources: () => request<SourceItem[]>("/api/core/sources"),
+  listSources: (includeFixtures = false) =>
+    request<SourceItem[]>(`/api/core/sources?include_fixtures=${includeFixtures}`),
   runPreview: (source_id: string, configuration: ProfileConfig) =>
     request<PreviewResponse>("/api/core/preview", {
       method: "POST",
@@ -892,9 +914,13 @@ export const api = {
     sector: string;
     keyword: string;
     budget_hkd: number;
-    goal: "awareness" | "conversions" | "store_visits";
+    goal: string;
     language: "Cantonese" | "English";
     platforms?: string[];
+    product_price_hkd?: number;
+    target_audience?: string;
+    content_format?: string;
+    creator_tier?: string;
     force_refresh?: boolean;
   }) =>
     request<AnalyzeCampaignResponse>("/api/harbourline/analyze", {
@@ -993,12 +1019,16 @@ export const api = {
     }),
   proxyFailoverDemo: () =>
     request<ProxyFailoverDemoResponse>("/api/core/proxies/failover-demo", { method: "POST" }),
-  listSchedules: () => request<ScheduledJobItem[]>("/api/core/schedules"),
+  listSchedules: (includeFixtures = false) =>
+    request<ScheduledJobItem[]>(`/api/core/schedules?include_fixtures=${includeFixtures}`),
   createSchedule: (payload: {
     name: string;
     source_id: string;
     interval_minutes: number;
     cron_expr?: string;
+    keyword_override?: string;
+    proxy_mode?: string;
+    max_items?: number;
   }) =>
     request<ScheduledJobItem>("/api/core/schedules", {
       method: "POST",

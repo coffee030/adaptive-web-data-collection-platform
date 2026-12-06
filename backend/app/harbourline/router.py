@@ -131,9 +131,15 @@ class AnalyzeCampaignRequest(BaseModel):
     ] = "Dining"
     keyword: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     budget_hkd: int = Field(default=20000, ge=3000, le=10_000_000)
-    goal: str = Field(default="conversions", pattern="^(awareness|conversions|store_visits)$")
+    goal: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)
+    ] = "conversions"
     language: str = Field(default="Cantonese", pattern="^(Cantonese|English)$")
     platforms: list[str] = Field(default_factory=lambda: ["YouTube", "Instagram", "HK Media"])
+    product_price_hkd: int | None = Field(default=None, ge=1, le=500_000)
+    target_audience: str | None = Field(default=None, max_length=120)
+    content_format: str | None = Field(default=None, max_length=64)
+    creator_tier: str | None = Field(default=None, max_length=32)
     force_refresh: bool = False
 
 
@@ -591,6 +597,10 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     and c.get("budget_hkd") == payload.budget_hkd
                     and c.get("goal") == payload.goal
                     and c.get("language") == payload.language
+                    and c.get("product_price_hkd") == payload.product_price_hkd
+                    and c.get("target_audience") == payload.target_audience
+                    and c.get("content_format") == payload.content_format
+                    and c.get("creator_tier") == payload.creator_tier
                     and sorted(c.get("platforms", [])) == sorted(payload.platforms)
                 ):
                     return {
@@ -605,8 +615,17 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             keyword=payload.keyword,
             sector=payload.sector,
             language=payload.language,
+            platforms=payload.platforms,
         )
         ai_configured = bool(settings.llm_api_key.strip())
+        brief_ctx = {
+            "goal": payload.goal,
+            "product_price_hkd": payload.product_price_hkd,
+            "target_audience": payload.target_audience,
+            "content_format": payload.content_format,
+            "creator_tier": payload.creator_tier,
+            "language": payload.language,
+        }
         if ai_configured and scraped_records:
             cohort_counts = analyze_top_cohort(
                 db,
@@ -614,6 +633,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                 limit=4,
                 total_budget_seconds=10.0,
                 per_request_timeout=6.5,
+                brief_context=brief_ctx,
             )
             if len(scraped_records) > 4 or cohort_counts["skipped_timeout"] > 0:
                 with contextlib.suppress(Exception):
@@ -650,6 +670,10 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             linked_job_id=job.id,
             ai_configured=ai_configured,
             platforms=payload.platforms,
+            product_price_hkd=payload.product_price_hkd,
+            target_audience=payload.target_audience,
+            content_format=payload.content_format,
+            creator_tier=payload.creator_tier,
         )
 
         run = ResearchRun(

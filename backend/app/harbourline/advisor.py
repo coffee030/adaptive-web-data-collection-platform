@@ -1194,6 +1194,17 @@ def simulate_custom_plan(
     }
 
 
+def _classify_creator_tier(views: int | None) -> str:
+    v = views or 0
+    if v >= 500_000:
+        return "macro"
+    if v >= 100_000:
+        return "mid"
+    if v >= 10_000:
+        return "micro"
+    return "nano"
+
+
 def build_decision_report(
     *,
     sector: str,
@@ -1207,11 +1218,20 @@ def build_decision_report(
     linked_job_id: str,
     ai_configured: bool,
     platforms: list[str] | None = None,
+    product_price_hkd: int | None = None,
+    target_audience: str | None = None,
+    content_format: str | None = None,
+    creator_tier: str | None = None,
 ) -> dict[str, Any]:
-    bench = get_sector_benchmark(sector)
+    bench = dict(get_sector_benchmark(sector))
+    if product_price_hkd is not None and product_price_hkd > 0:
+        bench["avg_order_hkd"] = float(product_price_hkd)
     cpm_hkd = int(bench["cpm_hkd"])
     now = utcnow()
     active_platforms = platforms or ["YouTube", "Instagram", "HK Media"]
+    requested_tier = (creator_tier or "").strip().lower()
+    if requested_tier in ("", "any", "all"):
+        requested_tier = ""
 
     valid_track_b_by_creator: dict[str, CommercialEvidence] = {}
     for tb in track_b_rows:
@@ -1262,12 +1282,20 @@ def build_decision_report(
             channel_url = rec.payload.get("channel_url")
             if channel_url and "youtube" not in social_links:
                 social_links["youtube"] = str(channel_url)
+            rec_profiles = rec.payload.get("social_profiles")
+            social_profiles: dict[str, Any] = (
+                dict(rec_profiles) if isinstance(rec_profiles, dict) else {}
+            )
+            social_status = str(rec.payload.get("social_enrichment_status") or "youtube_only")
 
             creator_map[key] = {
                 "creator_name": creator_name,
                 "platform": str(rec.payload.get("platform") or "YouTube"),
                 "channel_url": channel_url,
                 "social_links": social_links,
+                "social_profiles": social_profiles,
+                "social_enrichment_status": social_status,
+                "creator_tier": _classify_creator_tier(views_int),
                 "sample_title": video_item["title"],
                 "sample_url": rec.url,
                 "published_at": rec.payload.get("published_at"),
@@ -1295,7 +1323,9 @@ def build_decision_report(
                     if ins and ins.status == "completed"
                     else None
                 ),
-                "recommended_format": bench["formats"][0],
+                "recommended_format": content_format.strip()
+                if content_format and content_format.strip()
+                else bench["formats"][0],
             }
         else:
             entry["videos_found"] += 1
@@ -1305,6 +1335,17 @@ def build_decision_report(
                 for sk, sv in rec_social.items():
                     if sv and sk not in entry["social_links"]:
                         entry["social_links"][sk] = str(sv)
+            rec_profiles = rec.payload.get("social_profiles")
+            if isinstance(rec_profiles, dict):
+                for pk, pv in rec_profiles.items():
+                    if pk not in entry["social_profiles"]:
+                        entry["social_profiles"][pk] = pv
+            if rec.payload.get("social_enrichment_status") in (
+                "public_metadata",
+                "channel_linked",
+                "login_walled",
+            ):
+                entry["social_enrichment_status"] = str(rec.payload["social_enrichment_status"])
             if not entry.get("channel_url") and rec.payload.get("channel_url"):
                 entry["channel_url"] = rec.payload.get("channel_url")
                 entry["social_links"].setdefault("youtube", str(entry["channel_url"]))
@@ -1313,6 +1354,7 @@ def build_decision_report(
             )
             if is_new_top:
                 entry["observed_views"] = views_int
+                entry["creator_tier"] = _classify_creator_tier(views_int)
                 entry["sample_title"] = video_item["title"]
                 entry["sample_url"] = rec.url
                 entry["published_at"] = rec.payload.get("published_at")
@@ -1336,6 +1378,7 @@ def build_decision_report(
     kol_candidates = sorted(
         creator_map.values(),
         key=lambda c: (
+            1 if (requested_tier and c.get("creator_tier") == requested_tier) else 0,
             1 if c["pricing_basis"] == "verified_track_b" else 0,
             c["observed_views"] or 0,
         ),
@@ -1436,6 +1479,17 @@ def build_decision_report(
             "language": language,
             "budget_hkd": budget_hkd,
             "platforms": active_platforms,
+            "product_price_hkd": product_price_hkd,
+            "target_audience": target_audience,
+            "content_format": content_format,
+            "creator_tier": requested_tier or "any",
+        },
+        "brief_context": {
+            "goal": goal,
+            "product_price_hkd": product_price_hkd or round(float(bench["avg_order_hkd"]), 2),
+            "target_audience": target_audience or "Hong Kong General Consumers",
+            "content_format": content_format or bench["formats"][0],
+            "creator_tier": requested_tier or "any",
         },
         "assumptions": {
             "aov_hkd": round(float(bench["avg_order_hkd"]), 2),

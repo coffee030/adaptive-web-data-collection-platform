@@ -76,6 +76,9 @@ class ScheduledJobCreateRequest(BaseModel):
     source_id: str
     interval_minutes: int = Field(default=60, ge=1, le=10_080)
     cron_expr: str | None = Field(default=None, max_length=64)
+    keyword_override: str | None = Field(default=None, max_length=200)
+    proxy_mode: str = Field(default="direct", max_length=32)
+    max_items: int = Field(default=30, ge=5, le=80)
 
 
 class ScheduledJobItem(BaseModel):
@@ -85,10 +88,14 @@ class ScheduledJobItem(BaseModel):
     source_name: str
     interval_minutes: int
     cron_expr: str | None
+    keyword_override: str | None = None
+    proxy_mode: str = "direct"
+    max_items: int = 30
     is_enabled: bool
     last_run_at: datetime | None
     next_run_at: datetime | None
     last_job_id: str | None
+    last_job_status: str | None = None
     created_at: datetime
 
 
@@ -339,8 +346,15 @@ def build_core_router(require_core_user) -> APIRouter:
     CoreUser = Annotated[User, Depends(require_core_user)]
 
     @router.get("/sources", response_model=list[SourceItem])
-    def list_sources(_: CoreUser, db: DbSession) -> list[SourceItem]:
-        sources = db.scalars(select(Source).order_by(Source.created_at.desc())).all()
+    def list_sources(
+        _: CoreUser,
+        db: DbSession,
+        include_fixtures: bool = Query(default=True),
+    ) -> list[SourceItem]:
+        stmt = select(Source).order_by(Source.created_at.desc())
+        if not include_fixtures:
+            stmt = stmt.where(Source.is_fixture.is_(False))
+        sources = db.scalars(stmt).all()
         all_profiles = db.scalars(
             select(ProfileVersion).order_by(ProfileVersion.version.desc())
         ).all()
@@ -1288,7 +1302,9 @@ def build_core_router(require_core_user) -> APIRouter:
             ),
         }
 
-    def _serialize_schedule(s: ScheduledJob, source_name: str) -> ScheduledJobItem:
+    def _serialize_schedule(
+        s: ScheduledJob, source_name: str, last_job_status: str | None = None
+    ) -> ScheduledJobItem:
         return ScheduledJobItem(
             id=s.id,
             name=s.name,
@@ -1296,16 +1312,29 @@ def build_core_router(require_core_user) -> APIRouter:
             source_name=source_name,
             interval_minutes=s.interval_minutes,
             cron_expr=s.cron_expr,
+            keyword_override=s.keyword_override,
+            proxy_mode=s.proxy_mode,
+            max_items=s.max_items,
             is_enabled=s.is_enabled,
             last_run_at=s.last_run_at,
             next_run_at=s.next_run_at,
             last_job_id=s.last_job_id,
+            last_job_status=last_job_status,
             created_at=s.created_at,
         )
 
     @router.get("/schedules", response_model=list[ScheduledJobItem])
-    def list_schedules(_: CoreUser, db: DbSession) -> list[ScheduledJobItem]:
-        rows = db.scalars(select(ScheduledJob).order_by(ScheduledJob.created_at.desc())).all()
+    def list_schedules(
+        _: CoreUser,
+        db: DbSession,
+        include_fixtures: bool = Query(default=True),
+    ) -> list[ScheduledJobItem]:
+        stmt = select(ScheduledJob).order_by(ScheduledJob.created_at.desc())
+        if not include_fixtures:
+            stmt = stmt.join(Source, Source.id == ScheduledJob.source_id).where(
+                Source.is_fixture.is_(False)
+            )
+        rows = db.scalars(stmt).all()
         source_ids = list({r.source_id for r in rows})
         sources = (
             {
@@ -1315,7 +1344,25 @@ def build_core_router(require_core_user) -> APIRouter:
             if source_ids
             else {}
         )
-        return [_serialize_schedule(r, sources.get(r.source_id, "")) for r in rows]
+        last_job_ids = list({r.last_job_id for r in rows if r.last_job_id})
+        job_statuses = (
+            {
+                j.id: j.status
+                for j in db.scalars(
+                    select(CollectionJob).where(CollectionJob.id.in_(last_job_ids))
+                ).all()
+            }
+            if last_job_ids
+            else {}
+        )
+        return [
+            _serialize_schedule(
+                r,
+                sources.get(r.source_id, ""),
+                job_statuses.get(r.last_job_id) if r.last_job_id else None,
+            )
+            for r in rows
+        ]
 
     @router.post("/schedules", response_model=ScheduledJobItem, status_code=status.HTTP_201_CREATED)
     def create_schedule(
@@ -1330,6 +1377,9 @@ def build_core_router(require_core_user) -> APIRouter:
             source_id=source.id,
             interval_minutes=payload.interval_minutes,
             cron_expr=(payload.cron_expr or "").strip() or None,
+            keyword_override=(payload.keyword_override or "").strip() or None,
+            proxy_mode=(payload.proxy_mode or "direct").strip() or "direct",
+            max_items=payload.max_items,
             is_enabled=True,
             next_run_at=now + timedelta(minutes=payload.interval_minutes),
         )
@@ -1349,7 +1399,10 @@ def build_core_router(require_core_user) -> APIRouter:
         db.commit()
         db.refresh(sched)
         src = db.get(Source, sched.source_id)
-        return _serialize_schedule(sched, src.name if src else "")
+        last_job = db.get(CollectionJob, sched.last_job_id) if sched.last_job_id else None
+        return _serialize_schedule(
+            sched, src.name if src else "", last_job.status if last_job else None
+        )
 
     @router.post("/schedules/{schedule_id}/run-now", response_model=JobItem)
     def run_schedule_now(
@@ -1374,13 +1427,16 @@ def build_core_router(require_core_user) -> APIRouter:
 
         now = utcnow()
         if source.name == LIVE_DISCOVERY_SOURCE_NAME:
+            proxy_url = _resolve_proxy_url(db, sched.proxy_mode or "direct")
+            yt_cap = max(5, min(int(sched.max_items or 30), 80))
             job, _ = run_live_keyword_scrape(
                 db,
-                keyword=sched.name or "香港熱門",
+                keyword=(sched.keyword_override or sched.name or "香港熱門").strip(),
                 sector="General",
                 language="Cantonese",
-                max_youtube_items=15,
-                max_rss_items=6,
+                max_youtube_items=yt_cap,
+                max_rss_items=8,
+                proxy_url=proxy_url,
             )
             sched.last_run_at = now
             sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
