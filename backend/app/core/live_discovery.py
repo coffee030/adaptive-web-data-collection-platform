@@ -2,17 +2,20 @@ import concurrent.futures
 import hashlib
 import json
 import re
+import statistics
 import time
 import xml.etree.ElementTree as ET
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote_plus, unquote
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import httpx
 from scrapling.parser import Selector
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.core.scraper import compute_config_hash, save_capture_bytes
 from app.models import (
     AcceptedRecord,
@@ -33,6 +36,149 @@ YOUTUBE_HEADERS = {
     ),
     "Accept-Language": "zh-HK,zh;q=0.9,en;q=0.8",
 }
+
+DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
+YOUTUBE_CHANNEL_RSS_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+YOUTUBE_API_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
+YOUTUBE_API_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+
+VALID_RECENCY_WINDOWS = ("30d", "6m", "12m", "any")
+YOUTUBE_RECENCY_SP: dict[str, str] = {
+    "30d": "EgIIBA%253D%253D",
+    "6m": "EgIIBQ%253D%253D",
+    "12m": "EgIIBQ%253D%253D",
+}
+RECENCY_MAX_DAYS: dict[str, float] = {
+    "30d": 30.0,
+    "6m": 183.0,
+    "12m": 365.0,
+}
+
+SOCIAL_SITE_DOMAINS: dict[str, str] = {
+    "Instagram": "instagram.com",
+    "Threads": "threads.net",
+    "X": "x.com",
+}
+
+
+def normalize_recency_window(recency_window: str | None) -> str:
+    val = (recency_window or "12m").strip().lower()
+    if val in VALID_RECENCY_WINDOWS:
+        return val
+    return "12m"
+
+
+def youtube_search_url(query: str, *, recency_window: str = "12m") -> str:
+    norm = normalize_recency_window(recency_window)
+    base = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    sp = YOUTUBE_RECENCY_SP.get(norm)
+    if sp:
+        return f"{base}&sp={sp}"
+    return base
+
+
+def parse_published_age_days(
+    published_at: str | None, *, now: datetime | None = None
+) -> float | None:
+    """Parse relative English/Chinese strings, ISO dates, or RFC2822 dates into age in days."""
+    if not published_at:
+        return None
+    raw = str(published_at).strip()
+    if not raw or raw.lower() == "recent":
+        return None
+
+    ref_now = now or datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+
+    lowered = raw.lower()
+    if any(tok in lowered for tok in ("just now", "today")) or any(
+        tok in raw for tok in ("剛剛", "刚刚", "今天", "今日")
+    ):
+        return 0.0
+    if "yesterday" in lowered or any(tok in raw for tok in ("昨天", "昨日")):
+        return 1.0
+
+    # Relative Chinese dates e.g. "3 年前", "11 個月前", "2 星期前", "5 天前"
+    zh_match = re.search(
+        r"(\d+)\s*(?:個|个)?\s*(年|月|星期|週|周|天|日|小時|小时|分鐘|分钟|秒)\s*前",
+        raw,
+    )
+    if zh_match:
+        num = int(zh_match.group(1))
+        unit = zh_match.group(2)
+        if unit == "年":
+            return float(num) * 365.0 + 1.0
+        if unit == "月":
+            return float(num) * 30.0
+        if unit in ("星期", "週", "周"):
+            return float(num) * 7.0
+        if unit in ("天", "日"):
+            return float(num)
+        return 0.0
+
+    # Relative English dates e.g. "2 years ago", "11 months ago", "Streamed 3 weeks ago"
+    en_match = re.search(
+        r"(\d+)\s*(years?|yrs?|y|months?|mos?|mo|weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s+ago\b",
+        lowered,
+    )
+    if en_match:
+        num = int(en_match.group(1))
+        unit = en_match.group(2)
+        if unit.startswith("y"):
+            return float(num) * 365.0 + 1.0
+        if unit.startswith("mo"):
+            return float(num) * 30.0
+        if unit.startswith("w"):
+            return float(num) * 7.0
+        if unit.startswith("d"):
+            return float(num)
+        return 0.0
+
+    # ISO-8601 date or datetime
+    iso_candidate = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (ref_now - dt).total_seconds() / 86400.0)
+    except ValueError:
+        pass
+
+    # Date-only prefix YYYY-MM-DD inside longer string
+    date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw)
+    if date_match:
+        try:
+            dt = datetime.fromisoformat(date_match.group(1)).replace(tzinfo=UTC)
+            return max(0.0, (ref_now - dt).total_seconds() / 86400.0)
+        except ValueError:
+            pass
+
+    # RFC 2822 pubDate
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (ref_now - dt).total_seconds() / 86400.0)
+    except (TypeError, ValueError):
+        pass
+
+    return None
+
+
+def is_within_recency_window(
+    published_at: str | None,
+    recency_window: str = "12m",
+    *,
+    now: datetime | None = None,
+) -> bool:
+    norm = normalize_recency_window(recency_window)
+    if norm == "any":
+        return True
+    age_days = parse_published_age_days(published_at, now=now)
+    if age_days is None:
+        return True
+    return age_days <= RECENCY_MAX_DAYS[norm]
 
 
 def log_event(
@@ -134,6 +280,20 @@ _IGNORED_SOCIAL_HANDLES = {
     "i",
     "hashtag",
     "youtube",
+    "tv",
+    "channel",
+    "login",
+    "signup",
+    "help",
+    "support",
+    "tos",
+    "terms",
+    "directory",
+    "download",
+    "developer",
+    "developers",
+    "business",
+    "ads",
 }
 
 
@@ -154,9 +314,81 @@ def extract_social_links(text: str, channel_url: str | None = None) -> dict[str,
     return links
 
 
+def _canonical_social_url(platform_key: str, handle: str) -> str:
+    clean_handle = handle.lstrip("@").strip("/")
+    if platform_key == "instagram":
+        return f"https://www.instagram.com/{clean_handle}/"
+    if platform_key == "threads":
+        return f"https://www.threads.net/@{clean_handle}"
+    return f"https://x.com/{clean_handle}"
+
+
+def _extract_channel_id_from_html(html: str, channel_url: str | None = None) -> str | None:
+    if channel_url:
+        m_url = re.search(r"/channel/(UC[A-Za-z0-9_-]{20,})", channel_url)
+        if m_url:
+            return m_url.group(1)
+    if not html:
+        return None
+    for pat in (
+        r'feeds/videos\.xml\?channel_id=(UC[A-Za-z0-9_-]{20,})',
+        r'"externalId"\s*:\s*"(UC[A-Za-z0-9_-]{20,})"',
+        r'"channelId"\s*:\s*"(UC[A-Za-z0-9_-]{20,})"',
+        r'itemprop="identifier"[^>]+content="(UC[A-Za-z0-9_-]{20,})"',
+        r"https?://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{20,})",
+    ):
+        m = re.search(pat, html)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _is_wall_response(status_code: int, final_url: str, body_sample: str) -> bool:
+    url_lower = final_url.lower()
+    if status_code in (401, 403, 429):
+        return True
+    if any(
+        marker in url_lower
+        for marker in ("/accounts/login", "/login", "/i/flow/login", "/challenge", "/checkpoint")
+    ):
+        return True
+    lowered = body_sample.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "anomaly-modal",
+            "challenge-form",
+            "bots use duckduckgo",
+            "verify you are human",
+            "g-recaptcha",
+            "cf-turnstile",
+            "hcaptcha",
+        )
+    )
+
+
+def is_search_wall_blocked(status_code: int, final_url: str, html_text: str) -> bool:
+    if status_code in (401, 403, 429):
+        return True
+    if _is_wall_response(status_code, final_url, html_text[:6000]):
+        sel = Selector(html_text)
+        if not sel.css("a.result__a"):
+            return True
+    return False
+
+
 def _fetch_channel_social_links(
-    channel_url: str, *, proxy_url: str | None = None, timeout: float = 3.5
+    channel_url: str,
+    *,
+    proxy_url: str | None = None,
+    timeout: float = 3.5,
+    http_client: httpx.Client | None = None,
 ) -> dict[str, Any]:
+    about_url = (
+        channel_url
+        if channel_url.rstrip("/").endswith("/about")
+        else f"{channel_url.rstrip('/')}/about"
+    )
     kwargs: dict[str, Any] = {
         "headers": YOUTUBE_HEADERS,
         "follow_redirects": True,
@@ -164,22 +396,36 @@ def _fetch_channel_social_links(
     }
     if proxy_url:
         kwargs["proxy"] = proxy_url
+
+    def _get(client: httpx.Client) -> dict[str, Any]:
+        resp = client.get(about_url, timeout=timeout)
+        if resp.status_code != 200 and about_url != channel_url:
+            resp = client.get(channel_url, timeout=timeout)
+        if resp.status_code != 200:
+            return {"links": {}, "status": "unavailable", "channel_id": None}
+        links = extract_social_links(resp.text, channel_url)
+        cid = _extract_channel_id_from_html(resp.text, channel_url)
+        return {
+            "links": {k: v for k, v in links.items() if k != "youtube"},
+            "status": "channel_linked" if len(links) > 1 else "youtube_only",
+            "channel_id": cid,
+        }
+
     try:
+        if http_client is not None:
+            return _get(http_client)
         with httpx.Client(**kwargs) as client:
-            resp = client.get(channel_url)
-            if resp.status_code != 200:
-                return {"links": {}, "status": "unavailable"}
-            links = extract_social_links(resp.text, channel_url)
-            return {
-                "links": {k: v for k, v in links.items() if k != "youtube"},
-                "status": "channel_linked" if len(links) > 1 else "youtube_only",
-            }
+            return _get(client)
     except Exception:
-        return {"links": {}, "status": "timeout"}
+        return {"links": {}, "status": "timeout", "channel_id": None}
 
 
 def _fetch_public_social_og(
-    url: str, *, proxy_url: str | None = None, timeout: float = 2.5
+    url: str,
+    *,
+    proxy_url: str | None = None,
+    timeout: float = 2.5,
+    http_client: httpx.Client | None = None,
 ) -> dict[str, str]:
     kwargs: dict[str, Any] = {
         "headers": YOUTUBE_HEADERS,
@@ -188,31 +434,48 @@ def _fetch_public_social_og(
     }
     if proxy_url:
         kwargs["proxy"] = proxy_url
-    try:
-        with httpx.Client(**kwargs) as client:
-            resp = client.get(url)
-            final_url = str(resp.url).lower()
-            if resp.status_code in (401, 403) or any(
-                marker in final_url for marker in ("/accounts/login", "/login", "/i/flow/login")
-            ):
+
+    def _get(client: httpx.Client) -> dict[str, str]:
+        resp = client.get(url, timeout=timeout, follow_redirects=True)
+        loc = str(resp.headers.get("location") or "")
+        final_url = f"{resp.url} {loc}".lower()
+        if _is_wall_response(resp.status_code, final_url, resp.text[:4000]):
+            return {"status": "login_walled"}
+        if resp.status_code != 200:
+            return {"status": f"http_{resp.status_code}"}
+        if not resp.text or not resp.text.strip():
+            return {"status": "channel_linked"}
+        sel = Selector(resp.text)
+        og_title = ""
+        og_desc = ""
+        for meta in sel.css("meta"):
+            prop = (meta.attrib.get("property") or meta.attrib.get("name") or "").lower()
+            content = (meta.attrib.get("content") or "").strip()
+            if prop == "og:title" and content:
+                og_title = content[:160]
+            elif prop in ("og:description", "description") and content:
+                og_desc = content[:260]
+        if not og_title and not og_desc:
+            if "login" in resp.text[:4000].lower():
                 return {"status": "login_walled"}
-            if resp.status_code != 200:
-                return {"status": f"http_{resp.status_code}"}
-            sel = Selector(resp.text)
-            og_title = ""
-            og_desc = ""
-            for meta in sel.css("meta"):
-                prop = (meta.attrib.get("property") or meta.attrib.get("name") or "").lower()
-                content = (meta.attrib.get("content") or "").strip()
-                if prop == "og:title" and content:
-                    og_title = content[:160]
-                elif prop in ("og:description", "description") and content:
-                    og_desc = content[:260]
-            if not og_title and not og_desc:
-                if "login" in resp.text[:4000].lower():
-                    return {"status": "login_walled"}
-                return {"status": "channel_linked"}
-            return {"status": "public_metadata", "title": og_title, "snippet": og_desc}
+            return {"status": "channel_linked"}
+        result: dict[str, str] = {
+            "status": "public_metadata",
+            "title": og_title,
+            "snippet": og_desc,
+        }
+        for _, pat in SOCIAL_URL_PATTERNS:
+            m = pat.search(url)
+            if m:
+                result["handle"] = f"@{m.group(1).lstrip('@')}"
+                break
+        return result
+
+    try:
+        if http_client is not None:
+            return _get(http_client)
+        with httpx.Client(**kwargs) as client:
+            return _get(client)
     except Exception:
         return {"status": "channel_linked"}
 
@@ -221,38 +484,51 @@ def enrich_public_social_links(
     records: list[AcceptedRecord],
     *,
     proxy_url: str | None = None,
-    timeout_s: float = 5.5,
+    timeout_s: float = 7.0,
+    max_channels: int = 25,
+    max_og_probes: int = 10,
+    http_client: httpx.Client | None = None,
 ) -> dict[str, int]:
     """Enrich top YouTube creator records with real public IG/Threads/X links & OG snippets."""
     channels: dict[str, list[AcceptedRecord]] = {}
     for rec in records:
-        if rec.payload.get("platform") == "HK Web / Editorial":
+        if rec.payload.get("platform") != "YouTube":
             continue
         ch = rec.payload.get("channel_url")
         if isinstance(ch, str) and ch.startswith(("http://", "https://")):
             channels.setdefault(ch, []).append(rec)
 
-    top_channels = list(channels.keys())[:8]
+    top_channels = list(channels.keys())[:max_channels]
     if not top_channels:
         return {"channels_checked": 0, "links_found": 0, "public_og": 0}
 
     links_found = 0
     public_og = 0
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(top_channels)))
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(top_channels)))
     try:
         fut_to_ch = {
-            executor.submit(_fetch_channel_social_links, ch, proxy_url=proxy_url): ch
+            executor.submit(
+                _fetch_channel_social_links, ch, proxy_url=proxy_url, http_client=http_client
+            ): ch
             for ch in top_channels
         }
         done, _ = concurrent.futures.wait(fut_to_ch.keys(), timeout=max(1.5, timeout_s * 0.65))
         discovered_profiles: list[tuple[str, str, str]] = []
-        for fut in done:
-            ch = fut_to_ch[fut]
+        for fut, ch in fut_to_ch.items():
+            if fut not in done:
+                continue
             try:
                 res = fut.result()
             except Exception:
                 continue
             found_links: dict[str, str] = res.get("links") or {}
+            found_cid: str | None = res.get("channel_id")
+            if found_cid:
+                for rec in channels.get(ch, []):
+                    if not rec.payload.get("channel_id"):
+                        payload = dict(rec.payload)
+                        payload["channel_id"] = found_cid
+                        rec.payload = payload
             if not found_links:
                 continue
             links_found += len(found_links)
@@ -264,15 +540,17 @@ def enrich_public_social_links(
                 payload["social_enrichment_status"] = res.get("status", "channel_linked")
                 rec.payload = payload
             for plat, url in found_links.items():
-                if len(discovered_profiles) < 4:
+                if len(discovered_profiles) < max_og_probes:
                     discovered_profiles.append((ch, plat, url))
 
         if discovered_profiles:
             og_futs = {
-                executor.submit(_fetch_public_social_og, url, proxy_url=proxy_url): (ch, plat, url)
+                executor.submit(
+                    _fetch_public_social_og, url, proxy_url=proxy_url, http_client=http_client
+                ): (ch, plat, url)
                 for ch, plat, url in discovered_profiles
             }
-            done_og, _ = concurrent.futures.wait(og_futs.keys(), timeout=2.5)
+            done_og, _ = concurrent.futures.wait(og_futs.keys(), timeout=3.0)
             for fut in done_og:
                 ch, plat, url = og_futs[fut]
                 try:
@@ -299,7 +577,237 @@ def enrich_public_social_links(
     }
 
 
-def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, Any]]:
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _find_local_text(elem: ET.Element, target_names: tuple[str, ...]) -> str:
+    for node in elem.iter():
+        if _local_tag(node.tag) in target_names and node.text and node.text.strip():
+            return node.text.strip()
+    return ""
+
+
+def parse_youtube_channel_rss_xml(
+    xml_text: str,
+    *,
+    limit: int = 15,
+    recency_window: str = "any",
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Parse official YouTube Channel Atom feed XML (feeds/videos.xml?channel_id=...)."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    videos: list[dict[str, Any]] = []
+    entries = [el for el in root if _local_tag(el.tag) == "entry"]
+    for entry in entries:
+        if len(videos) >= limit:
+            break
+        video_id = _find_local_text(entry, ("videoId",))
+        title = _find_local_text(entry, ("title",))
+        published_at = _find_local_text(entry, ("published", "updated"))
+        if not is_within_recency_window(published_at, recency_window, now=now):
+            continue
+
+        link_href = ""
+        views: int | None = None
+        for node in entry.iter():
+            ltag = _local_tag(node.tag)
+            if ltag == "link" and not link_href:
+                rel = node.attrib.get("rel", "alternate")
+                href = (node.attrib.get("href") or "").strip()
+                if rel == "alternate" and href:
+                    link_href = href
+            elif ltag == "statistics" and views is None:
+                raw_views = node.attrib.get("views")
+                if raw_views and raw_views.isdigit():
+                    views = int(raw_views)
+
+        if not link_href and video_id:
+            link_href = f"https://www.youtube.com/watch?v={video_id}"
+        if not title or not link_href:
+            continue
+
+        desc = _find_local_text(entry, ("description",))
+        desc_links = extract_social_links(desc) if desc else {}
+        videos.append(
+            {
+                "video_id": video_id or None,
+                "title": title,
+                "url": link_href,
+                "views": views,
+                "published_at": published_at or None,
+                "social_links": desc_links,
+            }
+        )
+    return videos
+
+
+def _fetch_channel_rss_feed(
+    channel_id: str,
+    *,
+    recency_window: str = "12m",
+    proxy_url: str | None = None,
+    timeout: float = 3.2,
+    http_client: httpx.Client | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    rss_url = YOUTUBE_CHANNEL_RSS_URL.format(channel_id=channel_id)
+    kwargs: dict[str, Any] = {
+        "headers": YOUTUBE_HEADERS,
+        "follow_redirects": True,
+        "timeout": timeout,
+    }
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+
+    def _get(client: httpx.Client) -> list[dict[str, Any]]:
+        resp = client.get(rss_url, timeout=timeout)
+        if resp.status_code != 200:
+            return []
+        return parse_youtube_channel_rss_xml(
+            resp.text, limit=15, recency_window=recency_window, now=now
+        )
+
+    try:
+        if http_client is not None:
+            return _get(http_client)
+        with httpx.Client(**kwargs) as client:
+            return _get(client)
+    except Exception:
+        return []
+
+
+def enrich_youtube_channel_rss(
+    records: list[AcceptedRecord],
+    *,
+    recency_window: str = "12m",
+    max_channels: int = 15,
+    timeout_s: float = 4.0,
+    proxy_url: str | None = None,
+    http_client: httpx.Client | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Fetch official YouTube Channel RSS feeds to populate 5-15 recent videos & median views."""
+    by_channel: dict[str, list[AcceptedRecord]] = {}
+    for rec in records:
+        if rec.payload.get("platform") != "YouTube":
+            continue
+        cid = str(rec.payload.get("channel_id") or "").strip()
+        if not cid and isinstance(rec.payload.get("channel_url"), str):
+            m = re.search(r"/channel/(UC[A-Za-z0-9_-]{20,})", rec.payload["channel_url"])
+            if m:
+                cid = m.group(1)
+        if cid.startswith("UC"):
+            by_channel.setdefault(cid, []).append(rec)
+
+    target_cids = list(by_channel.keys())[:max_channels]
+    if not target_cids:
+        return {"channels_checked": 0, "channels_enriched": 0, "videos_populated": 0}
+
+    bounded_timeout = min(max(1.0, timeout_s), 4.0)
+    per_req_timeout = min(3.2, bounded_timeout)
+    channels_enriched = 0
+    videos_populated = 0
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(target_cids)))
+    try:
+        futs = {
+            executor.submit(
+                _fetch_channel_rss_feed,
+                cid,
+                recency_window=recency_window,
+                proxy_url=proxy_url,
+                timeout=per_req_timeout,
+                http_client=http_client,
+                now=now,
+            ): cid
+            for cid in target_cids
+        }
+        done, _ = concurrent.futures.wait(futs.keys(), timeout=bounded_timeout)
+        for fut in done:
+            cid = futs[fut]
+            try:
+                rss_videos = fut.result()
+            except Exception:
+                continue
+            if not rss_videos:
+                continue
+            channels_enriched += 1
+            videos_populated += len(rss_videos)
+
+            rss_by_url: dict[str, dict[str, Any]] = {v["url"]: v for v in rss_videos}
+            channel_records = by_channel.get(cid, [])
+
+            # Merge RSS videos with already-scraped videos for this channel, deduplicated by URL
+            merged_by_url: dict[str, dict[str, Any]] = {}
+            extra_social: dict[str, str] = {}
+            for v in rss_videos:
+                for sk, sv in (v.get("social_links") or {}).items():
+                    if sv and sk not in extra_social:
+                        extra_social[sk] = sv
+                merged_by_url[v["url"]] = {
+                    "title": v["title"],
+                    "url": v["url"],
+                    "views": v["views"],
+                    "published_at": v["published_at"],
+                }
+            for rec in channel_records:
+                if rec.url not in merged_by_url:
+                    merged_by_url[rec.url] = {
+                        "title": str(rec.payload.get("title") or ""),
+                        "url": rec.url,
+                        "views": rec.payload.get("views"),
+                        "published_at": rec.payload.get("published_at"),
+                    }
+
+            merged_videos = list(merged_by_url.values())[:15]
+            view_samples = [v["views"] for v in merged_videos if isinstance(v.get("views"), int)]
+            median_views = int(statistics.median(view_samples)) if view_samples else None
+            latest_iso = next(
+                (v["published_at"] for v in rss_videos if v.get("published_at")), None
+            )
+
+            for rec in channel_records:
+                payload = dict(rec.payload)
+                payload["channel_id"] = cid
+                payload["recent_videos"] = merged_videos
+                payload["recent_video_count"] = len(merged_videos)
+                payload["median_views"] = median_views
+                if latest_iso:
+                    payload["latest_published_at"] = latest_iso
+                matched_rss = rss_by_url.get(rec.url)
+                if matched_rss:
+                    if matched_rss.get("published_at"):
+                        payload["published_at"] = matched_rss["published_at"]
+                    if isinstance(matched_rss.get("views"), int) and payload.get("views") is None:
+                        payload["views"] = matched_rss["views"]
+                if extra_social:
+                    social = dict(payload.get("social_links") or {})
+                    for sk, sv in extra_social.items():
+                        social.setdefault(sk, sv)
+                    payload["social_links"] = social
+                rec.payload = payload
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    return {
+        "channels_checked": len(target_cids),
+        "channels_enriched": channels_enriched,
+        "videos_populated": videos_populated,
+    }
+
+
+def parse_youtube_search_html(
+    html: str,
+    *,
+    limit: int = 12,
+    recency_window: str = "any",
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
     data = _extract_yt_initial_data(html)
     if not data:
         return []
@@ -321,16 +829,32 @@ def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, A
                     creator = "".join(r.get("text", "") for r in owner_runs).strip()
 
                     channel_url: str | None = None
+                    channel_id: str | None = None
                     if owner_runs and isinstance(owner_runs[0], dict):
                         browse = (
                             owner_runs[0].get("navigationEndpoint", {}).get("browseEndpoint", {})
                         )
                         canon = str(browse.get("canonicalBaseUrl") or "").strip()
                         bid = str(browse.get("browseId") or "").strip()
+                        if bid.startswith("UC"):
+                            channel_id = bid
                         if canon.startswith("/"):
                             channel_url = f"https://www.youtube.com{canon}"
                         elif bid.startswith("UC"):
                             channel_url = f"https://www.youtube.com/channel/{bid}"
+
+                    if not channel_id:
+                        thumb_browse = (
+                            vr.get("channelThumbnailSupportedRenderers", {})
+                            .get("channelThumbnailWithLinkRenderer", {})
+                            .get("navigationEndpoint", {})
+                            .get("browseEndpoint", {})
+                        )
+                        t_bid = str(thumb_browse.get("browseId") or "").strip()
+                        if t_bid.startswith("UC"):
+                            channel_id = t_bid
+                            if not channel_url:
+                                channel_url = f"https://www.youtube.com/channel/{t_bid}"
 
                     snippet_parts: list[str] = []
                     for snip in vr.get("detailedMetadataSnippets") or []:
@@ -348,25 +872,27 @@ def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, A
                     length_text = vr.get("lengthText", {}).get("simpleText", "")
                     if title and creator:
                         seen_ids.add(vid)
-                        results.append(
-                            {
-                                "title": title,
-                                "creator": creator,
-                                "channel_url": channel_url,
-                                "social_links": social_links,
-                                "views": parse_view_count(views_text or ""),
-                                "views_raw": views_text or "",
-                                "published_at": published_text
-                                or datetime.now(UTC).strftime("%Y-%m-%d"),
-                                "duration": length_text,
-                                "platform": "YouTube",
-                                "url": f"https://www.youtube.com/watch?v={vid}",
-                                "summary": (
-                                    f"YouTube ({length_text or 'video'}) · "
-                                    f"{published_text or 'recent'}"
-                                ),
-                            }
-                        )
+                        if is_within_recency_window(published_text, recency_window, now=now):
+                            results.append(
+                                {
+                                    "title": title,
+                                    "creator": creator,
+                                    "channel_id": channel_id,
+                                    "channel_url": channel_url,
+                                    "social_links": social_links,
+                                    "views": parse_view_count(views_text or ""),
+                                    "views_raw": views_text or "",
+                                    "published_at": published_text
+                                    or datetime.now(UTC).strftime("%Y-%m-%d"),
+                                    "duration": length_text,
+                                    "platform": "YouTube",
+                                    "url": f"https://www.youtube.com/watch?v={vid}",
+                                    "summary": (
+                                        f"YouTube ({length_text or 'video'}) · "
+                                        f"{published_text or 'recent'}"
+                                    ),
+                                }
+                            )
             for v in obj.values():
                 walk(v)
         elif isinstance(obj, list):
@@ -374,6 +900,141 @@ def parse_youtube_search_html(html: str, *, limit: int = 12) -> list[dict[str, A
                 walk(item)
 
     walk(data)
+    return results
+
+
+def _unwrap_ddg_href(raw_href: str) -> str:
+    href = (raw_href or "").strip()
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = f"https:{href}"
+    parsed = urlparse(href)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        qs = parse_qs(parsed.query)
+        uddg = qs.get("uddg")
+        if uddg and uddg[0]:
+            return unquote(uddg[0])
+    return href
+
+
+def _extract_ddg_creator_name(title: str, handle: str) -> str:
+    cleaned = title.strip()
+    for sep in ("(@", "•", "|", " - ", " on X", " on Instagram", " on Threads", " (@"):
+        if sep in cleaned:
+            candidate = cleaned.split(sep, 1)[0].strip()
+            if candidate:
+                return candidate[:80]
+    return cleaned[:80] if cleaned else f"@{handle}"
+
+
+def parse_duckduckgo_html(
+    html_text: str,
+    *,
+    platform_filter: str | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Parse DuckDuckGo public HTML results for IG / Threads / X creator profiles."""
+    if not html_text:
+        return []
+    sel = Selector(html_text)
+    results: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    blocks = sel.css("div.result") or sel.css("div.results_links")
+    if not blocks:
+        blocks = sel.css("a.result__a")
+
+    for block in blocks:
+        if len(results) >= limit:
+            break
+        if hasattr(block, "tag") and block.tag == "a":
+            anchor = block
+            snippet_el = None
+        else:
+            anchors = block.css("a.result__a")
+            if not anchors:
+                continue
+            anchor = anchors[0]
+            snippets = block.css("a.result__snippet") or block.css("div.result__snippet")
+            snippet_el = snippets[0] if snippets else None
+
+        raw_href = anchor.attrib.get("href") or ""
+        target_url = _unwrap_ddg_href(raw_href)
+        if not target_url.startswith(("http://", "https://")):
+            continue
+
+        matched_plat_key: str | None = None
+        matched_handle: str | None = None
+        for plat_key, pattern in SOCIAL_URL_PATTERNS:
+            m = pattern.search(target_url)
+            if m:
+                handle = m.group(1).strip("._/")
+                if handle and handle.lower() not in _IGNORED_SOCIAL_HANDLES:
+                    matched_plat_key = plat_key
+                    matched_handle = handle
+                break
+
+        if not matched_plat_key or not matched_handle:
+            continue
+
+        plat_name = (
+            "Instagram"
+            if matched_plat_key == "instagram"
+            else ("Threads" if matched_plat_key == "threads" else "X")
+        )
+        if platform_filter and plat_name != platform_filter:
+            continue
+
+        profile_url = _canonical_social_url(matched_plat_key, matched_handle)
+        if profile_url in seen_urls:
+            continue
+        seen_urls.add(profile_url)
+
+        raw_title = (
+            anchor.get_all_text() if hasattr(anchor, "get_all_text") else (anchor.text or "")
+        )
+        title = " ".join(raw_title.split()).strip()
+        raw_snippet = (
+            (
+                snippet_el.get_all_text()
+                if hasattr(snippet_el, "get_all_text")
+                else (snippet_el.text or "")
+            )
+            if snippet_el is not None
+            else ""
+        )
+        snippet = " ".join(raw_snippet.split()).strip()
+        if not title:
+            title = f"@{matched_handle} ({plat_name})"
+        creator = _extract_ddg_creator_name(title, matched_handle)
+        handle_str = f"@{matched_handle.lstrip('@')}"
+
+        results.append(
+            {
+                "title": title,
+                "creator": creator,
+                "handle": handle_str,
+                "channel_url": profile_url,
+                "views": None,
+                "published_at": datetime.now(UTC).strftime("%Y-%m-%d"),
+                "platform": plat_name,
+                "url": profile_url,
+                "summary": snippet[:260] if snippet else f"{plat_name} public profile {handle_str}",
+                "snippet": snippet[:260],
+                "social_links": {matched_plat_key: profile_url},
+                "social_profiles": {
+                    matched_plat_key: {
+                        "url": profile_url,
+                        "handle": handle_str,
+                        "title": title[:160],
+                        "snippet": snippet[:260],
+                        "status": "public_metadata",
+                    }
+                },
+                "social_enrichment_status": "public_metadata",
+            }
+        )
     return results
 
 
@@ -409,6 +1070,138 @@ def parse_hk_rss_xml(xml_text: str, *, limit: int = 8) -> list[dict[str, Any]]:
                 }
             )
     return results
+
+
+def _parse_iso_duration(iso_dur: str) -> str:
+    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", (iso_dur or "").strip())
+    if not m:
+        return ""
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2) or 0)
+    seconds = int(m.group(3) or 0)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+def _redact_api_key(text: str, api_key: str) -> str:
+    if not api_key:
+        return text
+    return text.replace(api_key, "***REDACTED***")
+
+
+def fetch_youtube_api_v3(
+    client: httpx.Client,
+    *,
+    query: str,
+    api_key: str,
+    max_results: int = 25,
+    is_cantonese: bool = True,
+    recency_window: str = "12m",
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[str, int, bytes]]]:
+    """Query YouTube Data API v3 search + videos endpoints cleanly when YOUTUBE_API_KEY is set."""
+    norm = normalize_recency_window(recency_window)
+    ref_now = now or datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+
+    search_params: dict[str, Any] = {
+        "part": "snippet",
+        "type": "video",
+        "q": query,
+        "maxResults": max(1, min(max_results, 50)),
+        "regionCode": "HK",
+        "relevanceLanguage": "zh-Hant" if is_cantonese else "en",
+        "key": api_key,
+    }
+    if norm in RECENCY_MAX_DAYS:
+        cutoff = ref_now - timedelta(days=int(RECENCY_MAX_DAYS[norm]))
+        search_params["publishedAfter"] = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    evidences: list[tuple[str, int, bytes]] = []
+    search_resp = client.get(YOUTUBE_API_SEARCH_URL, params=search_params)
+    evidences.append(
+        (
+            _redact_api_key(str(search_resp.url), api_key),
+            search_resp.status_code,
+            search_resp.content,
+        )
+    )
+    if search_resp.status_code != 200:
+        return [], evidences
+
+    search_data = search_resp.json()
+    video_ids: list[str] = []
+    for item in search_data.get("items") or []:
+        vid = (item.get("id") or {}).get("videoId")
+        if isinstance(vid, str) and vid and vid not in video_ids:
+            video_ids.append(vid)
+    if not video_ids:
+        return [], evidences
+
+    videos_resp = client.get(
+        YOUTUBE_API_VIDEOS_URL,
+        params={
+            "part": "snippet,statistics,contentDetails",
+            "id": ",".join(video_ids[:50]),
+            "key": api_key,
+        },
+    )
+    evidences.append(
+        (
+            _redact_api_key(str(videos_resp.url), api_key),
+            videos_resp.status_code,
+            videos_resp.content,
+        )
+    )
+    if videos_resp.status_code != 200:
+        return [], evidences
+
+    items: list[dict[str, Any]] = []
+    for v in videos_resp.json().get("items") or []:
+        vid = str(v.get("id") or "").strip()
+        snip = v.get("snippet") or {}
+        stats = v.get("statistics") or {}
+        details = v.get("contentDetails") or {}
+        title = str(snip.get("title") or "").strip()
+        creator = str(snip.get("channelTitle") or "").strip()
+        channel_id = str(snip.get("channelId") or "").strip() or None
+        published_at = str(snip.get("publishedAt") or "").strip()
+        if not vid or not title or not creator:
+            continue
+        if not is_within_recency_window(published_at, norm, now=ref_now):
+            continue
+        channel_url = f"https://www.youtube.com/channel/{channel_id}" if channel_id else None
+        raw_views = stats.get("viewCount")
+        views = (
+            int(raw_views)
+            if isinstance(raw_views, (int, str)) and str(raw_views).isdigit()
+            else None
+        )
+        duration = _parse_iso_duration(str(details.get("duration") or ""))
+        desc = str(snip.get("description") or "")
+        social_links = extract_social_links(desc, channel_url)
+        items.append(
+            {
+                "title": title,
+                "creator": creator,
+                "channel_id": channel_id,
+                "channel_url": channel_url,
+                "social_links": social_links,
+                "views": views,
+                "views_raw": str(views) if views is not None else "",
+                "published_at": published_at or ref_now.strftime("%Y-%m-%d"),
+                "duration": duration,
+                "platform": "YouTube",
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "summary": (
+                    f"YouTube Data API ({duration or 'video'}) · "
+                    f"{published_at[:10] if published_at else 'recent'}"
+                ),
+            }
+        )
+    return items, evidences
 
 
 def ensure_live_discovery_source(db: Session) -> tuple[Source, ProfileVersion]:
@@ -464,6 +1257,8 @@ def run_live_keyword_scrape(
     max_rss_items: int = 15,
     platforms: list[str] | None = None,
     enrich_social: bool = True,
+    recency_window: str = "12m",
+    enrich_channel_rss: bool = True,
     proxy_url: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> tuple[CollectionJob, list[AcceptedRecord]]:
@@ -480,6 +1275,7 @@ def run_live_keyword_scrape(
     db.commit()
     db.refresh(job)
 
+    norm_recency = normalize_recency_window(recency_window)
     base_kw = keyword.strip()
     is_cantonese = language.lower() == "cantonese"
     query_suffix = " 香港" if is_cantonese and "香港" not in base_kw else ""
@@ -489,7 +1285,7 @@ def run_live_keyword_scrape(
         yt_queries = [
             (
                 search_query,
-                f"https://www.youtube.com/results?search_query={quote_plus(search_query)}",
+                youtube_search_url(search_query, recency_window=norm_recency),
             )
         ]
     else:
@@ -498,15 +1294,15 @@ def run_live_keyword_scrape(
         yt_queries = [
             (
                 search_query,
-                f"https://www.youtube.com/results?search_query={quote_plus(search_query)}",
+                youtube_search_url(search_query, recency_window=norm_recency),
             ),
             (
                 q2,
-                f"https://www.youtube.com/results?search_query={quote_plus(q2)}",
+                youtube_search_url(q2, recency_window=norm_recency),
             ),
             (
                 q3,
-                f"https://www.youtube.com/results?search_query={quote_plus(q3)}",
+                youtube_search_url(q3, recency_window=norm_recency),
             ),
         ]
 
@@ -520,8 +1316,13 @@ def run_live_keyword_scrape(
         job.id,
         "queued",
         f"Dispatched deep keyword discovery for '{search_query}' "
-        f"({len(yt_queries)} YouTube waves + HK News, sector: {sector})",
-        details={"keyword": search_query, "sector": sector, "proxy": proxy_url or "direct"},
+        f"({len(yt_queries)} YouTube waves + HK News, recency={norm_recency}, sector: {sector})",
+        details={
+            "keyword": search_query,
+            "sector": sector,
+            "recency_window": norm_recency,
+            "proxy": proxy_url or "direct",
+        },
     )
 
     owns_client = http_client is None
@@ -537,88 +1338,162 @@ def run_live_keyword_scrape(
     seen_keys: set[str] = set()
     yt_cap = max(1, min(max_youtube_items, 80))
     yt_collected = 0
+    api_key = settings.youtube_api_key.strip()
+
+    def _persist_items(
+        items: list[dict[str, Any]], ev_id: str, kw_label: str, *, count_yt: bool
+    ) -> int:
+        nonlocal yt_collected
+        added = 0
+        for item in items:
+            if count_yt and yt_collected >= yt_cap:
+                break
+            item["query_keyword"] = kw_label
+            item["sector"] = sector
+            item["recency_window"] = norm_recency
+            dedup_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
+            if dedup_key in seen_keys:
+                job.duplicate_count += 1
+                continue
+            seen_keys.add(dedup_key)
+            rec = AcceptedRecord(
+                job_id=job.id,
+                raw_evidence_id=ev_id,
+                source_id=source.id,
+                config_hash=job.config_hash,
+                deduplication_key=dedup_key,
+                url=item["url"],
+                payload=item,
+                captured_at=utcnow(),
+            )
+            db.add(rec)
+            accepted_rows.append(rec)
+            job.accepted_count += 1
+            if count_yt:
+                yt_collected += 1
+            added += 1
+        return added
 
     try:
-        # 1. Scrape real YouTube public search pages across multiple HK intent angles
-        for wave_idx, (wave_query, yt_url) in enumerate(yt_queries, start=1):
-            if yt_collected >= yt_cap:
-                break
-            t0 = time.perf_counter()
-            log_event(
-                db,
-                job.id,
-                "fetching",
-                f"Wave {wave_idx}/{len(yt_queries)}: Scrapling fetching YouTube '{wave_query}'",
-            )
+        # 1a. Optional YouTube Data API v3 when YOUTUBE_API_KEY is configured
+        used_yt_api = False
+        if api_key:
             try:
-                yt_resp = client.get(yt_url)
-                yt_ms = int((time.perf_counter() - t0) * 1000)
-                if yt_resp.status_code == 200:
-                    content_bytes = yt_resp.content
-                    ev = RawEvidence(
+                api_items, api_evs = fetch_youtube_api_v3(
+                    client,
+                    query=search_query,
+                    api_key=api_key,
+                    max_results=min(25, yt_cap),
+                    is_cantonese=is_cantonese,
+                    recency_window=norm_recency,
+                )
+                last_ev_id: str | None = None
+                for ev_url, ev_status, ev_bytes in api_evs:
+                    ev_api = RawEvidence(
                         job_id=job.id,
-                        url=str(yt_resp.url),
-                        http_status=yt_resp.status_code,
-                        content_hash=hashlib.sha256(content_bytes).hexdigest(),
+                        url=ev_url,
+                        http_status=ev_status,
+                        content_hash=hashlib.sha256(ev_bytes).hexdigest(),
                         storage_path="",
-                        byte_size=len(content_bytes),
+                        byte_size=len(ev_bytes),
                         captured_at=utcnow(),
                     )
-                    db.add(ev)
+                    db.add(ev_api)
                     db.flush()
-                    ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
+                    ev_api.storage_path = save_capture_bytes(job.id, ev_api.id, ev_bytes)
                     job.pages_fetched += 1
-
-                    remaining = max(1, yt_cap - yt_collected)
-                    yt_items = parse_youtube_search_html(yt_resp.text, limit=min(30, remaining))
-                    added_in_wave = 0
-                    for item in yt_items:
-                        if yt_collected >= yt_cap:
-                            break
-                        item["query_keyword"] = base_kw
-                        item["sector"] = sector
-                        dedup_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
-                        if dedup_key in seen_keys:
-                            job.duplicate_count += 1
-                            continue
-                        seen_keys.add(dedup_key)
-                        rec = AcceptedRecord(
-                            job_id=job.id,
-                            raw_evidence_id=ev.id,
-                            source_id=source.id,
-                            config_hash=job.config_hash,
-                            deduplication_key=dedup_key,
-                            url=item["url"],
-                            payload=item,
-                            captured_at=utcnow(),
-                        )
-                        db.add(rec)
-                        accepted_rows.append(rec)
-                        job.accepted_count += 1
-                        yt_collected += 1
-                        added_in_wave += 1
+                    last_ev_id = ev_api.id
+                if api_items and last_ev_id:
+                    added_api = _persist_items(api_items, last_ev_id, base_kw, count_yt=True)
                     db.commit()
+                    used_yt_api = added_api > 0
                     log_event(
                         db,
                         job.id,
                         "parsing",
-                        f"Wave {wave_idx}: Scrapling extracted {added_in_wave} new YouTube videos "
-                        f"({yt_collected} total) in {yt_ms}ms",
-                        details={
-                            "source": "youtube",
-                            "wave": wave_idx,
-                            "count": added_in_wave,
-                            "latency_ms": yt_ms,
-                        },
+                        f"YouTube Data API v3 returned {added_api} recent videos",
+                        details={"source": "youtube_api_v3", "count": added_api},
+                    )
+                else:
+                    db.commit()
+                    log_event(
+                        db,
+                        job.id,
+                        "fetching",
+                        "YouTube Data API v3 returned no usable items; "
+                        "falling back to public scraper",
+                        level="warning",
                     )
             except Exception as exc:
+                safe_msg = _redact_api_key(str(exc), api_key)
                 log_event(
                     db,
                     job.id,
                     "fetching",
-                    f"YouTube wave {wave_idx} skipped/failed: {exc}",
+                    f"YouTube Data API v3 fallback triggered: {safe_msg}",
                     level="warning",
                 )
+
+        # 1b. Scrape real YouTube public search pages (primary when API unset, or seamless fallback)
+        if not used_yt_api:
+            for wave_idx, (wave_query, yt_url) in enumerate(yt_queries, start=1):
+                if yt_collected >= yt_cap:
+                    break
+                t0 = time.perf_counter()
+                log_event(
+                    db,
+                    job.id,
+                    "fetching",
+                    f"Wave {wave_idx}/{len(yt_queries)}: Scrapling fetching YouTube '{wave_query}'",
+                )
+                try:
+                    yt_resp = client.get(yt_url)
+                    yt_ms = int((time.perf_counter() - t0) * 1000)
+                    if yt_resp.status_code == 200:
+                        content_bytes = yt_resp.content
+                        ev = RawEvidence(
+                            job_id=job.id,
+                            url=str(yt_resp.url),
+                            http_status=yt_resp.status_code,
+                            content_hash=hashlib.sha256(content_bytes).hexdigest(),
+                            storage_path="",
+                            byte_size=len(content_bytes),
+                            captured_at=utcnow(),
+                        )
+                        db.add(ev)
+                        db.flush()
+                        ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
+                        job.pages_fetched += 1
+
+                        remaining = max(1, yt_cap - yt_collected)
+                        yt_items = parse_youtube_search_html(
+                            yt_resp.text,
+                            limit=min(30, remaining),
+                            recency_window=norm_recency,
+                        )
+                        added_in_wave = _persist_items(yt_items, ev.id, base_kw, count_yt=True)
+                        db.commit()
+                        log_event(
+                            db,
+                            job.id,
+                            "parsing",
+                            f"Wave {wave_idx}: Scrapling extracted {added_in_wave} "
+                            f"new YouTube videos ({yt_collected} total) in {yt_ms}ms",
+                            details={
+                                "source": "youtube",
+                                "wave": wave_idx,
+                                "count": added_in_wave,
+                                "latency_ms": yt_ms,
+                            },
+                        )
+                except Exception as exc:
+                    log_event(
+                        db,
+                        job.id,
+                        "fetching",
+                        f"YouTube wave {wave_idx} skipped/failed: {exc}",
+                        level="warning",
+                    )
 
         # 2. Scrape real HK public editorial RSS feed
         t1 = time.perf_counter()
@@ -645,39 +1520,19 @@ def run_live_keyword_scrape(
                 job.pages_fetched += 1
 
                 rss_items = parse_hk_rss_xml(rss_resp.text, limit=max(1, min(max_rss_items, 20)))
+                added_rss = _persist_items(rss_items, ev2.id, base_kw, count_yt=False)
+                db.commit()
                 log_event(
                     db,
                     job.id,
                     "parsing",
-                    f"Extracted {len(rss_items)} HK public editorial articles in {rss_ms}ms",
+                    f"Extracted {added_rss} HK public editorial articles in {rss_ms}ms",
                     details={
                         "source": "hk_news_rss",
-                        "count": len(rss_items),
+                        "count": added_rss,
                         "latency_ms": rss_ms,
                     },
                 )
-                for item in rss_items:
-                    item["query_keyword"] = keyword.strip()
-                    item["sector"] = sector
-                    dedup_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
-                    if dedup_key in seen_keys:
-                        job.duplicate_count += 1
-                        continue
-                    seen_keys.add(dedup_key)
-                    rec = AcceptedRecord(
-                        job_id=job.id,
-                        raw_evidence_id=ev2.id,
-                        source_id=source.id,
-                        config_hash=job.config_hash,
-                        deduplication_key=dedup_key,
-                        url=item["url"],
-                        payload=item,
-                        captured_at=utcnow(),
-                    )
-                    db.add(rec)
-                    accepted_rows.append(rec)
-                    job.accepted_count += 1
-                db.commit()
         except Exception as exc:
             log_event(
                 db,
@@ -687,78 +1542,117 @@ def run_live_keyword_scrape(
                 level="warning",
             )
 
-        # 3. Optional bounded public social discovery (YouTube About + IG/Threads/X index)
-        if http_client is None and enrich_social and accepted_rows:
+        # 3. Bounded public social discovery (About + Channel RSS + DuckDuckGo HTML)
+        social_stats: dict[str, int] = {"channels_checked": 0, "links_found": 0, "public_og": 0}
+        rss_stats: dict[str, int] = {
+            "channels_checked": 0,
+            "channels_enriched": 0,
+            "videos_populated": 0,
+        }
+
+        if enrich_social and accepted_rows:
             social_stats = enrich_public_social_links(
                 accepted_rows,
                 proxy_url=proxy_url,
-                timeout_s=5.0,
+                timeout_s=7.0,
+                max_channels=25,
+                max_og_probes=10,
+                http_client=http_client,
             )
-            requested_social = [p for p in (platforms or []) if p in {"Instagram", "Threads", "X"}]
-            if requested_social:
-                site_clauses = " OR ".join(
-                    "site:instagram.com"
-                    if p == "Instagram"
-                    else ("site:threads.net" if p == "Threads" else "site:x.com")
-                    for p in requested_social
-                )
-                social_q = f"({site_clauses}) {search_query}"
-                social_rss = (
-                    f"https://news.google.com/rss/search?q={quote_plus(social_q)}"
-                    "&hl=zh-HK&gl=HK&ceid=HK:zh-Hant"
-                )
-                try:
-                    sr = client.get(social_rss, timeout=5.0)
-                    if sr.status_code == 200:
-                        s_items = parse_hk_rss_xml(sr.text, limit=6)
-                        if s_items:
-                            s_bytes = sr.content
-                            ev3 = RawEvidence(
-                                job_id=job.id,
-                                url=str(sr.url),
-                                http_status=sr.status_code,
-                                content_hash=hashlib.sha256(s_bytes).hexdigest(),
-                                storage_path="",
-                                byte_size=len(s_bytes),
-                                captured_at=utcnow(),
-                            )
-                            db.add(ev3)
-                            db.flush()
-                            ev3.storage_path = save_capture_bytes(job.id, ev3.id, s_bytes)
-                            job.pages_fetched += 1
-                            for s_it in s_items:
-                                link_u = s_it["url"].lower()
-                                plat = "HK Web / Editorial"
-                                if "instagram.com" in link_u:
-                                    plat = "Instagram"
-                                elif "threads.net" in link_u:
-                                    plat = "Threads"
-                                elif "x.com" in link_u or "twitter.com" in link_u:
-                                    plat = "X"
-                                s_it["platform"] = plat
-                                s_it["query_keyword"] = keyword.strip()
-                                s_it["sector"] = sector
-                                s_it["social_links"] = extract_social_links(s_it["url"])
-                                dedup_key = hashlib.sha256(s_it["url"].encode("utf-8")).hexdigest()
-                                if dedup_key in seen_keys:
-                                    continue
-                                seen_keys.add(dedup_key)
-                                rec = AcceptedRecord(
-                                    job_id=job.id,
-                                    raw_evidence_id=ev3.id,
-                                    source_id=source.id,
-                                    config_hash=job.config_hash,
-                                    deduplication_key=dedup_key,
-                                    url=s_it["url"],
-                                    payload=s_it,
-                                    captured_at=utcnow(),
-                                )
-                                db.add(rec)
-                                accepted_rows.append(rec)
-                                job.accepted_count += 1
-                except Exception:
-                    pass
             db.commit()
+
+        if enrich_channel_rss and accepted_rows:
+            rss_stats = enrich_youtube_channel_rss(
+                accepted_rows,
+                recency_window=norm_recency,
+                max_channels=15,
+                timeout_s=4.0,
+                proxy_url=proxy_url,
+                http_client=http_client,
+            )
+            db.commit()
+            if rss_stats["channels_checked"] > 0:
+                log_event(
+                    db,
+                    job.id,
+                    "parsing",
+                    f"YouTube Channel RSS enriched {rss_stats['channels_enriched']}/"
+                    f"{rss_stats['channels_checked']} channels "
+                    f"({rss_stats['videos_populated']} recent videos)",
+                    details=rss_stats,
+                )
+
+        requested_social = [p for p in (platforms or []) if p in SOCIAL_SITE_DOMAINS]
+        if enrich_social and requested_social:
+            og_probes_used = 0
+            for plat in requested_social:
+                domain = SOCIAL_SITE_DOMAINS[plat]
+                social_q = f"site:{domain} {search_query}"
+                ddg_url = f"{DUCKDUCKGO_HTML_URL}?q={quote_plus(social_q)}"
+                try:
+                    sr = client.get(ddg_url, timeout=5.0)
+                    if is_search_wall_blocked(sr.status_code, str(sr.url), sr.text):
+                        log_event(
+                            db,
+                            job.id,
+                            "fetching",
+                            f"{plat} public web search stopped at login/CAPTCHA wall "
+                            f"(HTTP {sr.status_code})",
+                            level="warning",
+                            details={"platform": plat, "status": "login_walled"},
+                        )
+                        continue
+                    if sr.status_code != 200:
+                        continue
+                    s_items = parse_duckduckgo_html(sr.text, platform_filter=plat, limit=6)
+                    if not s_items:
+                        continue
+                    s_bytes = sr.content
+                    ev3 = RawEvidence(
+                        job_id=job.id,
+                        url=str(sr.url),
+                        http_status=sr.status_code,
+                        content_hash=hashlib.sha256(s_bytes).hexdigest(),
+                        storage_path="",
+                        byte_size=len(s_bytes),
+                        captured_at=utcnow(),
+                    )
+                    db.add(ev3)
+                    db.flush()
+                    ev3.storage_path = save_capture_bytes(job.id, ev3.id, s_bytes)
+                    job.pages_fetched += 1
+
+                    for s_it in s_items:
+                        if og_probes_used < 10:
+                            og = _fetch_public_social_og(
+                                s_it["url"],
+                                proxy_url=proxy_url,
+                                http_client=http_client,
+                            )
+                            og_probes_used += 1
+                            plat_key = next(iter(s_it["social_links"].keys()), plat.lower())
+                            if og.get("status") == "login_walled":
+                                s_it["social_enrichment_status"] = "login_walled"
+                                s_it["social_profiles"][plat_key]["og_status"] = "login_walled"
+                            elif og.get("status") == "public_metadata":
+                                if og.get("snippet") and not s_it.get("snippet"):
+                                    s_it["snippet"] = og["snippet"]
+                                    s_it["summary"] = og["snippet"]
+                                s_it["social_profiles"][plat_key].update(
+                                    {k: v for k, v in og.items() if v}
+                                )
+                    _persist_items(s_items, ev3.id, base_kw, count_yt=False)
+                except Exception as exc:
+                    log_event(
+                        db,
+                        job.id,
+                        "fetching",
+                        f"{plat} public search skipped/failed: {exc}",
+                        level="warning",
+                    )
+            db.commit()
+
+        if enrich_social and social_stats["channels_checked"] > 0:
             log_event(
                 db,
                 job.id,

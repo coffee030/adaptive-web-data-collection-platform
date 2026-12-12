@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "gemini-2.5-flash"
     llm_base_url: str = "https://api.openai.com/v1"
+    youtube_api_key: str = ""
 
 
 settings = Settings()
