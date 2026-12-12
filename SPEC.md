@@ -1,39 +1,62 @@
-# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v2.2`)
+# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v4.0` Handover Blueprint)
 
-## Problem Statement
-1. **Paying advertisers (Hong Kong SMBs & brands)** want a clean, professional SaaS dashboard—not a scraper console. Starting from a Google Trends–style search across all 26+ industry categories and multi-platform choices, they want to pick one or multiple KOLs interactively, immediately see animated budget, reach, clicks, ROAS, and 30-day payback curves, inspect KOL deep-dive drawers (evidence, brand safety, AI rationale, actual quote entry), save & compare campaign plans, record post-campaign actuals vs predicted ROI, and export executive PDF/HTML & CSV reports—with **zero machine jargon** on primary screens.
-2. **Collection operators & FYP evaluators** need an observable, dark-accented real-time telemetry console underneath: animated 5-stage scraping pipeline (`Redis Queue -> Proxy A/B -> Scrapling -> Validator/Quarantine -> SHA-256`), interactive charts, dark live execution log terminal, worker scaling / NFR01 benchmark visualization, proxy health controls, and an interactive **MCP Agent Tool Preview** proving scoped HTTP-only access without direct database coupling.
-3. **External AI agents** consume the platform exclusively through 12 scoped MCP 2.x tools over authenticated HTTP.
+> Living system specification and teammate handover guide synced to `v4.0` on `main`. See [`FEATURE_MAP.md`](./FEATURE_MAP.md) for how to test every flow and [`AGENTS.md`](./AGENTS.md) for invariants.
 
-## Solution (`v2.2` Complete Final Product)
+## 1. System Architecture (`8-Container Docker Compose`)
 
-### 1. Harbourline (Advertiser SaaS Dashboard — Linear / Stripe Inspired)
-- **Fixed Left Sidebar Navigation:** `Discovery & Plan Builder`, `Saved Plans & ROI Tracking`, `Executive Report`.
-- **Zero Machine Jargon:** Never surface `Track A/B`, `LLM_API_KEY`, `.env`, or raw UUIDs in primary advertiser screens. Subtle `Audit Details` popover reveals provenance metadata on demand.
-- **Google Trends–Style Full Search:**
-  - All **26+ Google Trends categories** (searchable dropdown with Cantonese/English labels & HK CPM benchmarks).
-  - **Multi-platform selector** (`YouTube`, `Instagram`, `Threads`, `Xiaohongshu`, `HK Media`) using real public scraping (YouTube HK + HK Media RSS + cross-platform public mentions) and transparent cross-platform budget strategy labeling for login-gated platforms.
-  - Budget (HK$), Campaign Goal (`Brand Awareness`, `Conversions`, `Store Visits`), and Language (`Cantonese` / `English`).
-- **Interactive Single-KOL vs Multi-KOL Plan Builder:**
-  - Every KOL card supports `+ Add to Plan / ✓ Selected` plus a `✨ Auto-Pick Best Mix` DP optimizer button.
-  - Selecting/deselecting KOLs calls `POST /api/harbourline/simulate-plan` (pure deterministic Python) to recalculate spend, remaining budget bar, reach, clicks, conversions, ROAS, ROI, Conservative/Base/Optimistic Payback Days, and a **30-day cumulative payback curve** (`recharts` `AreaChart` with break-even reference line).
-- **KOL Deep-Dive Slide-Over Drawer (`framer-motion`):**
-  - Audience & engagement metrics, recent scraped content links, brand-safety risk rating, live Gemini 2.5 Flash Cantonese commercial rationale & cooperation angle, and 1-click **Enter Actual Quote** (upgrades estimate to verified firm quote in DB and recalculates deterministically).
-- **Saved Campaign Plans & Post-Campaign ROI Tracking (`MKT-10`):**
-  - `campaign_plans` table (Alembic `0006_v22_campaign_plans`, strictly isolated by `company_id`).
-  - Save current KOL mix as a named plan, compare any 2 saved plans side-by-side, and log actual post-campaign spend/clicks/conversions/revenue to visualize **Predicted vs Actual ROI** variance.
-- **Exports:** 1-click Printable PDF/HTML Executive Proposal + CSV export for any active or saved plan.
+```mermaid
+flowchart LR
+  User["Browser UI (:3000)<br/>React 19 + Nginx"] --> API["FastAPI (:8000)<br/>RBAC + company_id"]
+  API --> PG[("PostgreSQL 16 (:5432)<br/>Alembic 0001–0008")]
+  API --> Redis[("Redis 7 (:6379)<br/>Broker & State")]
+  Redis --> Worker["Celery + Beat (-B) + Scrapling<br/>Dynamic 1x–8x Prefork Pool"]
+  Worker --> PG
+  Worker --> Storage["/app/capture_data<br/>SHA-256 Raw HTML"]
+  Worker --> Proxies["proxy_a & proxy_b<br/>HTTP Proxy Pool + Failover"]
+  Worker --> Bench["benchmark_site (:8090)<br/>Controlled NFR Fixtures"]
+  Worker --> LLM["OpenRouter (sk-or) / Gemini<br/>via .env"]
+  MCP["Scoped MCP 2.x (13 HTTP Tools)<br/>backend/mcp_server/server.py"] -->|"Authenticated HTTP Only (Zero DB Imports)"| API
+```
 
-### 2. Collection Core (Operator / Admin Dark-Accented Telemetry Console)
-- Hidden from advertiser accounts (`403` enforced).
-- **Animated 5-Stage Pipeline:** `Redis Queue -> Proxy A/B -> Scrapling -> Validator / Quarantine -> SHA-256 Storage` with live stage status and counts.
-- **Interactive Telemetry Charts (`recharts`):** Job throughput & success bar chart, Accepted vs Quarantined donut chart, and NFR01 multi-worker horizontal scaling chart (1x / 2x / 4x measured benchmarks).
-- **Dark Live Event Terminal:** Streaming `execution_events` feed with stage badges and latency timings.
-- **MCP Agent Interactive Preview Tab:** Lists all 12 scoped MCP tools, role permissions, HTTP endpoint mapping, and allows running safe live preview calls through the authenticated API.
-- Retains full Slice 1–3 engineering capabilities (Source/Profile management, Live Scrapling preview, Quarantine inspector, Proxy A/B health & failover).
+### Key Codebase Map (Where to Work)
+| Area | Responsibility | Key Files |
+| :--- | :--- | :--- |
+| **Auth & Security** | Role boundary (`planner` vs `operator`/`admin`), `company_id` isolation, SSRF URL check | `backend/app/security.py`, `backend/app/main.py`, `backend/app/models.py` |
+| **Collection Core** | Source profiles, static/custom scrape, quarantine, SHA-256 captures, schedules, proxy health | `backend/app/core/router.py`, `backend/app/core/scraper.py`, `backend/app/core/proxies.py`, `backend/app/core/live_discovery.py` |
+| **Harbourline Studio** | Advertiser briefs, HK discovery enrichment, Track A/B gate, deterministic DP & 30-day payback, saved plans & exports | `backend/app/harbourline/router.py`, `backend/app/harbourline/advisor.py`, `backend/app/harbourline/optimizer.py` |
+| **AI & MCP** | Provider-agnostic LLM analyzer (`sk-or-` auto-detect + Gemini), in-app copilot, 13-tool HTTP-only MCP server | `backend/app/ai/analyzer.py`, `backend/app/ai/copilot.py`, `backend/app/ai/router.py`, `backend/mcp_server/server.py` |
+| **Migrations & Tests** | Schema `0001`–`0008`, slice E2E suites, invariant/property fuzzing (`test_invariants_property.py`) | `backend/migrations/versions/`, `backend/tests/` |
+| **Frontend UI** | Dual studio UI, bilingual i18n (`EN` / `繁中`), `AI Agent` drawer, `⌘K` palette, toasts | `frontend/src/components/`, `frontend/src/lib/api.ts`, `frontend/src/lib/i18n.tsx` |
 
-### 3. Invariants Preserved
-- **Strict Company Isolation:** All `campaign_plans`, `commercial_evidence`, and `research_runs` scoped by `company_id`.
-- **Deterministic Financial Math:** Zero LLM arithmetic; all DP optimization, ROAS/ROI, and 30-day payback curves are pure deterministic Python.
-- **Honest Provenance & AI:** Every scraped record links `(job_id, raw_evidence_id, config_hash)` + SHA-256 digest. Real Gemini 2.5 Flash runs via `.env` (`x-goog-api-key` header, redacted on errors).
-- **HTTP-Only MCP:** Zero DB imports in `backend/mcp_server/`.
+---
+
+## 2. Two Workspaces + Scoped AI Agent (`v4.0`)
+
+### A. Harbourline (Brand Advertiser Workspace — Editorial Studio + Bento Craft)
+- **Top Floating Pill Navigation:** `Discover & Build`, `Saved Plans & Actuals`, `Executive Report`, plus bilingual `EN / 繁中` toggle and `AI Agent` drawer (`⌘K` / `Ctrl+K`). Zero machine jargon or operator controls exposed (`403` on `/api/core/*`).
+- **Brief Composer:** 2-level HK industry taxonomy (26+ Google Trends categories + custom industry), topic keyword, campaign budget (`HK$`), **Product Price / AOV (`HK$`)**, **Marketing Objective** (presets or custom goal), target audience, preferred content format, creator tier (`Nano / Micro / Mid / Macro`), and platforms (`YouTube`, `Instagram`, `Threads`, `X`, `HK Media`).
+- **Money-First Discovery & Comparison:** YouTube HK + HK News RSS capture with bounded public social/OpenGraph enrichment (stops cleanly at login/CAPTCHA gates). Shows Est. Spend vs Est. Revenue / Net Profit, AI rationale, dedicated `CreatorProfileView`, and 3-creator side-by-side **PK Compare**.
+- **Deterministic Optimization & Tracking (`MKT-08`–`MKT-10`):** Pure Python 0/1 knapsack DP (`optimize_budget_dp`), Track A vs Track B qualification (`qualify_commercial_evidence`), **Enter Actual Quote** upgrade, 30-day cumulative payback curve, saved `campaign_plans` + post-campaign actuals vs predicted ROAS, and printable HTML/CSV exports.
+
+### B. Collection Core (Operator / Admin Workspace — Apple Light Ceramic Bento)
+- **Active Scrape Launcher:** Toggle between **Keyword Discovery** and **Custom URL CSS Scraper** (extra fields, required fields, depth, proxy mode, optional auto-AI).
+- **Live Controls & Schedules:** Scale Celery concurrency (`1x–8x`), tune per-source rate limits (`req/min`), edit domain AI prompts, toggle/failover `proxy_a` ↔ `proxy_b`, inspect SHA-256 evidence & quarantine reasons, export CSV/JSON, and manage Celery Beat schedules (`0008_v40_schedule_config` + `Inspect Last Job`).
+- **Fixture Policy:** Synthetic benchmark targets (`benchmark_site:8090`) are isolated via `include_fixtures=false` in primary views.
+
+### C. Scoped MCP Server (`backend/mcp_server/server.py`)
+- Exposes **13 scoped MCP HTTP tools** (`platform_whoami`, 6 `harbourline_*`, 6 `core_*`). Enforces caller token & role; zero direct database imports.
+
+---
+
+## 3. Teammate Handover & Local Workflow
+
+1. **Boot Everything:** Copy `.env.example` → `.env` (optional `LLM_API_KEY` for OpenRouter `sk-or-...` or Gemini), then run:
+   ```powershell
+   docker compose up -d --build
+   ```
+2. **Verify Before Every Commit:** Always run `.\verify.ps1` from the repo root. Do not push if Ruff, pytest (including `test_invariants_property.py`), Alembic upgrade/downgrade, `tsc`, `vite build`, or `docker compose config` fails.
+3. **Safe Extension Rules for New Features:**
+   - **Adding a backend column?** Add an Alembic migration in `backend/migrations/versions/` (`down_revision` chained cleanly) and verify downgrade/upgrade via `.\verify.ps1`.
+   - **Changing budget/ROI logic?** Keep all math in `backend/app/harbourline/optimizer.py` (or deterministic Python helpers) and run `pytest tests/test_invariants_property.py`.
+   - **Changing scraper targets?** Pass through `validate_target_url` and `fetch_with_validated_redirects` (`robots.txt` + origin check enforced).
+   - **Adding an MCP tool?** Only call documented REST endpoints via `httpx` inside `backend/mcp_server/server.py`; never import `sqlalchemy`, `app.db`, or `app.models`.

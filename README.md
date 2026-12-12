@@ -82,7 +82,7 @@ flowchart LR
    Visit **http://localhost:3000** (`EN` by default; toggle `繁中` anytime from the header).
    - **Advertisers (`Harbourline`):** `planner_dining` / `planner123` · `planner_skincare` / `planner123`
    - **Operators & Admins (`Collection Core`):** `operator` / `operator123` · `admin` / `admin123`
-4. **Run Full Verification Gate (Lint, 45 Pytest Tests, Alembic Upgrade/Downgrade, Typecheck, Build):**
+4. **Run Full Verification Gate (Lint, Pytest & Property Invariants, Alembic Upgrade/Downgrade, Typecheck, Build):**
    ```powershell
    .\verify.ps1
    ```

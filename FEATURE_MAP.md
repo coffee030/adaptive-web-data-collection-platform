@@ -1,25 +1,38 @@
 # FEATURE_MAP.md
 
 Living verification map for empirical checks ("Prove It Works").
-Update this file as each vertical slice is implemented.
+Use **Global Verification** before every commit and **User-POV Walkthroughs** when verifying changes on the running Docker stack (`http://localhost:3000`).
 
 ## Global Verification Commands
-- One-command full local check (Windows): `.\verify.ps1`
-- Backend lint: `ruff check backend/app backend/tests backend/migrations`
-- Backend tests: `pytest backend/tests`
-- Frontend typecheck & build: `npm --prefix frontend run typecheck && npm --prefix frontend run build`
-- Full stack boot: `docker compose up -d --build`
+- **One-command full gate (Windows):** `.\verify.ps1`
+  - Runs `ruff check`, `pytest -v` (all slice + property/invariant tests), Alembic `upgrade head -> downgrade base -> upgrade head`, `npm run typecheck`, `npm run build`, and `docker compose config -q`.
+- **Full stack boot:** `docker compose up -d --build`
+- **NFR01 scaling benchmark:** `backend\.venv\Scripts\python.exe scripts\benchmark_scaling.py --jobs 12`
 
-## Slice & Release Verification Gates
+---
+
+## Live User-POV Verification & Gotchas Map
+
+| Flow | Account & Entry Point (User POV) | Observable Proof (Pass Criteria) | Known Gotchas (Do Not Break) |
+| :--- | :--- | :--- | :--- |
+| **1. Auth, RBAC & Isolation** (`FR01`, `MKT-01`, `NFR08`) | Sign in at `http://localhost:3000` as `planner_dining` / `planner123`, `planner_skincare` / `planner123`, or `operator` / `operator123` | `planner_*` lands on Harbourline only; `GET /api/core/sources` with a planner token returns `403`. Switching `EN` ↔ `繁中` updates UI + persists across reload. | Never relax `require_core_user` or mix `company_id` queries in `harbourline/router.py` (`plans`, `evidence`, `research_runs`). |
+| **2. Harbourline Brief, Discovery & DP Math** (`MKT-02`–`MKT-12`, `NFR11`) | `planner_dining` -> Harbourline **Discover & Build** -> enter budget (`HK$20,000`), product price (`HK$180`), goal, audience -> run analysis | Gallery cards show `—` for missing metrics (never fake `0`), Track A public notes stay separate from Track B firm quotes, **Enter Actual Quote** upgrades a creator, **Auto-Pick Best Mix** optimizes within budget, and **Plans / Report** save, compare actuals, and export HTML/CSV. | Never feed unverified Track A estimates into `optimize_budget_dp`. Keep all ROAS/ROI/payback math in deterministic Python (`optimizer.py`). |
+| **3. Collection Core Jobs & Provenance** (`FR02`–`FR10`, `FR14`–`FR15`, `NFR02`–`NFR03`) | `operator` -> Collection Core -> **Active Scrape Launcher** (Keyword or Custom URL) or **Schedules** -> click job row -> **Job Inspector** | Accepted items & quarantined items both trace to `(job_id, raw_evidence_id, config_hash)` + SHA-256 HTML file under `/app/capture_data`. Schedules trigger via Celery Beat / `Run Now` and link to `Inspect Last Job`. CSV/JSON exports match screen scope. | `include_fixtures` defaults to `false` so `benchmark_site` fixtures stay hidden in normal ops. Scraper must respect `robots.txt`, block cross-origin redirects, and stop cleanly at login/CAPTCHA gates. |
+| **4. Proxy Failover & Worker Scaling** (`FR08`, `FR11`–`FR12`, `NFR01`) | `operator` -> Collection Core -> **Proxy Pool** (`Check All` / `Failover Demo`) & **Worker Concurrency** (`1x`–`8x`) | Disabling `proxy_a` automatically fails over to `proxy_b`. Live concurrency selector updates Celery pool and reflects in status cards. `benchmark_scaling.py` measures 1w/2w/4w throughput against `:8090`. | `proxy_a` / `proxy_b` and `benchmark_site` are internal Docker service hostnames; `allow_fixture=True` applies strictly to explicit fixture/benchmark targets. |
+| **5. Scoped MCP AI Agent (13 Tools)** (`MKT-11`, `NFR08`) | Click **AI Agent** button or press `⌘K` / `Ctrl+K`; or run `backend/mcp_server/server.py` | Displays scoped tool-call inspection cards matching the signed-in role (`harbourline_*` for planners; `core_*` + `harbourline_*` for operators/admins). | `backend/mcp_server/` must contain **zero DB imports** (`sqlalchemy`, `app.db`, `app.models`, `psycopg`). Verified automatically by AST check in `pytest`. |
+
+---
+
+## Release & Slice Ledger
 
 | Version / Slice | Scope & FYP Requirements | Status | Empirical Verification Gate |
 | :--- | :--- | :--- | :--- |
-| **Slice 0** | Clean `v2` repo, 3-layer `.agents/` setup, `SPEC.md` lock | Done | Files committed & pushed on `v2`; `SPEC.md` approved |
-| **Slice 1** | Docker Compose skeleton (Postgres, Redis, FastAPI, Celery, React), auth & company isolation (`FR01`, `MKT-01`, `NFR07`, `NFR08`) | Done | `ruff` + 8 `pytest` + Alembic upgrade/downgrade/upgrade + `tsc`/`vite build` + independent code review + live Chromium E2E verified |
-| **Slice 2** | Collection Core: source profiles, visual preview, `Scrapling` worker, raw capture SHA-256, validation & quarantine, CSV/JSON export (`FR02`–`FR15`, `NFR02`–`NFR04`, `NFR06`) | Done | `verify.ps1` (12 pytest + Alembic `0001`/`0002`) + 6-container Docker stack + live Chromium E2E verified |
-| **Slice 3** | AI Analysis Layer + Proxy Health/Failover (`FR08`, `MKT-09`) | Done | `verify.ps1` (15 pytest + Alembic `0001`–`0003`) + 8-container Docker stack (`proxy_a`/`proxy_b`) + live proxy failover + live Chromium E2E verified |
-| **Slice 4** | Harbourline Advertiser Workspace: brief confirmation, discovery, Track A/B separation, Hybrid Research, deterministic DP budget optimizer & export (`MKT-02`–`MKT-10`, `MKT-12`, `NFR11`) | Done | `verify.ps1` (19 pytest + Alembic `0001`–`0004`) + live Chromium E2E verified |
-| **Slice 5** | First-Class MCP Server + NFR Scaling Benchmarks (1/2/4 workers) (`MKT-11`, `NFR01`, `NFR05`) | Done | `verify.ps1` (23 pytest incl. MCP scope & zero-DB-import guardrail) + live Docker `NFR01`: 1w=3.67 jobs/s (1.00x), 2w=6.81 jobs/s (1.85x), 4w=7.98 jobs/s (2.17x) |
-| **v2.1 – v2.3** | Live YouTube HK & HK News discovery, execution events, saved campaign plans + actuals (`MKT-10`), Active Scrape Launcher, Job Inspector, Advertiser Money Report (Views, Orders, Net Profit, Payback, printable HTML/CSV), Custom Industry | Done | `verify.ps1` + live Chromium E2E verified across Harbourline & Collection Core (`5eea197`) |
-| **v3.0** | OpenRouter `sk-or-` auto-detect + bounded parallel top-cohort AI + async Celery backfill, in-app Copilot MCP sidebar, 2-level industry tree, Creator Profile View + PK Compare, `0007_v30_core` schedules/prompts & embedded Beat, live worker concurrency `1x–8x` | Done | `verify.ps1` (41 pytest) + live Chromium verified (`7edef0d`): `深水埗點心` 29 HK creators + OpenRouter Cantonese AI + PK Compare + worker concurrency `1x–8x` + A→B failover |
-| **v4.0** | English default + `繁中` i18n toggle, Editorial Studio + Bento Craft Harbourline (floating pill nav, flexible custom goal, product price/audience/format/tier brief, Money-First gallery), Apple Light Ceramic Bento Collection Core (zero fixtures by default, toasts & spinners, enriched schedules `0008_v40_sched` + `Inspect Last Job`), bounded public social enrichment (YouTube About + public OG without login-wall bypass), `AI Agent` naming & hygiene | Done | `verify.ps1` (with `test_v40_upgrades.py` + Alembic `0008_v40_sched`) + live 8-container Docker Chromium verification |
+| **Slice 0** | Clean foundation, workflow skills, initial spec | Done | Committed & archived; evolved into `v4.0` on `main` |
+| **Slice 1** | Docker Compose stack, auth & company isolation (`FR01`, `MKT-01`, `NFR07`, `NFR08`) | Done | `ruff` + 8 `pytest` + Alembic upgrade/downgrade + `tsc`/`vite build` + Chromium E2E |
+| **Slice 2** | Collection Core: profiles, preview, `Scrapling` parser, SHA-256 capture, quarantine, export (`FR02`–`FR15`, `NFR02`–`NFR04`, `NFR06`) | Done | `verify.ps1` + 6-container Docker stack + live Chromium E2E |
+| **Slice 3** | AI Analysis Layer + Proxy Health/Failover (`FR08`, `MKT-09`) | Done | `verify.ps1` + 8-container Docker (`proxy_a`/`proxy_b`) + live failover + Chromium E2E |
+| **Slice 4** | Harbourline Workspace: criteria, discovery, Track A/B, DP optimizer & export (`MKT-02`–`MKT-12`, `NFR11`) | Done | `verify.ps1` + live Chromium E2E |
+| **Slice 5** | Scoped HTTP-only MCP Server + NFR01 scaling (`MKT-11`, `NFR01`, `NFR05`) | Done | `verify.ps1` (incl. MCP zero-DB guardrail) + Docker `NFR01`: 1w=3.67, 2w=6.81 (1.85x), 4w=7.98 jobs/s (2.17x) |
+| **v2.1 – v2.3** | Live YouTube HK & HK News discovery, execution events, saved plans + actuals (`MKT-10`), Active Scrape Launcher, Job Inspector, HTML/CSV reports | Done | `verify.ps1` + live Chromium E2E (`5eea197`) |
+| **v3.0** | OpenRouter `sk-or-` auto-detect, bounded parallel AI, in-app AI Agent sidebar, 2-level industry tree, Creator Profile + PK Compare, schedules + `1x–8x` pool (`0007`) | Done | `verify.ps1` + live Chromium verified (`7edef0d`) |
+| **v4.0** | `EN` default + `繁中` toggle, Editorial Bento Harbourline + Ceramic Bento Collection Core, `include_fixtures=false`, bounded public social enrichment, enriched schedules (`0008`) + `Inspect Last Job` | Done | `verify.ps1` + live 8-container Docker Chromium verification |
