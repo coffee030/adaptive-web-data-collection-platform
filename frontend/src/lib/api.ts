@@ -212,6 +212,18 @@ export interface AIInsightItem {
 
 export interface DiscoveryCardItem {
   record_id: string;
+  captured_at?: string | null;
+  age_hours?: number | null;
+  freshness_status?: "fresh" | "aging" | "stale";
+  videos_found?: number;
+  video_history?: {
+    title: string;
+    url: string;
+    views: number | null;
+    published_at: string | null;
+    captured_at?: string | null;
+  }[];
+  social_links?: Record<string, string>;
   observed_track_a: {
     title: string;
     creator: string | null;
@@ -458,6 +470,9 @@ export interface KolRecommendationItem {
   raw_evidence_id: string;
   record_id: string;
   recommended_format: string;
+  captured_at?: string | null;
+  age_hours?: number | null;
+  freshness_status?: "fresh" | "aging" | "stale";
   ai_insight: {
     status: string;
     summary: string | null;
@@ -482,6 +497,7 @@ export interface DecisionReport {
     target_audience?: string | null;
     content_format?: string | null;
     creator_tier?: string | null;
+    recency_window?: string | null;
   };
   brief_context?: {
     goal: string;
@@ -489,6 +505,7 @@ export interface DecisionReport {
     target_audience: string;
     content_format: string;
     creator_tier: string;
+    recency_window?: string;
   };
   assumptions?: {
     aov_hkd: number;
@@ -502,6 +519,11 @@ export interface DecisionReport {
     kol_videos_scraped: number;
     hk_editorial_articles_scraped: number;
     ai_configured: boolean;
+    freshness_summary?: {
+      fresh: number;
+      aging: number;
+      stale: number;
+    };
   };
   executive_summary: {
     recommended_platform: string;
@@ -663,6 +685,41 @@ export interface AnalyzeCampaignResponse {
   cached: boolean;
   report: DecisionReport;
   created_at: string;
+}
+
+export interface ParsedBriefResponse {
+  brief_text: string;
+  language: "Cantonese" | "English";
+  keyword: string;
+  sector: string;
+  sector_label_zh: string;
+  goal: string;
+  mandatory_constraints: {
+    budget_hkd: number;
+    product_price_hkd: number;
+    platforms: string[];
+    market: string;
+  };
+  preferences: {
+    creator_tier: string;
+    content_format: string;
+    target_audience: string;
+    recency_window: "30d" | "6m" | "12m" | "any";
+  };
+  defaults_applied: string[];
+  field_sources: Record<string, string>;
+  parser_mode: string;
+}
+
+export interface RefreshStaleResponse {
+  refreshed: boolean;
+  stale_count: number;
+  aging_count: number;
+  fresh_count: number;
+  refreshed_count: number;
+  job_id: string | null;
+  run_id: string | null;
+  report: DecisionReport | null;
 }
 
 export interface WorkerControlStatus {
@@ -912,6 +969,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  parseBrief: (payload: {
+    brief_text: string;
+    language?: "Cantonese" | "English";
+    use_llm_polish?: boolean;
+  }) =>
+    request<ParsedBriefResponse>("/api/harbourline/parse-brief", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   analyzeCampaign: (payload: {
     sector: string;
     keyword: string;
@@ -923,9 +989,24 @@ export const api = {
     target_audience?: string;
     content_format?: string;
     creator_tier?: string;
+    recency_window?: "30d" | "6m" | "12m" | "any";
     force_refresh?: boolean;
   }) =>
     request<AnalyzeCampaignResponse>("/api/harbourline/analyze", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  refreshStale: (payload: {
+    run_id?: string;
+    keyword?: string;
+    sector?: string;
+    language?: "Cantonese" | "English";
+    platforms?: string[];
+    recency_window?: "30d" | "6m" | "12m" | "any";
+    stale_after_hours?: number;
+    force?: boolean;
+  }) =>
+    request<RefreshStaleResponse>("/api/harbourline/refresh-stale", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

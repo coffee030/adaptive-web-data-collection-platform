@@ -137,15 +137,22 @@ export function CreatorProfileView({
   const chartData = videos.map((v, idx) => ({
     name: `#${idx + 1}`,
     fullTitle: v.title,
+    publishedAt: v.published_at || "—",
     views: v.views ?? 0,
+    hasViews: v.views != null,
     url: v.url,
   }));
-  const viewNums = videos.map((v) => v.views ?? 0).filter((n) => n > 0);
+  const viewNums = videos
+    .map((v) => v.views)
+    .filter((n): n is number => typeof n === "number" && n > 0);
+  const sortedViewNums = [...viewNums].sort((a, b) => a - b);
+  const medianViews =
+    sortedViewNums.length > 0 ? sortedViewNums[Math.floor(sortedViewNums.length / 2)] : null;
   const avgViews =
-    viewNums.length > 0 ? Math.round(viewNums.reduce((a, b) => a + b, 0) / viewNums.length) : 0;
-  const peakViews = viewNums.length > 0 ? Math.max(...viewNums) : 0;
+    viewNums.length > 0 ? Math.round(viewNums.reduce((a, b) => a + b, 0) / viewNums.length) : null;
+  const peakViews = viewNums.length > 0 ? Math.max(...viewNums) : null;
 
-  const estViews = Math.max(8000, kol.observed_views ?? avgViews ?? 18000);
+  const estViews = Math.max(8000, kol.observed_views ?? medianViews ?? avgViews ?? 18000);
   const estClicks = estViews * assumptions.ctr;
   const estOrders = estClicks * assumptions.cvr;
   const estRevenue = estOrders * assumptions.aov;
@@ -157,10 +164,30 @@ export function CreatorProfileView({
   const paybackDays =
     grossProfit > 0 && kol.quote_hkd > 0 ? Math.ceil(kol.quote_hkd / (grossProfit / 30)) : null;
 
-  const socialEntries = Object.entries(kol.social_links ?? {}).filter(
+  const mergedSocialLinks: Record<string, string> = { ...(kol.social_links ?? {}) };
+  if (!mergedSocialLinks.youtube) {
+    if (kol.channel_url && kol.channel_url.startsWith("http")) {
+      mergedSocialLinks.youtube = kol.channel_url;
+    } else if (kol.platform === "YouTube" && kol.sample_url.startsWith("http")) {
+      mergedSocialLinks.youtube = kol.sample_url;
+    }
+  }
+  const socialEntries = Object.entries(mergedSocialLinks).filter(
     ([, url]) => typeof url === "string" && url.startsWith("http")
   );
   const socialProfileList = Object.entries(kol.social_profiles ?? {});
+  const freshnessTone =
+    kol.freshness_status === "fresh"
+      ? "emerald"
+      : kol.freshness_status === "aging"
+        ? "amber"
+        : "rose";
+  const ageLabel =
+    kol.age_hours == null
+      ? ""
+      : kol.age_hours < 24
+        ? `${Math.max(0, Math.round(kol.age_hours))}h`
+        : `${Math.round(kol.age_hours / 24)}d`;
 
   const handleSaveQuote = async () => {
     const val = Number(quoteInput);
@@ -235,10 +262,22 @@ export function CreatorProfileView({
                   <ShieldCheck className="h-3 w-3" /> {pick("Brand Safe", "低風險")}
                 </Badge>
               )}
+              {kol.freshness_status && (
+                <Badge tone={freshnessTone}>
+                  {kol.freshness_status === "fresh"
+                    ? pick(`Fresh${ageLabel ? ` · ${ageLabel}` : ""}`, `最新${ageLabel ? ` · ${ageLabel}` : ""}`)
+                    : kol.freshness_status === "aging"
+                      ? pick(`Aging${ageLabel ? ` · ${ageLabel}` : ""}`, `稍舊${ageLabel ? ` · ${ageLabel}` : ""}`)
+                      : pick(`Stale${ageLabel ? ` · ${ageLabel}` : ""}`, `過時${ageLabel ? ` · ${ageLabel}` : ""}`)}
+                </Badge>
+              )}
             </div>
             <p className="mt-1 text-xs text-[#6E6E73]">
               {kol.recommended_format} · {videos.length} {pick("videos captured", "條已擷取影片")} ·{" "}
               <span className="font-mono">{kol.raw_evidence_id.slice(0, 10)}</span>
+              {kol.captured_at && (
+                <> · {pick("Captured", "擷取於")} {new Date(kol.captured_at).toLocaleDateString()}</>
+              )}
             </p>
           </div>
         </div>
@@ -355,48 +394,69 @@ export function CreatorProfileView({
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
                   <TrendingUp className="h-4 w-4 text-blue-600" />
-                  {pick("Video Performance", "公開影片表現")}
+                  {pick("Recent Video Performance", "近期公開影片表現")}
                 </h3>
               </div>
-              <div className="flex items-center gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="rounded-full bg-[#FAF9F5] px-3 py-1">
+                  <span className="text-[#6E6E73]">{pick("Median ", "中位數 ")}</span>
+                  <strong className="font-mono text-[#141413]">
+                    {medianViews != null ? medianViews.toLocaleString() : "—"}
+                  </strong>
+                </div>
                 <div className="rounded-full bg-[#FAF9F5] px-3 py-1">
                   <span className="text-[#6E6E73]">{pick("Avg ", "平均 ")}</span>
-                  <strong className="font-mono text-[#141413]">{avgViews.toLocaleString()}</strong>
+                  <strong className="font-mono text-[#141413]">
+                    {avgViews != null ? avgViews.toLocaleString() : "—"}
+                  </strong>
                 </div>
                 <div className="rounded-full bg-blue-50 px-3 py-1">
                   <span className="text-blue-600">{pick("Peak ", "最高 ")}</span>
-                  <strong className="font-mono text-blue-700">{peakViews.toLocaleString()}</strong>
+                  <strong className="font-mono text-blue-700">
+                    {peakViews != null ? peakViews.toLocaleString() : "—"}
+                  </strong>
                 </div>
               </div>
             </div>
 
-            <div className="h-60 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E0" />
-                  <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#6E6E73" }} />
-                  <YAxis
-                    tick={{ fontSize: 11, fill: "#6E6E73" }}
-                    tickFormatter={(v: number) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v))}
-                  />
-                  <Tooltip
-                    formatter={(val: unknown) => [Number(val).toLocaleString(), pick("Views", "觀看次數")]}
-                    labelFormatter={(_, payload) =>
-                      String(payload?.[0]?.payload?.fullTitle ?? "")
-                    }
-                  />
-                  {avgViews > 0 && (
-                    <ReferenceLine
-                      y={avgViews}
-                      stroke="#F59E0B"
-                      strokeDasharray="4 4"
-                      label={{ value: pick("Avg", "平均"), position: "right", fill: "#D97706", fontSize: 11 }}
+            {viewNums.length === 0 ? (
+              <div className="flex h-44 items-center justify-center rounded-2xl border border-dashed border-[#E7E5E0] bg-[#FAF9F5] px-4 text-center text-xs text-[#6E6E73]">
+                {pick(
+                  "No public view counts returned for these captures (shown honestly as —).",
+                  "此批公開擷取暫無觀看次數數據（以 — 如實顯示，不會偽造數字）。"
+                )}
+              </div>
+            ) : (
+              <div className="h-60 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E0" />
+                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#6E6E73" }} />
+                    <YAxis
+                      tick={{ fontSize: 11, fill: "#6E6E73" }}
+                      tickFormatter={(v: number) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v))}
                     />
-                  )}
-                  <Bar dataKey="views" fill="#141413" radius={[8, 8, 0, 0]} maxBarSize={46} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+                    <Tooltip
+                      formatter={(val: unknown) => [Number(val).toLocaleString(), pick("Views", "觀看次數")]}
+                      labelFormatter={(_, payload) => {
+                        const row = payload?.[0]?.payload;
+                        if (!row) return "";
+                        return `${String(row.fullTitle ?? "")} (${String(row.publishedAt ?? "—")})`;
+                      }}
+                    />
+                    {avgViews !== null && avgViews > 0 && (
+                      <ReferenceLine
+                        y={avgViews}
+                        stroke="#F59E0B"
+                        strokeDasharray="4 4"
+                        label={{ value: pick("Avg", "平均"), position: "right", fill: "#D97706", fontSize: 11 }}
+                      />
+                    )}
+                    <Bar dataKey="views" fill="#141413" radius={[8, 8, 0, 0]} maxBarSize={46} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </Card>
 
           <Card className="editorial-card p-5">
@@ -407,21 +467,27 @@ export function CreatorProfileView({
             <div className="divide-y divide-[#E7E5E0]">
               {videos.map((v, idx) => (
                 <div key={`${v.url}-${idx}`} className="flex items-center justify-between gap-3 py-2.5 text-xs">
-                  <div className="min-w-0">
-                    <a
-                      href={v.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="block truncate font-medium text-[#141413] hover:text-blue-600"
-                    >
-                      {v.title}
-                    </a>
-                    <div className="text-[11px] text-[#6E6E73]">
-                      {v.published_at || pick("Recent", "近期")}
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <span className="mt-0.5 shrink-0 rounded-md bg-[#FAF9F5] px-1.5 py-0.5 font-mono text-[10px] text-[#6E6E73]">
+                      #{idx + 1}
+                    </span>
+                    <div className="min-w-0">
+                      <a
+                        href={v.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 truncate font-medium text-[#141413] hover:text-blue-600"
+                      >
+                        <span className="truncate">{v.title}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+                      </a>
+                      <div className="text-[11px] text-[#6E6E73]">
+                        {v.published_at || "—"}
+                      </div>
                     </div>
                   </div>
                   <div className="shrink-0 text-right font-mono font-semibold text-[#141413]">
-                    {v.views ? `${v.views.toLocaleString()}` : "—"}
+                    {v.views != null ? `${v.views.toLocaleString()}` : "—"}
                   </div>
                 </div>
               ))}

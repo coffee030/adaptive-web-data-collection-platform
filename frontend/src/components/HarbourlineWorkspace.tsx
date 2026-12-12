@@ -13,9 +13,11 @@ import {
   YAxis,
 } from "recharts";
 import {
+  AlertCircle,
   BookmarkCheck,
   Check,
   ChevronRight,
+  Clock,
   Compass,
   Download,
   ExternalLink,
@@ -25,12 +27,15 @@ import {
   Info,
   Layers,
   Loader2,
+  MessageSquareText,
   Plus,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   TrendingUp,
+  Wand2,
 } from "lucide-react";
 import {
   api,
@@ -40,6 +45,7 @@ import {
   type CatalogPlatform,
   type DecisionReport,
   type KolRecommendationItem,
+  type ParsedBriefResponse,
   type SavedCampaignPlan,
   type SimulatedPlanResponse,
   type UserProfile,
@@ -84,6 +90,38 @@ const OBJECTIVE_PRESETS = [
   { value: "product_launch", en: "Product Launch", zh: "新品發佈" },
 ];
 
+const NL_SAMPLE_BRIEFS = [
+  {
+    labelEn: "SSP Dim Sum (Cantonese)",
+    labelZh: "深水埗點心（粵語範例）",
+    text: "預算2萬賣$180深水埗點心，一定要香港YouTube同IG，最好近半年微網紅",
+  },
+  {
+    labelEn: "Hydrating Serum (English)",
+    labelZh: "保濕精華（英文範例）",
+    text: "Budget HK$25,000 selling $480 hydrating serum in HK, must be YouTube and Instagram, prefer micro creators from last 30 days",
+  },
+  {
+    labelEn: "Specialty Cafe (Cantonese)",
+    labelZh: "精品咖啡店（粵語範例）",
+    text: "預算1.5萬推廣旺角精品咖啡店，客單價$85，要IG同Threads探店短片，近30日",
+  },
+];
+
+const RECENCY_OPTIONS: { value: "30d" | "6m" | "12m" | "any"; en: string; zh: string }[] = [
+  { value: "30d", en: "30d", zh: "近30日" },
+  { value: "6m", en: "6m", zh: "近半年" },
+  { value: "12m", en: "12m", zh: "近1年" },
+  { value: "any", en: "Any", zh: "不限" },
+];
+
+const CARD_SOCIAL_BADGE: Record<string, string> = {
+  youtube: "border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100",
+  instagram: "border-fuchsia-200 bg-fuchsia-50/70 text-fuchsia-700 hover:bg-fuchsia-100",
+  threads: "border-black/15 bg-black/[0.04] text-[#141413] hover:bg-black/[0.08]",
+  x: "border-sky-200 bg-sky-50/70 text-sky-700 hover:bg-sky-100",
+};
+
 type NavSection = "discover" | "budget" | "plans";
 
 function formatNumber(n: number | null | undefined): string {
@@ -112,6 +150,13 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const toast = useToast();
 
   const [nav, setNav] = useState<NavSection>("discover");
+  const [composerMode, setComposerMode] = useState<"nl" | "studio">("nl");
+  const [nlBriefText, setNlBriefText] = useState(
+    "預算2萬賣$180深水埗點心，一定要香港YouTube同IG，最好近半年微網紅"
+  );
+  const [parsingBrief, setParsingBrief] = useState(false);
+  const [parsedBrief, setParsedBrief] = useState<ParsedBriefResponse | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
   const [categories, setCategories] = useState<CatalogCategory[]>([]);
   const [platformsCatalog, setPlatformsCatalog] = useState<CatalogPlatform[]>([]);
 
@@ -123,11 +168,12 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const [keyword, setKeyword] = useState("深水埗點心");
   const [budgetHkd, setBudgetHkd] = useState("20000");
-  const [productPriceHkd, setProductPriceHkd] = useState("280");
+  const [productPriceHkd, setProductPriceHkd] = useState("180");
   const [goal, setGoal] = useState("conversions");
   const [targetAudience, setTargetAudience] = useState("HK Young Professionals 22–38");
   const [contentFormat, setContentFormat] = useState("YouTube Deep Review + Short Clips");
   const [creatorTier, setCreatorTier] = useState("any");
+  const [recencyWindow, setRecencyWindow] = useState<"30d" | "6m" | "12m" | "any">("12m");
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>([
     "YouTube",
     "Instagram",
@@ -142,6 +188,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [pkCompareOpen, setPkCompareOpen] = useState(false);
 
   const [analyzing, setAnalyzing] = useState(false);
+  const [refreshingStale, setRefreshingStale] = useState(false);
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [progressIdx, setProgressIdx] = useState(0);
   const [runId, setRunId] = useState<string | null>(null);
   const [report, setReport] = useState<DecisionReport | null>(null);
@@ -281,33 +329,59 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     };
   }, [aovInput, marginPctInput]);
 
-  const handleAnalyze = async (e?: FormEvent, forceRefresh = false) => {
-    if (e) e.preventDefault();
-    if (!keyword.trim()) return;
+  const executeAnalyze = async (
+    overrides?: {
+      sector?: string;
+      keyword?: string;
+      budget_hkd?: number;
+      goal?: string;
+      platforms?: string[];
+      product_price_hkd?: number;
+      target_audience?: string;
+      content_format?: string;
+      creator_tier?: string;
+      recency_window?: "30d" | "6m" | "12m" | "any";
+      language?: "Cantonese" | "English";
+    },
+    forceRefresh = false
+  ) => {
+    const kw = (overrides?.keyword ?? keyword).trim();
+    if (!kw) return;
     onError(null);
+    setAnalyzeError(null);
     setActiveKol(null);
     setAnalyzing(true);
     try {
-      const budgetNum = Math.max(3000, Number(budgetHkd) || 20000);
-      const priceNum = Number(productPriceHkd);
-      const platformsToUse = selectedPlatforms.length > 0 ? selectedPlatforms : ["YouTube"];
+      const budgetNum = Math.max(3000, overrides?.budget_hkd ?? (Number(budgetHkd) || 20000));
+      const priceNum = overrides?.product_price_hkd ?? Number(productPriceHkd);
+      const platformsToUse =
+        overrides?.platforms && overrides.platforms.length > 0
+          ? overrides.platforms
+          : selectedPlatforms.length > 0
+            ? selectedPlatforms
+            : ["YouTube"];
       const effectiveSector =
-        sector === "Custom"
+        overrides?.sector ??
+        (sector === "Custom"
           ? customSectorName.trim() || "Custom"
-          : selectedSubcategory || sector;
-      const analysisLang: "Cantonese" | "English" = locale === "zh-HK" ? "Cantonese" : "English";
+          : selectedSubcategory || sector);
+      const analysisLang: "Cantonese" | "English" =
+        overrides?.language ?? (locale === "zh-HK" ? "Cantonese" : "English");
+      const effectiveTier = overrides?.creator_tier ?? creatorTier;
+      const effectiveRecency = overrides?.recency_window ?? recencyWindow;
 
       const res = await api.analyzeCampaign({
         sector: effectiveSector,
-        keyword: keyword.trim(),
+        keyword: kw,
         budget_hkd: budgetNum,
-        goal: goal.trim() || "conversions",
+        goal: (overrides?.goal ?? goal).trim() || "conversions",
         language: analysisLang,
         platforms: platformsToUse,
         product_price_hkd: Number.isFinite(priceNum) && priceNum >= 1 ? Math.round(priceNum) : undefined,
-        target_audience: targetAudience.trim() || undefined,
-        content_format: contentFormat.trim() || undefined,
-        creator_tier: creatorTier !== "any" ? creatorTier : undefined,
+        target_audience: (overrides?.target_audience ?? targetAudience).trim() || undefined,
+        content_format: (overrides?.content_format ?? contentFormat).trim() || undefined,
+        creator_tier: effectiveTier !== "any" ? effectiveTier : undefined,
+        recency_window: effectiveRecency,
         force_refresh: forceRefresh,
       });
       setRunId(res.run_id);
@@ -337,10 +411,132 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       );
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : pick("Discovery failed", "搜尋分析失敗");
+      setAnalyzeError(msg);
       onError(msg);
       toast.error(msg);
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleAnalyze = async (e?: FormEvent, forceRefresh = false) => {
+    if (e) e.preventDefault();
+    await executeAnalyze(undefined, forceRefresh);
+  };
+
+  const applyParsedToStudio = (parsed: ParsedBriefResponse) => {
+    setKeyword(parsed.keyword);
+    setSector(parsed.sector);
+    setSelectedSubcategory("");
+    setBudgetHkd(String(parsed.mandatory_constraints.budget_hkd));
+    setProductPriceHkd(String(parsed.mandatory_constraints.product_price_hkd));
+    setSelectedPlatforms(
+      parsed.mandatory_constraints.platforms.length > 0
+        ? parsed.mandatory_constraints.platforms
+        : ["YouTube"]
+    );
+    setGoal(parsed.goal);
+    setCreatorTier(parsed.preferences.creator_tier || "any");
+    setContentFormat(parsed.preferences.content_format || "");
+    setTargetAudience(parsed.preferences.target_audience || "");
+    setRecencyWindow(parsed.preferences.recency_window || "12m");
+  };
+
+  const handleParseBrief = async (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    if (!nlBriefText.trim()) return;
+    setParsingBrief(true);
+    setParseError(null);
+    try {
+      const parsed = await api.parseBrief({
+        brief_text: nlBriefText.trim(),
+      });
+      setParsedBrief(parsed);
+      applyParsedToStudio(parsed);
+      toast.success(
+        pick("Brief parsed — review constraints below", "已解析簡報，請核對以下必須條件與偏好")
+      );
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : pick("Failed to parse brief", "簡報解析失敗");
+      setParseError(msg);
+      toast.error(msg);
+    } finally {
+      setParsingBrief(false);
+    }
+  };
+
+  const handleLaunchFromParsed = async () => {
+    if (!parsedBrief) return;
+    applyParsedToStudio(parsedBrief);
+    await executeAnalyze(
+      {
+        sector: parsedBrief.sector,
+        keyword: parsedBrief.keyword,
+        budget_hkd: parsedBrief.mandatory_constraints.budget_hkd,
+        product_price_hkd: parsedBrief.mandatory_constraints.product_price_hkd,
+        platforms: parsedBrief.mandatory_constraints.platforms,
+        goal: parsedBrief.goal,
+        creator_tier: parsedBrief.preferences.creator_tier,
+        content_format: parsedBrief.preferences.content_format,
+        target_audience: parsedBrief.preferences.target_audience,
+        recency_window: parsedBrief.preferences.recency_window,
+        language: parsedBrief.language,
+      },
+      false
+    );
+  };
+
+  const handleRefreshStale = async () => {
+    if (!report) return;
+    setRefreshingStale(true);
+    setAnalyzeError(null);
+    try {
+      const res = await api.refreshStale({
+        run_id: runId ?? undefined,
+        keyword: report.query.keyword,
+        sector: report.query.sector,
+        language: locale === "zh-HK" ? "Cantonese" : "English",
+        platforms: report.query.platforms ?? selectedPlatforms,
+        recency_window: recencyWindow,
+        stale_after_hours: 168,
+      });
+      if (res.refreshed && res.report) {
+        if (res.run_id) setRunId(res.run_id);
+        setReport(res.report);
+        const optimalNames = res.report.full_plan.selected.map((s) => s.creator_name);
+        const nextNames =
+          pickedNames.length > 0
+            ? pickedNames
+            : optimalNames.length > 0
+              ? optimalNames
+              : res.report.kol_recommendations.slice(0, 2).map((k) => k.creator_name);
+        await runSimulation(
+          nextNames,
+          res.report,
+          res.report.query.budget_hkd,
+          res.report.query.platforms ?? selectedPlatforms,
+          currentMoneyOverrides()
+        );
+        toast.success(
+          pick(
+            `Refreshed ${res.stale_count} stale creator(s) with ${res.refreshed_count} live records`,
+            `已重新擷取 ${res.stale_count} 位過時創作者（更新 ${res.refreshed_count} 條最新記錄）`
+          )
+        );
+      } else {
+        toast.info(
+          pick(
+            `All ${res.fresh_count + res.aging_count} creators are within 7 days (${res.fresh_count} fresh).`,
+            `所有創作者數據均在 7 日內（${res.fresh_count} 位為 24 小時內最新），暫無過時記錄。`
+          )
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : pick("Refresh stale failed", "更新過時數據失敗");
+      setAnalyzeError(msg);
+      toast.error(msg);
+    } finally {
+      setRefreshingStale(false);
     }
   };
 
@@ -733,7 +929,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
             />
           ) : (
             <>
-              {/* Editorial Command Canvas Hero + Focused Bento Brief Composer */}
+              {/* Editorial Command Canvas Hero + Dual-Mode Brief Composer */}
               <div className="mx-auto max-w-5xl space-y-6">
                 <div className="text-center space-y-2 pt-2">
                   <h1 className="font-editorial text-4xl sm:text-5xl tracking-tight text-[#141413]">
@@ -744,13 +940,287 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   </h1>
                   <p className="text-sm text-[#6E6E73]">
                     {pick(
-                      "Live discovery, public social links, product pricing & deterministic ROI.",
-                      "即時創作者擷取、公開跨平台連結、產品定價與確定性回本模型。"
+                      "Describe your campaign in one sentence or tune every parameter in the structured studio.",
+                      "用一句話描述推廣目標即可自動拆解條件，或切換至進階表單精準微調。"
                     )}
                   </p>
                 </div>
 
-                <form onSubmit={(e) => void handleAnalyze(e, false)} className="editorial-card p-6 space-y-5">
+                {/* Mode Switcher */}
+                <div className="flex items-center justify-center">
+                  <div className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white p-1 shadow-xs">
+                    <button
+                      type="button"
+                      onClick={() => setComposerMode("nl")}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition cursor-pointer ${
+                        composerMode === "nl"
+                          ? "bg-[#141413] text-white shadow-xs"
+                          : "text-[#6E6E73] hover:text-[#141413]"
+                      }`}
+                    >
+                      <MessageSquareText className="h-3.5 w-3.5" />
+                      {pick("1-Sentence Brief", "一句話智能簡報")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setComposerMode("studio")}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition cursor-pointer ${
+                        composerMode === "studio"
+                          ? "bg-[#141413] text-white shadow-xs"
+                          : "text-[#6E6E73] hover:text-[#141413]"
+                      }`}
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      {pick("Structured Studio", "進階結構化表單")}
+                    </button>
+                  </div>
+                </div>
+
+                {composerMode === "nl" ? (
+                  <div className="editorial-card p-6 space-y-5">
+                    <form onSubmit={(e) => void handleParseBrief(e)} className="space-y-4">
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label htmlFor="hl-nl-brief" className="text-xs font-medium text-[#52525B]">
+                            {pick(
+                              "Tell us your budget, product price, target platforms, and ideal creator in plain Cantonese or English",
+                              "用廣東話或英文輸入預算、產品售價、必選平台及創作者偏好"
+                            )}
+                          </label>
+                          <span className="text-[11px] text-[#8E8E93]">
+                            {pick("Deterministic offline parser · zero hallucinated math", "確定性離線解析 · 絕不虛構預算")}
+                          </span>
+                        </div>
+                        <textarea
+                          id="hl-nl-brief"
+                          rows={2}
+                          value={nlBriefText}
+                          onChange={(e) => setNlBriefText(e.target.value)}
+                          placeholder={pick(
+                            "e.g. Budget HK$20,000 selling $180 dim sum in HK, must be YouTube & IG, prefer micro creators from last 6 months",
+                            "例如：預算2萬賣$180深水埗點心，一定要香港YouTube同IG，最好近半年微網紅"
+                          )}
+                          className="w-full rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-3 text-sm text-[#141413] placeholder:text-[#A1A1AA] focus:border-[#141413] focus:bg-white focus:outline-none"
+                          required
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span className="text-[#8E8E93]">{pick("Examples:", "範例：")}</span>
+                          {NL_SAMPLE_BRIEFS.map((sample) => (
+                            <button
+                              key={sample.labelEn}
+                              type="button"
+                              onClick={() => {
+                                setNlBriefText(sample.text);
+                                setParsedBrief(null);
+                                setParseError(null);
+                              }}
+                              className="rounded-full border border-[#E7E5E0] bg-white px-2.5 py-1 text-[11px] text-[#52525B] transition hover:border-black/30 hover:text-[#141413] cursor-pointer"
+                            >
+                              {pick(sample.labelEn, sample.labelZh)}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={parsingBrief || analyzing}
+                          className="inline-flex items-center gap-2 rounded-full bg-[#141413] px-5 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#272725] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+                        >
+                          {parsingBrief ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="h-3.5 w-3.5" />
+                          )}
+                          {parsingBrief ? pick("Parsing…", "解析中…") : pick("Parse Brief", "解析簡報")}
+                        </button>
+                      </div>
+                    </form>
+
+                    {parseError && (
+                      <div className="flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+                        <AlertCircle className="h-4 w-4 shrink-0" />
+                        <span>{parseError}</span>
+                      </div>
+                    )}
+
+                    {parsedBrief && (
+                      <div className="space-y-4 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E5E0] pb-3">
+                          <div>
+                            <div className="text-xs font-semibold text-[#141413]">
+                              {pick("Parsed Brief Confirmation", "簡報拆解確認卡")}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#6E6E73]">
+                              {pick("Keyword", "關鍵字")}: <strong className="text-[#141413]">{parsedBrief.keyword}</strong> ·{" "}
+                              {pick("Sector", "行業")}:{" "}
+                              <strong className="text-[#141413]">
+                                {pick(parsedBrief.sector, parsedBrief.sector_label_zh)}
+                              </strong>
+                            </div>
+                          </div>
+                          <span className="rounded-full border border-[#E7E5E0] bg-white px-2.5 py-0.5 font-mono text-[10px] text-[#6E6E73]">
+                            {parsedBrief.parser_mode}
+                          </span>
+                        </div>
+
+                        <div className="grid gap-4 md:grid-cols-2">
+                          {/* Mandatory Constraints */}
+                          <div className="space-y-2.5 rounded-2xl border border-[#E7E5E0] bg-white p-4">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-[#141413]">
+                                {pick("Mandatory Constraints", "必須條件 (Hard Constraints)")}
+                              </span>
+                              <span className="rounded-full bg-[#141413] px-2 py-0.5 text-[10px] font-medium text-white">
+                                {pick("Required", "必達")}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2.5 text-xs">
+                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                                  <span>{pick("Budget", "廣告預算")}</span>
+                                  <span>
+                                    {parsedBrief.field_sources.budget_hkd === "default"
+                                      ? pick("Default", "預設")
+                                      : pick("Parsed", "已解析")}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 font-mono font-semibold text-[#141413]">
+                                  {formatHkd(parsedBrief.mandatory_constraints.budget_hkd)}
+                                </div>
+                              </div>
+                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                                  <span>{pick("Product Price", "產品單價")}</span>
+                                  <span>
+                                    {parsedBrief.field_sources.product_price_hkd === "default"
+                                      ? pick("Default", "預設")
+                                      : pick("Parsed", "已解析")}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 font-mono font-semibold text-[#141413]">
+                                  {formatHkd(parsedBrief.mandatory_constraints.product_price_hkd)}
+                                </div>
+                              </div>
+                              <div className="col-span-2 rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                                  <span>{pick("Required Platforms & Market", "必選平台與市場")}</span>
+                                  <span>{parsedBrief.mandatory_constraints.market}</span>
+                                </div>
+                                <div className="mt-1 flex flex-wrap gap-1">
+                                  {parsedBrief.mandatory_constraints.platforms.map((p) => (
+                                    <span
+                                      key={p}
+                                      className="rounded-full border border-[#E7E5E0] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#141413]"
+                                    >
+                                      {p}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Preferences & Applied Defaults */}
+                          <div className="space-y-2.5 rounded-2xl border border-[#E7E5E0] bg-white p-4">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-[#141413]">
+                                {pick("Preferences & Applied Defaults", "偏好設定與自動預設值")}
+                              </span>
+                              <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                                {pick("Flexible", "可調校")}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2.5 text-xs">
+                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                                  <span>{pick("Creator Tier", "KOL 級數")}</span>
+                                  <span>
+                                    {parsedBrief.field_sources.creator_tier === "default"
+                                      ? pick("Default", "預設")
+                                      : pick("Pref", "偏好")}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 font-semibold uppercase text-[#141413]">
+                                  {parsedBrief.preferences.creator_tier}
+                                </div>
+                              </div>
+                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                                  <span>{pick("Recency Window", "影片時間範圍")}</span>
+                                  <span>
+                                    {parsedBrief.field_sources.recency_window === "default"
+                                      ? pick("Default", "預設")
+                                      : pick("Pref", "偏好")}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 font-mono font-semibold text-[#141413]">
+                                  {parsedBrief.preferences.recency_window}
+                                </div>
+                              </div>
+                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="text-[10px] text-[#6E6E73]">{pick("Format", "內容形式")}</div>
+                                <div className="mt-0.5 truncate font-medium text-[#141413]">
+                                  {parsedBrief.preferences.content_format}
+                                </div>
+                              </div>
+                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                <div className="text-[10px] text-[#6E6E73]">{pick("Audience", "目標受眾")}</div>
+                                <div className="mt-0.5 truncate font-medium text-[#141413]">
+                                  {parsedBrief.preferences.target_audience}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setComposerMode("studio")}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E0] bg-white px-4 py-2 text-xs font-medium text-[#141413] hover:bg-black/[0.03] cursor-pointer"
+                          >
+                            <SlidersHorizontal className="h-3.5 w-3.5" />
+                            {pick("Edit in Structured Studio", "切換至表單微調")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={analyzing}
+                            onClick={() => void handleLaunchFromParsed()}
+                            className="inline-flex items-center gap-2 rounded-full bg-[#141413] px-6 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#272725] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+                          >
+                            {analyzing ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3.5 w-3.5" />
+                            )}
+                            {analyzing
+                              ? pick("Discovering Creators…", "正在探索創作者…")
+                              : pick("Launch Discovery", "確認並開始探索")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {analyzing && (
+                      <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 sm:grid-cols-4">
+                        {progressSteps.map((step, idx) => (
+                          <div
+                            key={step}
+                            className={`text-[11px] leading-snug ${
+                              idx <= progressIdx ? "font-medium text-[#141413]" : "text-[#8E8E93]"
+                            }`}
+                          >
+                            {idx + 1}. {step}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <form onSubmit={(e) => void handleAnalyze(e, false)} className="editorial-card p-6 space-y-5">
                   <div className="grid gap-4 md:grid-cols-12">
                     {/* Keyword */}
                     <div className="md:col-span-5 space-y-1.5">
@@ -974,7 +1444,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   </div>
 
                   {showFitFilters && (
-                    <div className="grid gap-3 rounded-2xl bg-[#FAF9F5] p-3.5 sm:grid-cols-3">
+                    <div className="grid gap-3 rounded-2xl bg-[#FAF9F5] p-3.5 sm:grid-cols-2 lg:grid-cols-4">
                       <div className="space-y-1">
                         <label className="text-[11px] font-medium text-[#52525B]">
                           {pick("Target Audience", "目標受眾畫像")}
@@ -1011,6 +1481,23 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                           <option value="micro">{pick("Micro (10K–100K)", "腰部成長 Micro (1萬–10萬)")}</option>
                           <option value="mid">{pick("Mid (100K–500K)", "高曝光 Mid (10萬–50萬)")}</option>
                           <option value="macro">{pick("Macro (500K+)", "頭部頂流 Macro (50萬+)")}</option>
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium text-[#52525B]">
+                          {pick("Recency Window", "影片時間範圍")}
+                        </label>
+                        <select
+                          value={recencyWindow}
+                          onChange={(e) =>
+                            setRecencyWindow(e.target.value as "30d" | "6m" | "12m" | "any")
+                          }
+                          className="h-9 w-full rounded-xl border border-[#E7E5E0] bg-white px-3 text-xs text-[#141413]"
+                        >
+                          <option value="30d">{pick("Last 30 days", "近 30 日")}</option>
+                          <option value="6m">{pick("Last 6 months", "近半年 (6 個月)")}</option>
+                          <option value="12m">{pick("Last 12 months", "近 1 年 (預設)")}</option>
+                          <option value="any">{pick("All time", "不限時間")}</option>
                         </select>
                       </div>
                     </div>
@@ -1079,6 +1566,62 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                     </div>
                   )}
                 </form>
+                )}
+
+                {analyzeError && !analyzing && (
+                  <div className="editorial-card flex flex-wrap items-center justify-between gap-3 border-rose-200 bg-rose-50/80 px-5 py-4 text-xs text-rose-800">
+                    <div className="flex items-center gap-2">
+                      <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+                      <span>{analyzeError}</span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void executeAnalyze(undefined, true)}
+                      className="rounded-full"
+                    >
+                      {pick("Retry Discovery", "重試探索")}
+                    </Button>
+                  </div>
+                )}
+
+                {analyzing && !report && (
+                  <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {[1, 2, 3].map((idx) => (
+                      <div key={idx} className="editorial-card animate-pulse space-y-3 p-5">
+                        <div className="flex items-center justify-between">
+                          <div className="h-4 w-32 rounded-full bg-[#E7E5E0]" />
+                          <div className="h-6 w-16 rounded-full bg-[#E7E5E0]" />
+                        </div>
+                        <div className="h-3 w-full rounded-full bg-[#FAF9F5]" />
+                        <div className="grid grid-cols-3 gap-2 rounded-2xl bg-[#FAF9F5] p-3">
+                          <div className="h-8 rounded-lg bg-[#E7E5E0]/70" />
+                          <div className="h-8 rounded-lg bg-[#E7E5E0]/70" />
+                          <div className="h-8 rounded-lg bg-[#E7E5E0]/70" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {!analyzing && !report && !analyzeError && (
+                  <div className="editorial-card flex flex-wrap items-center justify-between gap-4 border-dashed border-[#D6D3CD] bg-white/70 p-6 text-xs text-[#52525B]">
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-[#141413]">
+                        {pick(
+                          "First time running an HK creator campaign?",
+                          "首次使用 Harbourline 挑選香港 KOL？"
+                        )}
+                      </div>
+                      <p className="max-w-2xl leading-relaxed text-[#6E6E73]">
+                        {pick(
+                          "Parse your one-sentence brief above or launch a discovery search. Public creator metrics (Track A) never mix into paid budget allocation until you verify a firm quote (Track B).",
+                          "在上方輸入一句推廣需求即可拆解條件並搜尋真實公開數據（Track A）。所有估算僅作參考，直到你鎖定核實報價（Track B）才納入正式預算最佳化。"
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Money-First Bento Summary & Creator Editorial Gallery */}
@@ -1136,19 +1679,60 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                     </div>
                   </div>
 
-                  {/* Toolbar: Filter / Sort / Compare / Open Shortlist */}
+                  {/* Toolbar: Recency / Freshness / Filter / Sort / Compare / Open Shortlist */}
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="font-editorial text-3xl text-[#141413]">
                         {pick("Creator Gallery", "精選創作者畫廊")} ({filteredSortedKols.length})
                       </h2>
-                      <div className="relative ml-2">
+
+                      {/* Recency Window Quick Selector */}
+                      <div className="inline-flex items-center gap-0.5 rounded-full border border-[#E7E5E0] bg-white p-0.5">
+                        <Clock className="ml-2 mr-1 h-3 w-3 text-[#6E6E73]" />
+                        {RECENCY_OPTIONS.map((opt) => {
+                          const active = (report.query.recency_window ?? recencyWindow) === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={analyzing}
+                              onClick={() => {
+                                setRecencyWindow(opt.value);
+                                void executeAnalyze(
+                                  {
+                                    sector: report.query.sector,
+                                    keyword: report.query.keyword,
+                                    budget_hkd: report.query.budget_hkd,
+                                    goal: report.query.goal,
+                                    platforms: report.query.platforms ?? selectedPlatforms,
+                                    product_price_hkd: report.query.product_price_hkd ?? undefined,
+                                    target_audience: report.query.target_audience ?? undefined,
+                                    content_format: report.query.content_format ?? undefined,
+                                    creator_tier: report.query.creator_tier ?? undefined,
+                                    recency_window: opt.value,
+                                  },
+                                  false
+                                );
+                              }}
+                              className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                                active
+                                  ? "bg-[#141413] text-white"
+                                  : "text-[#6E6E73] hover:text-[#141413]"
+                              }`}
+                            >
+                              {pick(opt.en, opt.zh)}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="relative">
                         <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#8E8E93]" />
                         <Input
                           value={kolSearch}
                           onChange={(e) => setKolSearch(e.target.value)}
                           placeholder={pick("Filter creators…", "篩選創作者…")}
-                          className="h-8 w-44 rounded-full border-[#E7E5E0] bg-white pl-8 text-xs"
+                          className="h-8 w-40 rounded-full border-[#E7E5E0] bg-white pl-8 text-xs"
                         />
                       </div>
                       <select
@@ -1172,7 +1756,24 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       </select>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={refreshingStale || analyzing}
+                        onClick={() => void handleRefreshStale()}
+                        className="rounded-full"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${refreshingStale ? "animate-spin" : ""}`} />
+                        {refreshingStale
+                          ? pick("Refreshing…", "更新中…")
+                          : pick("Refresh Stale", "更新過時數據")}
+                        {(report.provenance.freshness_summary?.stale ?? 0) > 0 && (
+                          <span className="rounded-full bg-rose-100 px-1.5 py-0.5 font-mono text-[10px] text-rose-700">
+                            {report.provenance.freshness_summary?.stale}
+                          </span>
+                        )}
+                      </Button>
                       {pkCompareNames.length > 0 && (
                         <Button
                           size="sm"
@@ -1194,7 +1795,53 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                     </div>
                   </div>
 
-                  {/* Gallery Grid */}
+                  {/* Gallery Grid or Empty Filter State */}
+                  {filteredSortedKols.length === 0 ? (
+                    <div className="editorial-card p-10 text-center space-y-3">
+                      <p className="font-editorial text-2xl text-[#141413]">
+                        {report.kol_recommendations.length === 0
+                          ? pick(
+                              "No public creators matched this recency window.",
+                              "此時間範圍內暫無符合條件的公開創作者。"
+                            )
+                          : pick(
+                              "No creators match your active filter.",
+                              "目前篩選條件下沒有符合的創作者。"
+                            )}
+                      </p>
+                      <p className="text-xs text-[#6E6E73]">
+                        {pick(
+                          "Try clearing your filter or widening the recency window to 12 months.",
+                          "可清除篩選關鍵字，或將影片時間範圍放寬至「近 1 年」。"
+                        )}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {(kolSearch || kolPricingFilter !== "all") && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => {
+                              setKolSearch("");
+                              setKolPricingFilter("all");
+                            }}
+                            className="rounded-full"
+                          >
+                            {pick("Clear Filters", "清除篩選")}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            setRecencyWindow("12m");
+                            void executeAnalyze({ recency_window: "12m" }, true);
+                          }}
+                          className="rounded-full bg-[#141413] text-white"
+                        >
+                          {pick("Widen to 12m", "放寬至近 1 年重搜")}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
                   <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
                     {filteredSortedKols.map((kol) => {
                       const picked = pickedNames.includes(kol.creator_name);
@@ -1202,9 +1849,25 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       const estV = Math.max(8000, kol.observed_views ?? 18000);
                       const estRev = estV * activeAssumptions.ctr * activeAssumptions.cvr * activeAssumptions.aov;
                       const estNet = estRev * activeAssumptions.margin - kol.quote_hkd;
-                      const socialLinks = Object.entries(kol.social_links ?? {}).filter(
+                      const mergedLinks: Record<string, string> = { ...(kol.social_links ?? {}) };
+                      if (!mergedLinks.youtube) {
+                        if (kol.channel_url && kol.channel_url.startsWith("http")) {
+                          mergedLinks.youtube = kol.channel_url;
+                        } else if (kol.platform === "YouTube" && kol.sample_url.startsWith("http")) {
+                          mergedLinks.youtube = kol.sample_url;
+                        }
+                      }
+                      const socialLinks = Object.entries(mergedLinks).filter(
                         ([, url]) => typeof url === "string" && url.startsWith("http")
                       );
+                      const freshnessStatus = kol.freshness_status ?? "fresh";
+                      const ageHours = kol.age_hours;
+                      const ageShort =
+                        ageHours == null
+                          ? ""
+                          : ageHours < 24
+                            ? `${Math.max(0, Math.round(ageHours))}h`
+                            : `${Math.round(ageHours / 24)}d`;
 
                       return (
                         <motion.div
@@ -1232,6 +1895,21 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                                       {kol.creator_tier}
                                     </span>
                                   )}
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                      freshnessStatus === "fresh"
+                                        ? "bg-emerald-50 text-emerald-700"
+                                        : freshnessStatus === "aging"
+                                          ? "bg-amber-50 text-amber-700"
+                                          : "bg-rose-50 text-rose-700"
+                                    }`}
+                                  >
+                                    {freshnessStatus === "fresh"
+                                      ? pick(`Fresh${ageShort ? ` · ${ageShort}` : ""}`, `最新${ageShort ? ` · ${ageShort}` : ""}`)
+                                      : freshnessStatus === "aging"
+                                        ? pick(`Aging${ageShort ? ` · ${ageShort}` : ""}`, `稍舊${ageShort ? ` · ${ageShort}` : ""}`)
+                                        : pick(`Stale${ageShort ? ` · ${ageShort}` : ""}`, `過時${ageShort ? ` · ${ageShort}` : ""}`)}
+                                  </span>
                                   {kol.ai_insight?.hk_relevance_score != null && (
                                     <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
                                       {pick("Fit", "契合")} {kol.ai_insight.hk_relevance_score}
@@ -1302,14 +1980,19 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                                   href={u}
                                   target="_blank"
                                   rel="noreferrer"
-                                  className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium uppercase text-[#52525B] hover:border-black/30 hover:text-[#141413]"
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase transition ${
+                                    CARD_SOCIAL_BADGE[k] ??
+                                    "border-[#E7E5E0] bg-white text-[#52525B] hover:border-black/30 hover:text-[#141413]"
+                                  }`}
                                 >
                                   {k}
                                   <ExternalLink className="h-2.5 w-2.5" />
                                 </a>
                               ))}
                               <span className="ml-1 font-mono text-[10px] text-[#6E6E73]">
-                                {kol.observed_views ? `${formatNumber(kol.observed_views)} views` : "—"}
+                                {kol.observed_views != null
+                                  ? `${formatNumber(kol.observed_views)} views`
+                                  : "—"}
                               </span>
                             </div>
 
@@ -1338,6 +2021,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       );
                     })}
                   </div>
+                  )}
                 </div>
               )}
             </>

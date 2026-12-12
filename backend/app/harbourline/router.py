@@ -1,6 +1,7 @@
 import contextlib
+import inspect
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -17,7 +18,10 @@ from app.harbourline.advisor import (
     GOOGLE_TRENDS_CATEGORIES,
     SUPPORTED_PLATFORMS,
     build_decision_report,
+    canonical_creator_key,
+    compute_freshness,
     compute_payback_scenario,
+    parse_natural_language_brief,
     render_plan_csv,
     render_printable_html_report,
     resolve_export_simulation,
@@ -140,7 +144,29 @@ class AnalyzeCampaignRequest(BaseModel):
     target_audience: str | None = Field(default=None, max_length=120)
     content_format: str | None = Field(default=None, max_length=64)
     creator_tier: str | None = Field(default=None, max_length=32)
+    recency_window: str = Field(default="12m", pattern="^(30d|6m|12m|any)$")
     force_refresh: bool = False
+
+
+class ParseBriefRequest(BaseModel):
+    brief_text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=2000)
+    ]
+    language: str | None = Field(default=None, pattern="^(Cantonese|English)$")
+    use_llm_polish: bool = True
+
+
+class RefreshStaleRequest(BaseModel):
+    run_id: str | None = None
+    keyword: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+    ] = None
+    sector: str = "Dining"
+    language: str = Field(default="Cantonese", pattern="^(Cantonese|English)$")
+    platforms: list[str] = Field(default_factory=lambda: ["YouTube", "Instagram", "HK Media"])
+    recency_window: str = Field(default="12m", pattern="^(30d|6m|12m|any)$")
+    stale_after_hours: float = Field(default=168.0, ge=0.0, le=8760.0)
+    force: bool = False
 
 
 class SimulatePlanKol(BaseModel):
@@ -234,6 +260,55 @@ def serialize_run(row: ResearchRun) -> ResearchRunItem:
     )
 
 
+def _invoke_live_scrape(
+    db: Session,
+    *,
+    keyword: str,
+    sector: str,
+    language: str,
+    platforms: list[str],
+    recency_window: str,
+) -> tuple[CollectionJob, list[AcceptedRecord]]:
+    """Call run_live_keyword_scrape safely across discovery signature versions."""
+    sig = inspect.signature(run_live_keyword_scrape)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    kwargs: dict[str, Any] = {
+        "keyword": keyword,
+        "sector": sector,
+        "language": language,
+        "platforms": platforms,
+    }
+    if "recency_window" in sig.parameters or has_var_kw:
+        kwargs["recency_window"] = recency_window
+    return run_live_keyword_scrape(db, **kwargs)
+
+
+def _load_insights_and_track_b(
+    db: Session,
+    company_id: str,
+    records: list[AcceptedRecord],
+) -> tuple[dict[str, AIInsight], list[CommercialEvidence]]:
+    record_ids = [r.id for r in records]
+    insights_by_record = (
+        {
+            ins.accepted_record_id: ins
+            for ins in db.scalars(
+                select(AIInsight).where(AIInsight.accepted_record_id.in_(record_ids))
+            ).all()
+        }
+        if record_ids
+        else {}
+    )
+    track_b_rows = list(
+        db.scalars(
+            select(CommercialEvidence)
+            .where(CommercialEvidence.company_id == company_id)
+            .order_by(CommercialEvidence.created_at.desc())
+        ).all()
+    )
+    return insights_by_record, track_b_rows
+
+
 def build_harbourline_router(require_company_user) -> APIRouter:
     router = APIRouter(prefix="/api/harbourline", tags=["harbourline"])
     CompanyUser = Annotated[User, Depends(require_company_user)]
@@ -245,8 +320,13 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         q: str | None = Query(default=None),
     ) -> list[dict[str, Any]]:
         assert user.company_id is not None
+        now = utcnow()
         records = db.scalars(
-            select(AcceptedRecord).order_by(AcceptedRecord.captured_at.desc()).limit(100)
+            select(AcceptedRecord)
+            .join(Source, AcceptedRecord.source_id == Source.id)
+            .where(Source.is_fixture.is_(False))
+            .order_by(AcceptedRecord.captured_at.desc())
+            .limit(300)
         ).all()
         record_ids = [r.id for r in records]
         insights_map = (
@@ -264,35 +344,94 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             .where(
                 CommercialEvidence.company_id == user.company_id,
                 CommercialEvidence.withdrawn_at.is_(None),
-                CommercialEvidence.valid_until > utcnow(),
+                CommercialEvidence.valid_until > now,
             )
             .order_by(CommercialEvidence.created_at.desc())
         ).all()
         track_b_by_creator: dict[str, CommercialEvidence] = {}
         for tb in track_b_rows:
-            track_b_by_creator.setdefault(tb.creator_name.lower(), tb)
+            track_b_by_creator.setdefault(canonical_creator_key(tb.creator_name), tb)
 
-        needle = (q or "").strip().lower()
-        results: list[dict[str, Any]] = []
+        grouped: dict[str, dict[str, Any]] = {}
         for rec in records:
             title = str(rec.payload.get("title", ""))
             creator = rec.payload.get("creator")
             summary = rec.payload.get("summary") or ""
-            if needle and needle not in f"{title} {creator or ''} {summary}".lower():
-                continue
+            key = canonical_creator_key(str(creator) if creator else None)
+            if not key:
+                key = f"__anon__{rec.id}"
 
             ins = insights_map.get(rec.id)
-            tb = track_b_by_creator.get(str(creator).lower()) if creator else None
+            tb = track_b_by_creator.get(key) if creator else None
+            rec_ts = rec.captured_at
+            if rec_ts is not None and rec_ts.tzinfo is None:
+                rec_ts = rec_ts.replace(tzinfo=UTC)
 
-            results.append(
-                {
+            video_entry = {
+                "title": title,
+                "url": rec.url,
+                "views": rec.payload.get("views"),
+                "published_at": rec.payload.get("published_at"),
+                "captured_at": rec_ts.isoformat() if rec_ts else None,
+            }
+            extra_videos: list[dict[str, Any]] = []
+            if isinstance(rec.payload.get("recent_videos"), list):
+                for rv in rec.payload["recent_videos"]:
+                    if isinstance(rv, dict) and rv.get("url"):
+                        extra_videos.append(
+                            {
+                                "title": str(rv.get("title") or ""),
+                                "url": str(rv.get("url")),
+                                "views": rv.get("views"),
+                                "published_at": rv.get("published_at"),
+                                "captured_at": rec_ts.isoformat() if rec_ts else None,
+                            }
+                        )
+
+            existing = grouped.get(key)
+            if existing is None:
+                freshness = compute_freshness(rec_ts, now)
+                social_links = (
+                    dict(rec.payload["social_links"])
+                    if isinstance(rec.payload.get("social_links"), dict)
+                    else {}
+                )
+                channel_url = rec.payload.get("channel_url")
+                if channel_url and "youtube" not in social_links:
+                    social_links["youtube"] = str(channel_url)
+                elif (
+                    str(rec.payload.get("platform") or "YouTube") == "YouTube"
+                    and "youtube" not in social_links
+                ):
+                    social_links["youtube"] = rec.url
+
+                video_history: list[dict[str, Any]] = []
+                seen_urls: set[str] = set()
+                for cand in [video_entry, *extra_videos]:
+                    u = str(cand.get("url") or "").strip()
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        video_history.append(cand)
+
+                qkw_txt = str(rec.payload.get("query_keyword") or "")
+                grouped[key] = {
                     "record_id": rec.id,
+                    "captured_at": freshness["captured_at"],
+                    "age_hours": freshness["age_hours"],
+                    "freshness_status": freshness["freshness_status"],
+                    "videos_found": len(video_history),
+                    "video_history": video_history,
+                    "social_links": social_links,
+                    "_search_blob": f"{title} {creator or ''} {summary} {qkw_txt}",
                     "observed_track_a": {
                         "title": title,
                         "creator": creator,
                         "views": rec.payload.get("views"),
                         "published_at": rec.payload.get("published_at"),
                         "url": rec.url,
+                        "platform": rec.payload.get("platform") or "YouTube",
+                        "channel_url": channel_url,
+                        "social_links": social_links,
                         "job_id": rec.job_id,
                         "raw_evidence_id": rec.raw_evidence_id,
                         "config_hash": rec.config_hash,
@@ -326,8 +465,52 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                         else None
                     ),
                 }
-            )
+            else:
+                existing["_search_blob"] += f" {title} {summary}"
+                seen_urls = {str(v.get("url") or "").strip() for v in existing["video_history"]}
+                for cand in [video_entry, *extra_videos]:
+                    u = str(cand.get("url") or "").strip()
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        existing["video_history"].append(cand)
+                existing["videos_found"] = len(existing["video_history"])
+                if isinstance(rec.payload.get("social_links"), dict):
+                    for sk, sv in rec.payload["social_links"].items():
+                        if sv and sk not in existing["social_links"]:
+                            existing["social_links"][sk] = str(sv)
+                if existing["ai_insight"] is None and ins is not None:
+                    existing["ai_insight"] = {
+                        "status": ins.status,
+                        "provider": ins.provider,
+                        "model": ins.model,
+                        "topics": ins.topics,
+                        "language": ins.language,
+                        "hk_relevance_score": ins.hk_relevance_score,
+                        "summary": ins.summary,
+                        "brand_fit_notes": ins.brand_fit_notes,
+                    }
+
+        needle = (q or "").strip().lower()
+        results: list[dict[str, Any]] = []
+        for item in grouped.values():
+            blob = item.pop("_search_blob", "")
+            if needle and needle not in blob.lower():
+                continue
+            results.append(item)
         return results
+
+    @router.post("/parse-brief")
+    def parse_brief(
+        payload: ParseBriefRequest,
+        user: CompanyUser,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        return parse_natural_language_brief(
+            payload.brief_text,
+            language_hint=payload.language,
+            use_llm_polish=payload.use_llm_polish,
+        )
 
     @router.get("/evidence", response_model=list[CommercialEvidenceItem])
     def list_evidence(user: CompanyUser, db: DbSession) -> list[CommercialEvidenceItem]:
@@ -601,6 +784,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     and c.get("target_audience") == payload.target_audience
                     and c.get("content_format") == payload.content_format
                     and c.get("creator_tier") == payload.creator_tier
+                    and c.get("recency_window", "12m") == payload.recency_window
                     and sorted(c.get("platforms", [])) == sorted(payload.platforms)
                 ):
                     return {
@@ -610,12 +794,13 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                         "created_at": r.created_at.isoformat(),
                     }
 
-        job, scraped_records = run_live_keyword_scrape(
+        job, scraped_records = _invoke_live_scrape(
             db,
             keyword=payload.keyword,
             sector=payload.sector,
             language=payload.language,
             platforms=payload.platforms,
+            recency_window=payload.recency_window,
         )
         ai_configured = bool(settings.llm_api_key.strip())
         brief_ctx = {
@@ -625,6 +810,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             "content_format": payload.content_format,
             "creator_tier": payload.creator_tier,
             "language": payload.language,
+            "recency_window": payload.recency_window,
         }
         if ai_configured and scraped_records:
             cohort_counts = analyze_top_cohort(
@@ -639,23 +825,8 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                 with contextlib.suppress(Exception):
                     analyze_job_insights_task.delay(job.id, 12)
 
-        record_ids = [r.id for r in scraped_records]
-        insights_by_record = (
-            {
-                ins.accepted_record_id: ins
-                for ins in db.scalars(
-                    select(AIInsight).where(AIInsight.accepted_record_id.in_(record_ids))
-                ).all()
-            }
-            if record_ids
-            else {}
-        )
-        track_b_rows = list(
-            db.scalars(
-                select(CommercialEvidence)
-                .where(CommercialEvidence.company_id == user.company_id)
-                .order_by(CommercialEvidence.created_at.desc())
-            ).all()
+        insights_by_record, track_b_rows = _load_insights_and_track_b(
+            db, user.company_id, scraped_records
         )
 
         report = build_decision_report(
@@ -674,6 +845,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             target_audience=payload.target_audience,
             content_format=payload.content_format,
             creator_tier=payload.creator_tier,
+            recency_window=payload.recency_window,
         )
 
         run = ResearchRun(
@@ -763,10 +935,182 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             linked_job_id=run.linked_job_id,
             ai_configured=bool(settings.llm_api_key.strip()),
             platforms=c.get("platforms"),
+            product_price_hkd=c.get("product_price_hkd"),
+            target_audience=c.get("target_audience"),
+            content_format=c.get("content_format"),
+            creator_tier=c.get("creator_tier"),
+            recency_window=str(c.get("recency_window", "12m")),
         )
         run.allocation_result = updated_report
         db.commit()
         return {"run_id": run.id, "report": updated_report}
+
+    @router.post("/refresh-stale")
+    def refresh_stale_creators(
+        payload: RefreshStaleRequest,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+
+        now = utcnow()
+        run: ResearchRun | None = None
+        if payload.run_id:
+            run = db.get(ResearchRun, payload.run_id)
+            if run is None or run.company_id != user.company_id:
+                raise HTTPException(status_code=404, detail="Analysis run not found")
+
+        if run and run.linked_job_id:
+            existing_records = list(
+                db.scalars(
+                    select(AcceptedRecord)
+                    .join(Source, AcceptedRecord.source_id == Source.id)
+                    .where(
+                        AcceptedRecord.job_id == run.linked_job_id,
+                        Source.is_fixture.is_(False),
+                    )
+                    .order_by(AcceptedRecord.captured_at.desc())
+                ).all()
+            )
+        else:
+            existing_records = list(
+                db.scalars(
+                    select(AcceptedRecord)
+                    .join(Source, AcceptedRecord.source_id == Source.id)
+                    .where(Source.is_fixture.is_(False))
+                    .order_by(AcceptedRecord.captured_at.desc())
+                    .limit(300)
+                ).all()
+            )
+
+        latest_by_creator: dict[str, tuple[datetime | None, str | None]] = {}
+        needle = (payload.keyword or "").strip().lower()
+        for rec in existing_records:
+            creator = rec.payload.get("creator")
+            key = canonical_creator_key(str(creator) if creator else None) or f"__anon__{rec.id}"
+            if needle:
+                qkw_val = rec.payload.get("query_keyword", "")
+                blob = f"{rec.payload.get('title', '')} {creator or ''} {qkw_val}".lower()
+                if needle not in blob:
+                    continue
+            ts = rec.captured_at
+            if ts is not None and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            prev = latest_by_creator.get(key)
+            if prev is None or (ts is not None and (prev[0] is None or ts > prev[0])):
+                latest_by_creator[key] = (ts, rec.payload.get("query_keyword"))
+
+        stale_keywords: list[str] = []
+        fresh_count = 0
+        aging_count = 0
+        stale_count = 0
+        for ts, qkw in latest_by_creator.values():
+            f = compute_freshness(ts, now)
+            age_h = f["age_hours"]
+            if f["freshness_status"] == "fresh":
+                fresh_count += 1
+            elif f["freshness_status"] == "aging":
+                aging_count += 1
+            else:
+                stale_count += 1
+            if (age_h is None or age_h > payload.stale_after_hours) and qkw and str(qkw).strip():
+                stale_keywords.append(str(qkw).strip())
+
+        allow_aging = payload.stale_after_hours < 168.0 and aging_count > 0
+        if stale_count == 0 and not payload.force and not allow_aging:
+            return {
+                "refreshed": False,
+                "stale_count": stale_count,
+                "aging_count": aging_count,
+                "fresh_count": fresh_count,
+                "refreshed_count": 0,
+                "job_id": run.linked_job_id if run else None,
+                "run_id": run.id if run else None,
+                "report": run.allocation_result if run else None,
+            }
+
+        c = run.confirmed_criteria if run else {}
+        eff_keyword = (
+            str(c.get("keyword") or "").strip()
+            or payload.keyword
+            or (stale_keywords[0] if stale_keywords else "香港 KOL")
+        )
+        eff_sector = str(c.get("sector") or payload.sector)
+        eff_lang = str(c.get("language") or payload.language)
+        eff_platforms = list(c.get("platforms") or payload.platforms)
+        eff_recency = str(payload.recency_window or c.get("recency_window") or "12m")
+
+        job, scraped_records = _invoke_live_scrape(
+            db,
+            keyword=eff_keyword,
+            sector=eff_sector,
+            language=eff_lang,
+            platforms=eff_platforms,
+            recency_window=eff_recency,
+        )
+
+        ai_configured = bool(settings.llm_api_key.strip())
+        if ai_configured and scraped_records:
+            with contextlib.suppress(Exception):
+                analyze_top_cohort(
+                    db,
+                    scraped_records,
+                    limit=4,
+                    total_budget_seconds=10.0,
+                    per_request_timeout=6.5,
+                    brief_context={
+                        "goal": c.get("goal", "conversions"),
+                        "product_price_hkd": c.get("product_price_hkd"),
+                        "target_audience": c.get("target_audience"),
+                        "content_format": c.get("content_format"),
+                        "creator_tier": c.get("creator_tier"),
+                        "language": eff_lang,
+                        "recency_window": eff_recency,
+                    },
+                )
+
+        updated_report: dict[str, Any] | None = None
+        if run is not None:
+            insights_by_record, track_b_rows = _load_insights_and_track_b(
+                db, user.company_id, scraped_records
+            )
+            updated_report = build_decision_report(
+                sector=eff_sector,
+                keyword=eff_keyword,
+                goal=str(c.get("goal", "conversions")),
+                language=eff_lang,
+                budget_hkd=int(c.get("budget_hkd", 20000)),
+                records=scraped_records,
+                insights_by_record=insights_by_record,
+                track_b_rows=track_b_rows,
+                linked_job_id=job.id,
+                ai_configured=ai_configured,
+                platforms=eff_platforms,
+                product_price_hkd=c.get("product_price_hkd"),
+                target_audience=c.get("target_audience"),
+                content_format=c.get("content_format"),
+                creator_tier=c.get("creator_tier"),
+                recency_window=eff_recency,
+            )
+            run.linked_job_id = job.id
+            run.findings = updated_report["provenance"]
+            run.allocation_result = updated_report
+            new_criteria = dict(c)
+            new_criteria["recency_window"] = eff_recency
+            run.confirmed_criteria = new_criteria
+            db.commit()
+
+        return {
+            "refreshed": True,
+            "stale_count": stale_count,
+            "aging_count": aging_count,
+            "fresh_count": fresh_count,
+            "refreshed_count": len(scraped_records),
+            "job_id": job.id,
+            "run_id": run.id if run else None,
+            "report": updated_report,
+        }
 
     @router.get("/analyze/{run_id}/export")
     def export_v21_proposal(

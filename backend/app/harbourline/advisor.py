@@ -1,10 +1,16 @@
 import csv
 import html
 import io
+import json
 import math
+import re
+from datetime import UTC, datetime
 from statistics import median
 from typing import Any
 
+import httpx
+
+from app.config import settings
 from app.harbourline.optimizer import (
     EligiblePlacement,
     compute_scenario_metrics,
@@ -1205,6 +1211,627 @@ def _classify_creator_tier(views: int | None) -> str:
     return "nano"
 
 
+def canonical_creator_key(name: str | None) -> str:
+    """Normalize a creator display name or handle into a canonical deduplication key."""
+    cleaned = re.sub(r"\s+", " ", (name or "").strip().lstrip("@"))
+    return cleaned.lower()
+
+
+def compute_freshness(
+    captured_at: datetime | None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute age in hours and fresh/aging/stale bucket from a capture timestamp."""
+    if captured_at is None:
+        return {
+            "captured_at": None,
+            "age_hours": None,
+            "freshness_status": "stale",
+        }
+    ref_now = now or utcnow()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    ts = captured_at if captured_at.tzinfo is not None else captured_at.replace(tzinfo=UTC)
+    age_hours = max(0.0, round((ref_now - ts).total_seconds() / 3600.0, 2))
+    if age_hours < 24.0:
+        status = "fresh"
+    elif age_hours <= 168.0:
+        status = "aging"
+    else:
+        status = "stale"
+    return {
+        "captured_at": ts.isoformat(),
+        "age_hours": age_hours,
+        "freshness_status": status,
+    }
+
+
+_CHINESE_DIGITS = {
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "兩": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+
+def _parse_number_token(raw_num: str, unit: str = "") -> float | None:
+    token = raw_num.strip().replace(",", "")
+    if not token:
+        return None
+    val: float | None = None
+    if re.fullmatch(r"\d+(?:\.\d+)?", token):
+        val = float(token)
+    elif token == "半":
+        val = 0.5
+    elif token in _CHINESE_DIGITS:
+        val = float(_CHINESE_DIGITS[token])
+    elif token == "十":
+        val = 10.0
+    elif token.startswith("十") and len(token) == 2 and token[1] in _CHINESE_DIGITS:
+        val = float(10 + _CHINESE_DIGITS[token[1]])
+    elif len(token) == 2 and token[0] in _CHINESE_DIGITS and token[1] in _CHINESE_DIGITS:
+        val = float(_CHINESE_DIGITS[token[0]] * 10 + _CHINESE_DIGITS[token[1]])
+    if val is None:
+        return None
+    u = (unit or "").strip().lower()
+    if u in ("萬", "万", "w"):
+        val *= 10_000.0
+    elif u in ("千", "k"):
+        val *= 1_000.0
+    return val
+
+
+_SECTOR_KEYWORD_RULES: list[tuple[str, tuple[str, ...]]] = [
+    (
+        "Coffee & Beverages",
+        (
+            "咖啡",
+            "cafe",
+            "café",
+            "抹茶",
+            "matcha",
+            "茶飲",
+            "手搖",
+            "coffee",
+            "tea",
+            "latte",
+            "espresso",
+        ),
+    ),
+    (
+        "Dining",
+        (
+            "點心",
+            "茶餐廳",
+            "冰室",
+            "火鍋",
+            "打邊爐",
+            "拉麵",
+            "壽司",
+            "omakase",
+            "餐廳",
+            "食肆",
+            "美食",
+            "甜品",
+            "烘焙",
+            "麵包",
+            "飲食",
+            "dim sum",
+            "restaurant",
+            "dining",
+            "food",
+            "bakery",
+        ),
+    ),
+    (
+        "Skincare",
+        (
+            "護膚",
+            "精華",
+            "保濕",
+            "防曬",
+            "面膜",
+            "美妝",
+            "化妝",
+            "底妝",
+            "美容儀",
+            "skincare",
+            "serum",
+            "sunscreen",
+            "beauty",
+            "cosmetic",
+            "makeup",
+        ),
+    ),
+    (
+        "Tech",
+        (
+            "耳機",
+            "手機",
+            "平板",
+            "電腦",
+            "相機",
+            "數碼",
+            "科技",
+            "ai",
+            "saas",
+            "app",
+            "gadget",
+            "headphone",
+            "smartphone",
+            "laptop",
+            "tech",
+        ),
+    ),
+    (
+        "Finance",
+        (
+            "信用卡",
+            "回贈",
+            "銀行",
+            "證券",
+            "理財",
+            "投資",
+            "保險",
+            "按揭",
+            "finance",
+            "credit card",
+            "invest",
+            "bank",
+            "broker",
+        ),
+    ),
+    (
+        "Fitness",
+        ("健身", "運動", "瑜伽", "跑步", "protein", "fitness", "gym", "yoga", "workout"),
+    ),
+    (
+        "Fashion",
+        ("穿搭", "時裝", "服裝", "波鞋", "手袋", "銀包", "fashion", "apparel", "outfit", "sneaker"),
+    ),
+    (
+        "Travel",
+        ("旅遊", "酒店", "staycation", "機票", "自由行", "旅行", "travel", "hotel", "flight"),
+    ),
+    ("Pets & Animals", ("寵物", "貓", "狗", "毛孩", "貓糧", "狗糧", "pet", "cat", "dog")),
+    ("Home & Garden", ("家居", "家電", "裝修", "傢俬", "租屋", "home", "furniture", "appliance")),
+    (
+        "Health",
+        ("保健", "維他命", "益生菌", "健康", "醫療", "supplement", "vitamin", "wellness", "health"),
+    ),
+    (
+        "Jobs & Education",
+        (
+            "進修",
+            "補習",
+            "課程",
+            "英文",
+            "日文",
+            "教育",
+            "course",
+            "education",
+            "tuition",
+            "learning",
+        ),
+    ),
+    ("Games", ("遊戲", "電競", "手遊", "ps5", "switch", "game", "gaming", "esports")),
+    ("Real Estate", ("地產", "買樓", "租樓", "置業", "樓盤", "property", "real estate", "flat")),
+]
+
+
+def _infer_sector_from_text(text: str) -> tuple[str, bool]:
+    lowered = text.lower()
+    for sector_id, cues in _SECTOR_KEYWORD_RULES:
+        for cue in cues:
+            if cue in lowered:
+                return sector_id, True
+    return "Dining", False
+
+
+def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
+    """Optional LLM polish when an API key is configured; never overrides numeric constraints."""
+    api_key = settings.llm_api_key.strip()
+    if not api_key:
+        return None
+    from app.ai.analyzer import OPENROUTER_BASE_URL, resolve_llm_config
+
+    cfg = resolve_llm_config()
+    if not cfg.get("configured"):
+        return None
+
+    prompt = (
+        "Extract structured HK creator campaign brief fields from this text. "
+        "Return ONLY valid JSON with optional keys: "
+        "sector (one of Dining, Skincare, Tech, Fashion, Fitness, Travel, Finance, "
+        "Coffee & Beverages, Health, Home & Garden, Pets & Animals, Jobs & Education, Custom), "
+        "target_audience (short phrase), content_format (short phrase). "
+        "Do NOT invent budgets or quotes.\n\n"
+        f"Brief: {brief_text}"
+    )
+    try:
+        if cfg["provider"] == "gemini":
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{cfg['model']}:generateContent"
+            )
+            with httpx.Client(timeout=4.0) as client:
+                resp = client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                )
+            if resp.status_code != 200:
+                return None
+            raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        else:
+            base_url = OPENROUTER_BASE_URL if cfg["provider"] == "openrouter" else cfg["base_url"]
+            with httpx.Client(timeout=4.0) as client:
+                resp = client.post(
+                    f"{base_url.rstrip('/')}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": cfg["model"],
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                    },
+                )
+            if resp.status_code != 200:
+                return None
+            raw = resp.json()["choices"][0]["message"]["content"]
+        cleaned = raw.strip()
+        if not cleaned.startswith("{"):
+            s, e = cleaned.find("{"), cleaned.rfind("}")
+            if s != -1 and e > s:
+                cleaned = cleaned[s : e + 1]
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def parse_natural_language_brief(
+    brief_text: str,
+    *,
+    language_hint: str | None = None,
+    use_llm_polish: bool = True,
+) -> dict[str, Any]:
+    """Parse Cantonese/English brief into mandatory constraints vs preferences."""
+    text = re.sub(r"\s+", " ", brief_text).strip()
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
+    if language_hint in ("Cantonese", "English"):
+        language = language_hint
+    elif has_cjk or "cantonese" in text.lower() or "廣東話" in text or "粵語" in text:
+        language = "Cantonese"
+    else:
+        language = "English"
+
+    lowered = text.lower()
+    field_sources: dict[str, str] = {}
+    defaults_applied: list[str] = []
+    spans_to_strip: list[tuple[int, int]] = []
+
+    # 1. Product price extraction before budget so "$180" in "賣$180" is never treated as budget
+    product_price_hkd: int | None = None
+    price_patterns = [
+        r"(?:賣|售價|定價|客單價|單價|每[件盒個份套支瓶]|"
+        r"priced?(?:\s+at)?|selling(?:\s+(?:for|at))?|price|aov)"
+        r"\s*(?:為|is|:)?\s*(?:hk\$|hkd|\$|港幣|港元)?\s*"
+        r"([0-9,]+(?:\.[0-9]+)?|[一二兩两三四五六七八九十]+)"
+        r"\s*(萬|万|w|千|k)?\s*(?:蚊|港元|港幣|hkd)?",
+    ]
+    for pat in price_patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            num = _parse_number_token(m.group(1), m.group(2) or "")
+            if num and 1 <= num <= 500_000:
+                product_price_hkd = int(round(num))
+                field_sources["product_price_hkd"] = "parsed_mandatory"
+                spans_to_strip.append(m.span())
+                break
+
+    # 2. Budget extraction (supports "預算2萬", "一萬五", "budget HK$25,000", "20k")
+    budget_hkd: int | None = None
+    m_cn_half = re.search(
+        r"(?:預算|廣告費|投放|資金|budget|spend)\s*(?:約|大概|為|is|:)?\s*"
+        r"(?:hk\$|hkd|\$)?\s*([一二兩两三四五六七八九])萬([一二三四五六七八九半])",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_cn_half:
+        base_w = _CHINESE_DIGITS[m_cn_half.group(1)] * 10_000
+        tail_key = m_cn_half.group(2)
+        tail_d = 5_000 if tail_key == "半" else _CHINESE_DIGITS[tail_key] * 1_000
+        budget_hkd = max(3000, base_w + tail_d)
+        field_sources["budget_hkd"] = "parsed_mandatory"
+        spans_to_strip.append(m_cn_half.span())
+    else:
+        budget_patterns = [
+            r"(?:預算|廣告費|投放|資金|上限|budget|spend|cap)\s*(?:約|大概|為|of|is|:)?\s*"
+            r"(?:hk\$|hkd|\$|港幣|港元)?\s*"
+            r"([0-9,]+(?:\.[0-9]+)?|[一二兩两三四五六七八九十半]+)"
+            r"\s*(萬|万|w|千|k)?\s*(?:蚊|港元|港幣|hkd)?",
+            r"(?:hk\$|hkd|\$)\s*([0-9,]+(?:\.[0-9]+)?)\s*(萬|万|w|千|k)?",
+            r"([0-9]+(?:\.[0-9]+)?)\s*(萬|万|w)\s*(?:蚊|港元|港幣|hkd)?",
+            r"(?<![a-z0-9])([0-9]+(?:\.[0-9]+)?)\s*(k)(?![a-z0-9])",
+        ]
+        for pat in budget_patterns:
+            for m in re.finditer(pat, text, flags=re.IGNORECASE):
+                s_idx, e_idx = m.span()
+                if any(s_idx < pe and e_idx > ps for ps, pe in spans_to_strip):
+                    continue
+                num = _parse_number_token(m.group(1), m.group(2) or "")
+                if num and num >= 3000:
+                    budget_hkd = max(3000, min(10_000_000, int(round(num))))
+                    field_sources["budget_hkd"] = "parsed_mandatory"
+                    spans_to_strip.append(m.span())
+                    break
+            if budget_hkd is not None:
+                break
+
+    # 3. Required platforms (ASCII boundaries handle CJK-adjacent tokens like "同IG")
+    platform_rules: list[tuple[str, str]] = [
+        ("YouTube", r"(?:youtube|(?<![a-z0-9])yt(?![a-z0-9])|油管)"),
+        ("Instagram", r"(?:instagram|(?<![a-z0-9])ig(?![a-z0-9])|ig\s*reels?)"),
+        ("Threads", r"(?:threads|脆)"),
+        ("X", r"(?:(?<![a-z0-9])x(?![a-z0-9])|(?<![a-z0-9])twitter(?![a-z0-9]))"),
+        ("HK Media", r"(?:hk\s*media|香港媒體|新聞媒體|傳媒|editorial|press)"),
+    ]
+    platforms: list[str] = []
+    for plat_name, pat in platform_rules:
+        matched_any = False
+        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+            matched_any = True
+            spans_to_strip.append(m.span())
+        if matched_any:
+            platforms.append(plat_name)
+    if platforms:
+        field_sources["platforms"] = "parsed_mandatory"
+    else:
+        platforms = ["YouTube", "Instagram", "HK Media"]
+        field_sources["platforms"] = "default"
+        defaults_applied.append("platforms")
+
+    # 4. Market detection
+    hk_market_pat = (
+        r"(?:香港|港島|九龍|新界|深水埗|旺角|銅鑼灣|中環|尖沙咀|荃灣|沙田|元朗|觀塘|太古|灣仔|"
+        r"(?<![a-z0-9])hk(?![a-z0-9])|hong\s*kong|kowloon|sham\s*shui\s*po|"
+        r"mong\s*kok|causeway\s*bay|(?<![a-z0-9])tst(?![a-z0-9]))"
+    )
+    if re.search(hk_market_pat, text, flags=re.IGNORECASE):
+        market = "Hong Kong"
+        field_sources["market"] = "parsed_mandatory"
+    else:
+        market = "Hong Kong"
+        field_sources["market"] = "default"
+        defaults_applied.append("market")
+
+    # 5. Preferences: recency_window
+    recency_window = "12m"
+    recency_rules = [
+        (
+            "30d",
+            r"(?:近\s*30\s*[日天]|30\s*days?|(?<![a-z0-9])30d(?![a-z0-9])|近一個月|近1個月|"
+            r"past\s+30\s+days?|last\s+month|this\s+month)",
+        ),
+        (
+            "6m",
+            r"(?:近半年|半年|近\s*6\s*個月|6\s*個月|六個月|(?<![a-z0-9])6m(?![a-z0-9])|"
+            r"last\s+6\s+months?|past\s+6\s+months?|half\s+year)",
+        ),
+        (
+            "12m",
+            r"(?:近一年|近\s*1\s*年|一年|12\s*個月|(?<![a-z0-9])12m(?![a-z0-9])|"
+            r"last\s+year|past\s+12\s+months?|past\s+year)",
+        ),
+        ("any", r"(?:不限時間|所有時間|all\s*time|any\s*time)"),
+    ]
+    recency_matched = False
+    for rw_val, pat in recency_rules:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            recency_window = rw_val
+            recency_matched = True
+            spans_to_strip.append(m.span())
+            break
+    if recency_matched:
+        field_sources["recency_window"] = "parsed_preference"
+    else:
+        field_sources["recency_window"] = "default"
+        defaults_applied.append("recency_window")
+
+    # 6. Preferences: creator_tier
+    creator_tier = "any"
+    tier_rules = [
+        (
+            "nano",
+            r"(?:納米網紅|納米|(?<![a-z0-9])nano(?![a-z0-9])|素人|(?<![a-z0-9])koc(?![a-z0-9]))",
+        ),
+        (
+            "micro",
+            r"(?:微網紅|微型網紅|微型kol|小網紅|細kol|小kol|"
+            r"(?<![a-z0-9])micro(?:\s+creators?|\s+kols?|\s+influencers?)?(?![a-z0-9]))",
+        ),
+        (
+            "mid",
+            r"(?:中型網紅|腰部kol|腰部|"
+            r"(?<![a-z0-9])mid(?:-tier)?(?:\s+creators?|\s+kols?)?(?![a-z0-9]))",
+        ),
+        (
+            "macro",
+            r"(?:大型網紅|頭部kol|頭部|頂流|明星|"
+            r"(?<![a-z0-9])macro(?:\s+creators?|\s+kols?)?(?![a-z0-9]))",
+        ),
+    ]
+    tier_matched = False
+    for t_val, pat in tier_rules:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            creator_tier = t_val
+            tier_matched = True
+            spans_to_strip.append(m.span())
+            break
+    if tier_matched:
+        field_sources["creator_tier"] = "parsed_preference"
+    else:
+        field_sources["creator_tier"] = "default"
+        defaults_applied.append("creator_tier")
+
+    # 7. Sector & Goal & Format & Audience
+    sector, sector_matched = _infer_sector_from_text(text)
+    bench = get_sector_benchmark(sector)
+    field_sources["sector"] = "parsed" if sector_matched else "default"
+    if not sector_matched:
+        defaults_applied.append("sector")
+
+    if budget_hkd is None:
+        budget_hkd = 20_000
+        field_sources["budget_hkd"] = "default"
+        defaults_applied.append("budget_hkd")
+    if product_price_hkd is None:
+        product_price_hkd = int(round(float(bench["avg_order_hkd"])))
+        field_sources["product_price_hkd"] = "default"
+        defaults_applied.append("product_price_hkd")
+
+    goal = "conversions"
+    goal_matched = False
+    if re.search(r"(?:曝光|知名度|打響|awareness|reach)", lowered):
+        goal = "awareness"
+        goal_matched = True
+    elif re.search(r"(?:到店|門市|堂食|人流|footfall|store\s*visits?)", lowered):
+        goal = "store_visits"
+        goal_matched = True
+    elif re.search(r"(?:新品|新推出|發佈|launch)", lowered):
+        goal = "product_launch"
+        goal_matched = True
+    elif re.search(r"(?:賣|銷量|轉化|下單|購買|sales|conversions?|orders?|roi)", lowered):
+        goal = "conversions"
+        goal_matched = True
+    field_sources["goal"] = "parsed_preference" if goal_matched else "default"
+    if not goal_matched:
+        defaults_applied.append("goal")
+
+    content_format = str(bench["formats"][0])
+    format_matched = False
+    format_rules = [
+        ("Short-form Reels / Shorts (45–60s)", r"(?:reels?|shorts?|短片|short\s*video)"),
+        ("Hands-On Unboxing & Review (8–12 min)", r"(?:開箱|unboxing)"),
+        ("Neighbourhood Vlog & Taste Test", r"(?:探店|試食|vlog)"),
+        ("Dedicated Deep Review & Comparison", r"(?:評測|實測|deep\s*review|comparison)"),
+        ("Live Stream Shopping & Q&A", r"(?:直播|livestream|live\s*stream)"),
+    ]
+    for fmt_val, pat in format_rules:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            content_format = fmt_val
+            format_matched = True
+            spans_to_strip.append(m.span())
+            break
+    field_sources["content_format"] = "parsed_preference" if format_matched else "default"
+    if not format_matched:
+        defaults_applied.append("content_format")
+
+    target_audience = (
+        "香港本地消費者 (18–45歲)" if language == "Cantonese" else "Hong Kong Local Consumers 18–45"
+    )
+    audience_matched = False
+    audience_rules = [
+        ("HK Office Professionals 24–40", r"(?:上班族|白領|ol|professionals?|office\s*workers?)"),
+        ("HK Gen Z & Students 18–26", r"(?:學生|大學生|年輕人|gen\s*z|students?)"),
+        ("HK Parents & Families 28–45", r"(?:親子|媽媽|家長|家庭|parents?|famil(?:y|ies))"),
+        ("HK Local Foodies 20–45", r"(?:食貨|為食|foodie)"),
+    ]
+    for aud_val, pat in audience_rules:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            target_audience = aud_val
+            audience_matched = True
+            spans_to_strip.append(m.span())
+            break
+    field_sources["target_audience"] = "parsed_preference" if audience_matched else "default"
+    if not audience_matched:
+        defaults_applied.append("target_audience")
+
+    # 8. Extract clean search keyword by removing stripped constraint spans + filler tokens
+    chars = list(text)
+    for s_idx, e_idx in spans_to_strip:
+        for i in range(max(0, s_idx), min(len(chars), e_idx)):
+            chars[i] = " "
+    residual = "".join(chars)
+    filler_pats = [
+        r"(?:一定要|必須要|必須|最好有|最好係|最好|希望|想要|想搵|幫我搵|幫我找|"
+        r"我想推廣|推廣|宣傳|廣告)",
+        r"(?:香港|本地|本地市場|hong\s*kong|(?<![a-z0-9])hk(?![a-z0-9]))",
+        r"(?:同埋|以及|加上|還有|仲有|同|和|及|與)",
+        r"(?:must\s+(?:be|have|use)|ideally|prefer(?:ably)?|looking\s+for|"
+        r"want\s+to\s+promote|promote|campaign\s+for|in\s+hk|with|and|from|"
+        r"the|for|last|past|creators?|influencers?|kols?)",
+    ]
+    for fpat in filler_pats:
+        residual = re.sub(fpat, " ", residual, flags=re.IGNORECASE)
+    residual = re.sub(r"[,，。．.!！?？:：;；/\\|()（）\[\]{}]+", " ", residual)
+    keyword = re.sub(r"\s+", " ", residual).strip()
+    if len(keyword) < 2:
+        sub_list = bench.get("subcategories") or []
+        keyword = sub_list[0]["suggested_keyword"] if sub_list else text[:40].strip()
+
+    result: dict[str, Any] = {
+        "brief_text": text,
+        "language": language,
+        "keyword": keyword,
+        "sector": sector,
+        "sector_label_zh": bench["label_zh"],
+        "goal": goal,
+        "mandatory_constraints": {
+            "budget_hkd": budget_hkd,
+            "product_price_hkd": product_price_hkd,
+            "platforms": platforms,
+            "market": market,
+        },
+        "preferences": {
+            "creator_tier": creator_tier,
+            "content_format": content_format,
+            "target_audience": target_audience,
+            "recency_window": recency_window,
+        },
+        "defaults_applied": defaults_applied,
+        "field_sources": field_sources,
+        "parser_mode": "deterministic",
+    }
+
+    if use_llm_polish and settings.llm_api_key.strip():
+        llm_hint = _polish_brief_with_llm(text)
+        if llm_hint:
+            result["parser_mode"] = "deterministic+llm"
+            if (
+                not sector_matched
+                and isinstance(llm_hint.get("sector"), str)
+                and llm_hint["sector"] in SECTOR_BENCHMARKS
+            ):
+                result["sector"] = llm_hint["sector"]
+                result["sector_label_zh"] = get_sector_benchmark(llm_hint["sector"])["label_zh"]
+            if not audience_matched and isinstance(llm_hint.get("target_audience"), str):
+                cand_aud = llm_hint["target_audience"].strip()
+                if cand_aud:
+                    result["preferences"]["target_audience"] = cand_aud[:120]
+            if not format_matched and isinstance(llm_hint.get("content_format"), str):
+                cand_fmt = llm_hint["content_format"].strip()
+                if cand_fmt:
+                    result["preferences"]["content_format"] = cand_fmt[:64]
+
+    return result
+
+
 def build_decision_report(
     *,
     sector: str,
@@ -1222,6 +1849,7 @@ def build_decision_report(
     target_audience: str | None = None,
     content_format: str | None = None,
     creator_tier: str | None = None,
+    recency_window: str = "12m",
 ) -> dict[str, Any]:
     bench = dict(get_sector_benchmark(sector))
     if product_price_hkd is not None and product_price_hkd > 0:
@@ -1251,10 +1879,19 @@ def build_decision_report(
 
     creator_map: dict[str, dict[str, Any]] = {}
     for rec in kol_records:
-        creator_name = str(rec.payload.get("creator") or "Unknown Creator").strip()
-        key = creator_name.lower()
+        raw_creator = str(rec.payload.get("creator") or "Unknown Creator").strip()
+        creator_name = raw_creator or "Unknown Creator"
+        key = canonical_creator_key(creator_name)
+        if not key or key == "unknown creator":
+            key = f"__anon__{rec.id}"
         views = rec.payload.get("views")
         views_int = int(views) if isinstance(views, int) else None
+        recent_median = (
+            rec.payload.get("recent_median_views")
+            if rec.payload.get("recent_median_views") is not None
+            else rec.payload.get("median_views")
+        )
+        median_int = int(recent_median) if isinstance(recent_median, int) else None
         ins = insights_by_record.get(rec.id)
         video_item = {
             "title": str(rec.payload.get("title") or ""),
@@ -1262,14 +1899,33 @@ def build_decision_report(
             "views": views_int,
             "published_at": rec.payload.get("published_at"),
         }
+        extra_videos_raw = rec.payload.get("recent_videos")
+        extra_videos: list[dict[str, Any]] = []
+        if isinstance(extra_videos_raw, list):
+            for ev in extra_videos_raw:
+                if isinstance(ev, dict) and ev.get("url"):
+                    ev_views = ev.get("views")
+                    extra_videos.append(
+                        {
+                            "title": str(ev.get("title") or ""),
+                            "url": str(ev.get("url")),
+                            "views": int(ev_views) if isinstance(ev_views, int) else None,
+                            "published_at": ev.get("published_at"),
+                        }
+                    )
+
+        rec_captured_at = rec.captured_at
+        if rec_captured_at is not None and rec_captured_at.tzinfo is None:
+            rec_captured_at = rec_captured_at.replace(tzinfo=UTC)
 
         entry = creator_map.get(key)
         if entry is None:
-            tb = valid_track_b_by_creator.get(key)
+            tb = valid_track_b_by_creator.get(canonical_creator_key(creator_name))
+            best_views = views_int if views_int is not None else median_int
             quote_hkd = (
                 tb.quote_hkd
                 if (tb and tb.quote_hkd)
-                else estimate_kol_quote_hkd(views_int, cpm_hkd)
+                else estimate_kol_quote_hkd(best_views, cpm_hkd)
             )
             pricing_basis = "verified_track_b" if tb else "market_estimate"
             hk_share = tb.hk_audience_share if (tb and tb.hk_audience_share) else 0.80
@@ -1282,11 +1938,25 @@ def build_decision_report(
             channel_url = rec.payload.get("channel_url")
             if channel_url and "youtube" not in social_links:
                 social_links["youtube"] = str(channel_url)
+            elif (
+                str(rec.payload.get("platform") or "YouTube") == "YouTube"
+                and "youtube" not in social_links
+            ):
+                social_links["youtube"] = rec.url
             rec_profiles = rec.payload.get("social_profiles")
             social_profiles: dict[str, Any] = (
                 dict(rec_profiles) if isinstance(rec_profiles, dict) else {}
             )
             social_status = str(rec.payload.get("social_enrichment_status") or "youtube_only")
+
+            merged_videos: list[dict[str, Any]] = []
+            seen_vurls: set[str] = set()
+            for v_cand in [video_item, *extra_videos]:
+                vurl = str(v_cand.get("url") or "").strip()
+                if vurl and vurl not in seen_vurls:
+                    seen_vurls.add(vurl)
+                    merged_videos.append(v_cand)
+            freshness = compute_freshness(rec_captured_at, now)
 
             creator_map[key] = {
                 "creator_name": creator_name,
@@ -1295,13 +1965,13 @@ def build_decision_report(
                 "social_links": social_links,
                 "social_profiles": social_profiles,
                 "social_enrichment_status": social_status,
-                "creator_tier": _classify_creator_tier(views_int),
+                "creator_tier": _classify_creator_tier(best_views),
                 "sample_title": video_item["title"],
                 "sample_url": rec.url,
                 "published_at": rec.payload.get("published_at"),
-                "observed_views": views_int,
-                "videos_found": 1,
-                "all_videos": [video_item],
+                "observed_views": best_views,
+                "videos_found": len(merged_videos),
+                "all_videos": merged_videos,
                 "quote_hkd": quote_hkd,
                 "pricing_basis": pricing_basis,
                 "track_b_reference": tb.source_reference if tb else None,
@@ -1310,6 +1980,10 @@ def build_decision_report(
                 "brand_safety": safety_level,
                 "raw_evidence_id": rec.raw_evidence_id,
                 "record_id": rec.id,
+                "_latest_captured_at": rec_captured_at,
+                "captured_at": freshness["captured_at"],
+                "age_hours": freshness["age_hours"],
+                "freshness_status": freshness["freshness_status"],
                 "ai_insight": (
                     {
                         "status": ins.status,
@@ -1328,8 +2002,22 @@ def build_decision_report(
                 else bench["formats"][0],
             }
         else:
-            entry["videos_found"] += 1
-            entry["all_videos"].append(video_item)
+            seen_vurls = {str(v.get("url") or "").strip() for v in entry["all_videos"]}
+            for v_cand in [video_item, *extra_videos]:
+                vurl = str(v_cand.get("url") or "").strip()
+                if vurl and vurl not in seen_vurls:
+                    seen_vurls.add(vurl)
+                    entry["all_videos"].append(v_cand)
+            entry["videos_found"] = len(entry["all_videos"])
+            if rec_captured_at is not None and (
+                entry["_latest_captured_at"] is None
+                or rec_captured_at > entry["_latest_captured_at"]
+            ):
+                entry["_latest_captured_at"] = rec_captured_at
+                freshness = compute_freshness(rec_captured_at, now)
+                entry["captured_at"] = freshness["captured_at"]
+                entry["age_hours"] = freshness["age_hours"]
+                entry["freshness_status"] = freshness["freshness_status"]
             rec_social = rec.payload.get("social_links")
             if isinstance(rec_social, dict):
                 for sk, sv in rec_social.items():
@@ -1349,19 +2037,20 @@ def build_decision_report(
             if not entry.get("channel_url") and rec.payload.get("channel_url"):
                 entry["channel_url"] = rec.payload.get("channel_url")
                 entry["social_links"].setdefault("youtube", str(entry["channel_url"]))
-            is_new_top = views_int is not None and (
-                entry["observed_views"] is None or views_int > entry["observed_views"]
+            cand_views = views_int if views_int is not None else median_int
+            is_new_top = cand_views is not None and (
+                entry["observed_views"] is None or cand_views > entry["observed_views"]
             )
             if is_new_top:
-                entry["observed_views"] = views_int
-                entry["creator_tier"] = _classify_creator_tier(views_int)
+                entry["observed_views"] = cand_views
+                entry["creator_tier"] = _classify_creator_tier(cand_views)
                 entry["sample_title"] = video_item["title"]
                 entry["sample_url"] = rec.url
                 entry["published_at"] = rec.payload.get("published_at")
                 entry["raw_evidence_id"] = rec.raw_evidence_id
                 entry["record_id"] = rec.id
                 if entry["pricing_basis"] == "market_estimate":
-                    entry["quote_hkd"] = estimate_kol_quote_hkd(views_int, cpm_hkd)
+                    entry["quote_hkd"] = estimate_kol_quote_hkd(cand_views, cpm_hkd)
             if ins and ins.status == "completed" and (entry["ai_insight"] is None or is_new_top):
                 risk_flags = list(ins.risk_flags) if ins.risk_flags else []
                 entry["brand_safety"] = "review_recommended" if risk_flags else "low_risk"
@@ -1374,6 +2063,9 @@ def build_decision_report(
                     "topics": ins.topics,
                     "risk_flags": risk_flags,
                 }
+
+    for entry in creator_map.values():
+        entry.pop("_latest_captured_at", None)
 
     kol_candidates = sorted(
         creator_map.values(),
@@ -1470,6 +2162,12 @@ def build_decision_report(
         default_format=bench["formats"][0],
     )
 
+    freshness_summary = {
+        "fresh": sum(1 for c in kol_candidates if c.get("freshness_status") == "fresh"),
+        "aging": sum(1 for c in kol_candidates if c.get("freshness_status") == "aging"),
+        "stale": sum(1 for c in kol_candidates if c.get("freshness_status") == "stale"),
+    }
+
     return {
         "query": {
             "sector": sector,
@@ -1483,6 +2181,7 @@ def build_decision_report(
             "target_audience": target_audience,
             "content_format": content_format,
             "creator_tier": requested_tier or "any",
+            "recency_window": recency_window,
         },
         "brief_context": {
             "goal": goal,
@@ -1490,6 +2189,7 @@ def build_decision_report(
             "target_audience": target_audience or "Hong Kong General Consumers",
             "content_format": content_format or bench["formats"][0],
             "creator_tier": requested_tier or "any",
+            "recency_window": recency_window,
         },
         "assumptions": {
             "aov_hkd": round(float(bench["avg_order_hkd"]), 2),
@@ -1503,6 +2203,7 @@ def build_decision_report(
             "kol_videos_scraped": len(kol_records),
             "hk_editorial_articles_scraped": len(editorial_records),
             "ai_configured": ai_configured,
+            "freshness_summary": freshness_summary,
         },
         "executive_summary": {
             "recommended_platform": top_platform,
