@@ -1025,6 +1025,7 @@ def build_kol_money_breakdown(
     base_cvr: float,
     aov: float,
     margin: float,
+    ltv_multiplier: float = 1.0,
     active_platforms: list[str],
     default_format: str,
 ) -> list[dict[str, Any]]:
@@ -1035,12 +1036,22 @@ def build_kol_money_breakdown(
         views = max(8_000, int(k.get("observed_views") or k.get("median_views") or 18_000))
         primary_platform = str(k.get("platform") or "YouTube")
         media_channels = [primary_platform]
-        for p in active_platforms:
-            if p != primary_platform and p not in media_channels:
-                media_channels.append(p)
+        social_links = k.get("social_links")
+        if isinstance(social_links, dict):
+            plat_norm = {
+                "youtube": "YouTube",
+                "instagram": "Instagram",
+                "threads": "Threads",
+                "x": "X",
+            }
+            for sk, sv in social_links.items():
+                if sv:
+                    mapped = plat_norm.get(str(sk).lower())
+                    if mapped and mapped not in media_channels and mapped in active_platforms:
+                        media_channels.append(mapped)
         clicks = views * base_ctr
         orders = clicks * base_cvr
-        revenue = orders * aov
+        revenue = orders * aov * ltv_multiplier
         gross_profit = revenue * margin
         net_profit = gross_profit - quote_hkd
         cpm = round((quote_hkd / views) * 1000.0, 2) if views > 0 and quote_hkd > 0 else None
@@ -1089,6 +1100,66 @@ def build_kol_money_breakdown(
     return rows
 
 
+def compute_unit_economics_diagnostics(
+    *,
+    budget_hkd: int,
+    total_spend: float,
+    base_scenario: dict[str, Any],
+    aov: float,
+    margin: float,
+    ltv_multiplier: float = 1.0,
+    kol_candidates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    net_profit = float(base_scenario.get("net_profit_hkd") or 0.0)
+    expected_orders = float(base_scenario.get("expected_conversions") or 0.0)
+    contrib_profit = float(base_scenario.get("contribution_profit_hkd") or 0.0)
+
+    single_order_contrib = (
+        (contrib_profit / ltv_multiplier) if ltv_multiplier > 0 else contrib_profit
+    )
+    required_ltv: float | None = None
+    if total_spend > 0 and single_order_contrib > 0:
+        required_ltv = round(total_spend / single_order_contrib, 2)
+
+    break_even_aov: float | None = None
+    if total_spend > 0 and expected_orders > 0 and margin > 0 and ltv_multiplier > 0:
+        break_even_aov = round(total_spend / (expected_orders * margin * ltv_multiplier), 0)
+
+    candidates = kol_candidates or []
+    within_budget_count = sum(1 for c in candidates if int(c.get("quote_hkd") or 0) <= budget_hkd)
+    over_budget_count = max(0, len(candidates) - within_budget_count)
+    micro_nano_under_budget_count = sum(
+        1
+        for c in candidates
+        if int(c.get("quote_hkd") or 0) <= budget_hkd
+        and str(c.get("creator_tier") or "") in ("nano", "micro")
+    )
+
+    if total_spend <= 0:
+        status = "no_selection"
+    elif total_spend > budget_hkd:
+        status = "over_budget"
+    elif net_profit < 0:
+        status = "negative_margin"
+    else:
+        status = "profitable"
+
+    return {
+        "status": status,
+        "net_profit_hkd": round(net_profit, 2),
+        "break_even_orders": base_scenario.get("break_even_orders"),
+        "expected_orders": round(expected_orders, 2),
+        "required_ltv_multiplier": required_ltv,
+        "break_even_aov_hkd": break_even_aov,
+        "current_aov_hkd": round(aov, 2),
+        "current_margin_pct": round(margin * 100.0, 1),
+        "current_ltv_multiplier": round(ltv_multiplier, 2),
+        "within_budget_count": within_budget_count,
+        "over_budget_count": over_budget_count,
+        "micro_nano_under_budget_count": micro_nano_under_budget_count,
+    }
+
+
 def simulate_custom_plan(
     *,
     selected_kols: list[dict[str, Any]],
@@ -1099,12 +1170,15 @@ def simulate_custom_plan(
     cvr_override: float | None = None,
     aov_override: float | None = None,
     margin_override: float | None = None,
+    ltv_multiplier: float = 1.0,
 ) -> dict[str, Any]:
     bench = get_sector_benchmark(sector)
     base_ctr = ctr_override if ctr_override is not None else float(bench["base_ctr"])
     base_cvr = cvr_override if cvr_override is not None else float(bench["base_cvr"])
     aov = aov_override if aov_override is not None else float(bench["avg_order_hkd"])
     margin = margin_override if margin_override is not None else float(bench["margin"])
+    ltv = max(1.0, min(10.0, float(ltv_multiplier)))
+    effective_aov = aov * ltv
 
     total_spend = sum(max(0, int(k.get("quote_hkd") or 0)) for k in selected_kols)
     total_impressions = sum(
@@ -1121,7 +1195,7 @@ def simulate_custom_plan(
             impressions=total_impressions,
             ctr=base_ctr * 0.7,
             cvr=base_cvr * 0.75,
-            value_per_conversion_hkd=aov,
+            value_per_conversion_hkd=effective_aov,
             spend_hkd=float(total_spend),
             contribution_margin=margin,
         ),
@@ -1130,7 +1204,7 @@ def simulate_custom_plan(
             impressions=total_impressions,
             ctr=base_ctr,
             cvr=base_cvr,
-            value_per_conversion_hkd=aov,
+            value_per_conversion_hkd=effective_aov,
             spend_hkd=float(total_spend),
             contribution_margin=margin,
         ),
@@ -1139,7 +1213,7 @@ def simulate_custom_plan(
             impressions=total_impressions,
             ctr=base_ctr * 1.35,
             cvr=base_cvr * 1.25,
-            value_per_conversion_hkd=aov,
+            value_per_conversion_hkd=effective_aov,
             spend_hkd=float(total_spend),
             contribution_margin=margin,
         ),
@@ -1175,8 +1249,17 @@ def simulate_custom_plan(
         base_cvr=base_cvr,
         aov=aov,
         margin=margin,
+        ltv_multiplier=ltv,
         active_platforms=active_platforms,
         default_format=bench["formats"][0],
+    )
+    diagnostics = compute_unit_economics_diagnostics(
+        budget_hkd=budget_hkd,
+        total_spend=float(total_spend),
+        base_scenario=scenarios["base"],
+        aov=aov,
+        margin=margin,
+        ltv_multiplier=ltv,
     )
 
     return {
@@ -1192,7 +1275,9 @@ def simulate_custom_plan(
             "margin_pct": round(margin * 100.0, 1),
             "ctr_pct": round(base_ctr * 100.0, 2),
             "cvr_pct": round(base_cvr * 100.0, 2),
+            "ltv_multiplier": round(ltv, 2),
         },
+        "diagnostics": diagnostics,
         "scenarios": scenarios,
         "payback_curve": payback_curve,
         "platform_breakdown": platform_breakdown,
@@ -1452,7 +1537,9 @@ def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
         "Return ONLY valid JSON with optional keys: "
         "sector (one of Dining, Skincare, Tech, Fashion, Fitness, Travel, Finance, "
         "Coffee & Beverages, Health, Home & Garden, Pets & Animals, Jobs & Education, Custom), "
-        "target_audience (short phrase), content_format (short phrase). "
+        "target_audience (end consumer demographic ONLY, never creator tier or time window), "
+        "content_format (deliverable style ONLY like Short Reels or Unboxing Video, "
+        "never platform names like YouTube/IG). "
         "Do NOT invent budgets or quotes.\n\n"
         f"Brief: {brief_text}"
     )
@@ -1731,12 +1818,11 @@ def parse_natural_language_brief(
         ("Live Stream Shopping & Q&A", r"(?:直播|livestream|live\s*stream)"),
     ]
     for fmt_val, pat in format_rules:
-        m = re.search(pat, text, flags=re.IGNORECASE)
-        if m:
-            content_format = fmt_val
-            format_matched = True
+        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+            if not format_matched:
+                content_format = fmt_val
+                format_matched = True
             spans_to_strip.append(m.span())
-            break
     field_sources["content_format"] = "parsed_preference" if format_matched else "default"
     if not format_matched:
         defaults_applied.append("content_format")
@@ -1776,6 +1862,7 @@ def parse_natural_language_brief(
         r"(?:must\s+(?:be|have|use)|ideally|prefer(?:ably)?|looking\s+for|"
         r"want\s+to\s+promote|promote|campaign\s+for|in\s+hk|with|and|from|"
         r"the|for|last|past|creators?|influencers?|kols?)",
+        r"(?:\b(?:in|on|at|to|of)\b|(?<![\u4e00-\u9fff])要(?![\u4e00-\u9fff]))",
     ]
     for fpat in filler_pats:
         residual = re.sub(fpat, " ", residual, flags=re.IGNORECASE)
@@ -1822,11 +1909,40 @@ def parse_natural_language_brief(
                 result["sector_label_zh"] = get_sector_benchmark(llm_hint["sector"])["label_zh"]
             if not audience_matched and isinstance(llm_hint.get("target_audience"), str):
                 cand_aud = llm_hint["target_audience"].strip()
-                if cand_aud:
+                bad_aud = any(
+                    tok in cand_aud.lower()
+                    for tok in (
+                        "influencer",
+                        "creator",
+                        "kol",
+                        "micro",
+                        "nano",
+                        "macro",
+                        "months",
+                        "days",
+                        "網紅",
+                    )
+                )
+                if cand_aud and not bad_aud:
                     result["preferences"]["target_audience"] = cand_aud[:120]
             if not format_matched and isinstance(llm_hint.get("content_format"), str):
                 cand_fmt = llm_hint["content_format"].strip()
-                if cand_fmt:
+                fmt_tokens = {
+                    t for t in re.split(r"[\s,/&+]+", cand_fmt.lower()) if t
+                }
+                plat_only = fmt_tokens and fmt_tokens <= {
+                    "youtube",
+                    "yt",
+                    "ig",
+                    "instagram",
+                    "threads",
+                    "x",
+                    "twitter",
+                    "and",
+                    "hk",
+                    "media",
+                }
+                if cand_fmt and not plat_only:
                     result["preferences"]["content_format"] = cand_fmt[:64]
 
     return result
@@ -1872,7 +1988,7 @@ def build_decision_report(
             and tb.verified_linkage
             and tb.quote_type == "firm"
         ):
-            valid_track_b_by_creator.setdefault(tb.creator_name.lower(), tb)
+            valid_track_b_by_creator.setdefault(canonical_creator_key(tb.creator_name), tb)
 
     kol_records = [r for r in records if r.payload.get("platform") != "HK Web / Editorial"]
     editorial_records = [r for r in records if r.payload.get("platform") == "HK Web / Editorial"]
@@ -2064,14 +2180,108 @@ def build_decision_report(
                     "risk_flags": risk_flags,
                 }
 
+    tier_order = {"nano": 0, "micro": 1, "mid": 2, "macro": 3}
+    active_platform_set = {p.lower() for p in active_platforms}
+    base_ctr = float(bench["base_ctr"])
+    base_cvr = float(bench["base_cvr"])
+    base_aov = float(bench["avg_order_hkd"])
+    base_margin = float(bench["margin"])
+    goal_lower = goal.lower()
+    fmt_lower = (content_format or "").lower()
+    aud_lower = (target_audience or "").lower()
+
     for entry in creator_map.values():
         entry.pop("_latest_captured_at", None)
+        quote_val = int(entry["quote_hkd"])
+        est_views = max(8_000, int(entry["observed_views"] or 18_000))
+        est_clicks = est_views * base_ctr
+        est_orders = est_clicks * base_cvr
+        est_revenue = est_orders * base_aov
+        est_net = est_revenue * base_margin - quote_val
+        est_roas = round(est_revenue / quote_val, 2) if quote_val > 0 else 0.0
+        fits_budget = quote_val <= budget_hkd
+        c_tier = str(entry.get("creator_tier") or "nano")
+        tier_match = (not requested_tier) or (c_tier == requested_tier)
+        tier_dist = (
+            abs(tier_order.get(c_tier, 1) - tier_order.get(requested_tier, 1))
+            if requested_tier
+            else 0
+        )
+
+        score = 44
+        if fits_budget:
+            score += 22
+        elif quote_val > budget_hkd * 1.5:
+            score -= 12
+
+        if requested_tier:
+            if c_tier == requested_tier:
+                score += 15
+            elif tier_dist == 1:
+                score += 5
+        else:
+            score += 8
+
+        if entry["pricing_basis"] == "verified_track_b":
+            score += 8
+        if entry.get("freshness_status") == "fresh":
+            score += 6
+        elif entry.get("freshness_status") == "aging":
+            score += 3
+
+        ai_ins = entry.get("ai_insight")
+        if isinstance(ai_ins, dict) and ai_ins.get("hk_relevance_score") is not None:
+            score += min(7, max(0, round(float(ai_ins["hk_relevance_score"]) / 15.0)))
+
+        plat_match = entry["platform"].lower() in active_platform_set or any(
+            k.lower() in active_platform_set for k in entry.get("social_links", {})
+        )
+        if plat_match:
+            score += 3
+
+        social_keys = entry.get("social_links", {})
+        is_short_fmt = (
+            fmt_lower
+            and any(tok in fmt_lower for tok in ("reel", "short", "短片"))
+            and ("instagram" in social_keys or "threads" in social_keys)
+        )
+        is_long_fmt = (
+            fmt_lower
+            and any(tok in fmt_lower for tok in ("review", "unbox", "評測", "開箱"))
+            and entry["platform"] == "YouTube"
+        )
+        if is_short_fmt or is_long_fmt:
+            score += 3
+
+        if (
+            aud_lower
+            and any(tok in aud_lower for tok in ("hk", "香港", "local"))
+            and float(entry.get("hk_audience_share") or 0.0) >= 0.75
+        ):
+            score += 3
+
+        if "awareness" in goal_lower or "曝光" in goal_lower:
+            views_per_1k_hkd = (est_views / max(1, quote_val)) * 100.0
+            score += min(12, max(0, round(views_per_1k_hkd / 12.0)))
+        else:
+            score += min(12, max(-6, round(est_roas * 3.0)))
+
+        entry["fit_score"] = max(15, min(99, score))
+        entry["fits_budget"] = fits_budget
+        entry["tier_match"] = tier_match
+        entry["platform_match"] = plat_match
+        entry["estimated_net_profit_hkd"] = round(est_net, 2)
+        entry["estimated_roas"] = est_roas
 
     kol_candidates = sorted(
         creator_map.values(),
         key=lambda c: (
+            1 if c["fits_budget"] else 0,
             1 if (requested_tier and c.get("creator_tier") == requested_tier) else 0,
+            1 if c.get("platform_match") else 0,
             1 if c["pricing_basis"] == "verified_track_b" else 0,
+            c["fit_score"],
+            c["estimated_net_profit_hkd"],
             c["observed_views"] or 0,
         ),
         reverse=True,
@@ -2090,7 +2300,9 @@ def build_decision_report(
             utility=round(
                 max(8_000, c["observed_views"] or 18_000)
                 * float(c["hk_audience_share"])
-                * (1.0 + float(c["interaction_rate"])),
+                * (1.0 + float(c["interaction_rate"]))
+                * (1.35 if (requested_tier and c.get("tier_match")) else 1.0)
+                * (1.15 if c.get("platform_match") else 0.85),
                 2,
             ),
             source_reference=(
@@ -2167,6 +2379,15 @@ def build_decision_report(
         "aging": sum(1 for c in kol_candidates if c.get("freshness_status") == "aging"),
         "stale": sum(1 for c in kol_candidates if c.get("freshness_status") == "stale"),
     }
+    diagnostics = compute_unit_economics_diagnostics(
+        budget_hkd=budget_hkd,
+        total_spend=allocated_spend,
+        base_scenario=scenarios["base"],
+        aov=float(bench["avg_order_hkd"]),
+        margin=float(bench["margin"]),
+        ltv_multiplier=1.0,
+        kol_candidates=kol_candidates,
+    )
 
     return {
         "query": {
@@ -2196,7 +2417,9 @@ def build_decision_report(
             "margin_pct": round(float(bench["margin"]) * 100.0, 1),
             "ctr_pct": round(float(bench["base_ctr"]) * 100.0, 2),
             "cvr_pct": round(float(bench["base_cvr"]) * 100.0, 2),
+            "ltv_multiplier": 1.0,
         },
+        "diagnostics": diagnostics,
         "provenance": {
             "linked_job_id": linked_job_id,
             "total_scraped_records": len(records),
@@ -2250,12 +2473,20 @@ def resolve_export_simulation(
     selected_kol_names: list[str] | None = None,
     aov_override: float | None = None,
     margin_override: float | None = None,
+    ltv_multiplier: float = 1.0,
+    ctr_override: float | None = None,
+    cvr_override: float | None = None,
 ) -> dict[str, Any]:
     q = report["query"]
+    assump = report.get("assumptions") or {}
     candidates = report.get("kol_recommendations", [])
-    if selected_kol_names:
+    if selected_kol_names is not None:
         wanted = {n.strip().lower() for n in selected_kol_names if n.strip()}
-        chosen = [c for c in candidates if str(c.get("creator_name", "")).lower() in wanted]
+        chosen = (
+            [c for c in candidates if str(c.get("creator_name", "")).lower() in wanted]
+            if wanted
+            else []
+        )
     else:
         full_selected = report.get("full_plan", {}).get("selected", [])
         full_sel = {s["creator_name"].lower() for s in full_selected}
@@ -2263,13 +2494,32 @@ def resolve_export_simulation(
         if not chosen:
             chosen = candidates[:3]
 
+    eff_aov = aov_override
+    if eff_aov is None:
+        if assump.get("aov_hkd"):
+            eff_aov = float(assump["aov_hkd"])
+        elif q.get("product_price_hkd"):
+            eff_aov = float(q["product_price_hkd"])
+    eff_margin = margin_override
+    if eff_margin is None and assump.get("margin_pct"):
+        eff_margin = float(assump["margin_pct"]) / 100.0
+    eff_ctr = ctr_override
+    if eff_ctr is None and assump.get("ctr_pct"):
+        eff_ctr = float(assump["ctr_pct"]) / 100.0
+    eff_cvr = cvr_override
+    if eff_cvr is None and assump.get("cvr_pct"):
+        eff_cvr = float(assump["cvr_pct"]) / 100.0
+
     return simulate_custom_plan(
         selected_kols=chosen,
         sector=str(q.get("sector") or "Custom"),
         budget_hkd=int(q.get("budget_hkd") or 20000),
         platforms=q.get("platforms") or ["YouTube"],
-        aov_override=aov_override,
-        margin_override=margin_override,
+        ctr_override=eff_ctr,
+        cvr_override=eff_cvr,
+        aov_override=eff_aov,
+        margin_override=eff_margin,
+        ltv_multiplier=ltv_multiplier,
     )
 
 
@@ -2415,8 +2665,10 @@ def render_printable_html_report(
         f"品牌：{html.escape(company_name)} · 行業：{sector_label} · "
         f"關鍵字：{html.escape(q['keyword'])} · 已選 {active_sim['selected_count']} 位 KOL"
     )
+    ltv_mult = float(assumptions.get("ltv_multiplier") or 1.0)
     assump_line = (
         f"計算假設：產品單價 (AOV) HK${assumptions['aov_hkd']:,.0f} · "
+        f"複購 LTV {ltv_mult:.1f}× · "
         f"毛利率 {assumptions['margin_pct']}% · 基準 CTR {assumptions['ctr_pct']}% · "
         f"基準 CVR {assumptions['cvr_pct']}%（純確定性 Python 財務公式，零 LLM 算術）"
     )

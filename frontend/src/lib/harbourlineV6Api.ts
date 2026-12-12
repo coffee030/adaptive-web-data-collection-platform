@@ -1,0 +1,283 @@
+import {
+  ApiError,
+  type CommercialEvidenceItem,
+  type DecisionReport,
+  type KolRecommendationItem,
+  type SimulatedPlanResponse,
+} from "./api";
+
+export interface KolRecommendationV6 extends KolRecommendationItem {
+  fit_score?: number;
+  fits_budget?: boolean;
+  tier_match?: boolean;
+  estimated_net_profit_hkd?: number;
+  estimated_roas?: number;
+}
+
+export interface UnitEconomicsDiagnostics {
+  status: "profitable" | "negative_margin" | "over_budget" | "no_selection";
+  net_profit_hkd: number;
+  break_even_orders: number | null;
+  expected_orders: number;
+  required_ltv_multiplier: number | null;
+  break_even_aov_hkd: number | null;
+  current_aov_hkd: number;
+  current_margin_pct: number;
+  current_ltv_multiplier: number;
+  within_budget_count: number;
+  over_budget_count: number;
+  micro_nano_under_budget_count: number;
+}
+
+export interface SimulatedPlanResponseV6 extends SimulatedPlanResponse {
+  assumptions?: {
+    aov_hkd: number;
+    margin_pct: number;
+    ctr_pct: number;
+    cvr_pct: number;
+    ltv_multiplier?: number;
+  };
+  diagnostics?: UnitEconomicsDiagnostics;
+}
+
+export interface DecisionReportV6 extends Omit<DecisionReport, "kol_recommendations" | "assumptions"> {
+  kol_recommendations: KolRecommendationV6[];
+  assumptions?: {
+    aov_hkd: number;
+    margin_pct: number;
+    ctr_pct: number;
+    cvr_pct: number;
+    ltv_multiplier?: number;
+  };
+  diagnostics?: UnitEconomicsDiagnostics;
+}
+
+export interface TrackBCsvImportError {
+  row: number;
+  creator_name: string;
+  reasons: string[];
+}
+
+export interface TrackBCsvImportResponse {
+  imported_count: number;
+  rejected_count: number;
+  errors: TrackBCsvImportError[];
+  imported: CommercialEvidenceItem[];
+  run_id: string | null;
+  report: DecisionReportV6 | null;
+}
+
+export class CsvImportApiError extends ApiError {
+  errors: TrackBCsvImportError[];
+  constructor(status: number, message: string, errors: TrackBCsvImportError[] = []) {
+    super(status, message);
+    this.errors = errors;
+  }
+}
+
+async function v6Request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = data?.detail;
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      throw new CsvImportApiError(
+        res.status,
+        String(detail.message || `Request failed (${res.status})`),
+        Array.isArray(detail.errors) ? (detail.errors as TrackBCsvImportError[]) : []
+      );
+    }
+    throw new ApiError(res.status, typeof detail === "string" ? detail : `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const harbourlineV6Api = {
+  simulatePlan: (payload: {
+    sector: string;
+    budget_hkd: number;
+    platforms: string[];
+    selected_kols: {
+      creator_name: string;
+      platform: string;
+      quote_hkd: number;
+      observed_views: number | null;
+      pricing_basis?: string;
+      hk_audience_share?: number;
+      interaction_rate?: number;
+      recommended_format?: string;
+      sample_url?: string;
+      rationale?: string;
+      social_links?: Record<string, string>;
+    }[];
+    ctr_override?: number;
+    cvr_override?: number;
+    aov_override?: number;
+    margin_override?: number;
+    ltv_multiplier?: number;
+  }) =>
+    v6Request<SimulatedPlanResponseV6>("/api/harbourline/simulate-plan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  importTrackBCsv: (payload: {
+    csv_text: string;
+    run_id?: string | null;
+    valid_days?: number;
+  }) =>
+    v6Request<TrackBCsvImportResponse>("/api/harbourline/evidence/import-csv", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+};
+
+export type OutreachLanguage = "yue" | "en";
+export type OutreachChannel = "dm" | "email";
+
+export interface OutreachContext {
+  creatorName: string;
+  platform: string;
+  recentVideoTitle: string;
+  recommendedFormat: string;
+  creatorQuoteHkd: number;
+  brandName?: string | null;
+  productKeyword: string;
+  productPriceHkd?: number | null;
+  campaignGoal: string;
+  campaignBudgetHkd: number;
+}
+
+function formatGoalLabel(goal: string, lang: OutreachLanguage): string {
+  const g = goal.trim().toLowerCase();
+  if (lang === "yue") {
+    if (g === "conversions") return "帶動產品銷售轉化";
+    if (g === "awareness") return "提升香港品牌曝光與口碑";
+    if (g === "store_visits") return "吸引客人親臨門市體驗";
+    if (g === "product_launch") return "新品登場搶先試用宣傳";
+    return goal.trim() || "品牌合作推廣";
+  }
+  if (g === "conversions") return "drive direct sales & conversions";
+  if (g === "awareness") return "build HK brand awareness & reach";
+  if (g === "store_visits") return "drive local HK store footfall";
+  if (g === "product_launch") return "launch our new product in Hong Kong";
+  return goal.trim() || "collaborate on a brand campaign";
+}
+
+export function buildOutreachDraft(
+  ctx: OutreachContext,
+  lang: OutreachLanguage,
+  channel: OutreachChannel
+): { subject: string; body: string } {
+  const brand = ctx.brandName?.trim() || (lang === "yue" ? "我們品牌團隊" : "our brand team");
+  const priceText =
+    ctx.productPriceHkd && ctx.productPriceHkd > 0
+      ? `HK$${Math.round(ctx.productPriceHkd).toLocaleString("en-HK")}`
+      : lang === "yue"
+        ? "優惠定價"
+        : "competitive HK pricing";
+  const videoTitle = ctx.recentVideoTitle?.trim() || (lang === "yue" ? "你近期的分享" : "your recent video");
+  const goalText = formatGoalLabel(ctx.campaignGoal, lang);
+  const creatorFee = `HK$${Math.round(ctx.creatorQuoteHkd).toLocaleString("en-HK")}`;
+  const campaignBudget = `HK$${Math.round(ctx.campaignBudgetHkd).toLocaleString("en-HK")}`;
+
+  if (lang === "yue") {
+    const subject = `【香港品牌合作邀請】${brand} × ${ctx.creatorName}（${ctx.productKeyword} 推廣企劃）`;
+    if (channel === "dm") {
+      return {
+        subject,
+        body: [
+          `Hi ${ctx.creatorName} 👋 我係 ${brand} 嘅市場推廣團隊！`,
+          `好欣賞你最近條片《${videoTitle}》，覺得你嘅風格好貼地又好啱香港觀眾。`,
+          `我哋今期正籌備「${ctx.productKeyword}」（定價約 ${priceText}）嘅推廣企劃，希望可以${goalText}。`,
+          `想邀請你於 ${ctx.platform} 合作「${ctx.recommendedFormat}」，今次整體企劃預算為 ${campaignBudget}，預留俾你嘅單一合作預算約 ${creatorFee}（可按細節再微調）。`,
+          `唔知你近排檔期啱唔啱？方便嘅話可以覆我取產品資料同正式報價單，期待合作！🙏`,
+        ].join("\n"),
+      };
+    }
+    return {
+      subject,
+      body: [
+        `${ctx.creatorName} 你好，`,
+        ``,
+        `我們是 ${brand} 的市場推廣團隊。最近觀看了你在 ${ctx.platform} 發布的作品《${videoTitle}》，非常欣賞你的內容節奏與香港受眾互動表現。`,
+        ``,
+        `我們現正為旗下「${ctx.productKeyword}」（零售價 ${priceText}）籌備新一輪香港推廣企劃，主要目標為「${goalText}」。是次活動總預算為 ${campaignBudget}，我們為你的頻道預留了約 ${creatorFee} 的合作預算（合作形式建議：${ctx.recommendedFormat}）。`,
+        ``,
+        `如你近期有檔期並有興趣進一步了解合作細節，歡迎回覆此電郵並附上最新正式報價單（Rate Card）及可安排時間，我們將立即寄上產品試用及詳細 Brief。`,
+        ``,
+        `祝好，`,
+        `${brand} 團隊`,
+      ].join("\n"),
+    };
+  }
+
+  const subject = `[HK Brand Collaboration] ${brand} × ${ctx.creatorName} — ${ctx.productKeyword}`;
+  if (channel === "dm") {
+    return {
+      subject,
+      body: [
+        `Hi ${ctx.creatorName}! We're ${brand}.`,
+        `Really enjoyed your recent ${ctx.platform} piece "${videoTitle}" — your tone resonates strongly with HK audiences.`,
+        `We're launching a campaign for ${ctx.productKeyword} (${priceText}) to ${goalText}. Our total campaign budget is ${campaignBudget}, and we'd love to book a "${ctx.recommendedFormat}" integration with an estimated creator fee around ${creatorFee} (happy to confirm your exact rate card).`,
+        `Would you be open to chatting this week? Let us know your availability and firm quote!`,
+      ].join("\n"),
+    };
+  }
+  return {
+    subject,
+    body: [
+      `Hi ${ctx.creatorName},`,
+      ``,
+      `I'm reaching out from ${brand}. We recently watched your ${ctx.platform} video "${videoTitle}" and loved how authentically you connect with Hong Kong viewers.`,
+      ``,
+      `We are planning an upcoming HK campaign for ${ctx.productKeyword} (retail price: ${priceText}) focused on helping us ${goalText}. Our overall campaign budget is ${campaignBudget}, and we have earmarked approximately ${creatorFee} for a "${ctx.recommendedFormat}" collaboration on ${ctx.platform}.`,
+      ``,
+      `If this aligns with your schedule, could you please reply with your firm rate card, deliverable availability, and recent HK audience insights? We'd be happy to share the full brief and product samples right away.`,
+      ``,
+      `Best regards,`,
+      `${brand}`,
+    ].join("\n"),
+  };
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof document !== "undefined") {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export const SAMPLE_TRACK_B_CSV = [
+  "creator_name,platform,deliverable,quote_hkd,median_views,hk_audience_share,verified_linkage,quote_type,interaction_rate,source_reference",
+  "HK Foodie Ah Ming,YouTube,Dedicated Video,8500,32000,0.86,true,firm,0.052,Agency Q4 Rate Card",
+  "Kowloon Bites,YouTube,Dedicated Video,6500,24000,0.84,true,firm,0.048,Agency Q4 Rate Card",
+  "TST Taste Lab,Instagram,Reels + Story Set,4800,19500,0.88,true,firm,0.061,Direct Creator Quote",
+].join("\n");

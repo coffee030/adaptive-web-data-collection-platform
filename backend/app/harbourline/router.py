@@ -1,5 +1,7 @@
 import contextlib
+import csv
 import inspect
+import io
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -180,6 +182,7 @@ class SimulatePlanKol(BaseModel):
     recommended_format: str | None = None
     sample_url: str | None = None
     rationale: str | None = None
+    social_links: dict[str, str] | None = None
 
 
 class SimulatePlanRequest(BaseModel):
@@ -191,6 +194,15 @@ class SimulatePlanRequest(BaseModel):
     cvr_override: float | None = Field(default=None, ge=0.0, le=1.0)
     aov_override: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
     margin_override: float | None = Field(default=None, ge=0.0, le=1.0)
+    ltv_multiplier: float = Field(default=1.0, ge=1.0, le=10.0)
+
+
+class BulkCsvImportRequest(BaseModel):
+    csv_text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=5, max_length=200_000)
+    ]
+    run_id: str | None = None
+    valid_days: int = Field(default=60, ge=1, le=365)
 
 
 class CampaignPlanCreate(BaseModel):
@@ -281,6 +293,64 @@ def _invoke_live_scrape(
     if "recency_window" in sig.parameters or has_var_kw:
         kwargs["recency_window"] = recency_window
     return run_live_keyword_scrape(db, **kwargs)
+
+
+def _parse_bool_strict(raw: str | None) -> bool | None:
+    val = (raw or "").strip().lower()
+    if val in {"true", "1", "yes"}:
+        return True
+    if val in {"false", "0", "no"}:
+        return False
+    return None
+
+
+def _parse_positive_int(raw: str | None) -> int | None:
+    cleaned = (raw or "").strip().replace(",", "")
+    if not cleaned:
+        return None
+    try:
+        num = float(cleaned)
+    except ValueError:
+        return None
+    if num <= 0 or not num.is_integer():
+        return None
+    return int(num)
+
+
+def _rebuild_run_report(
+    db: Session,
+    run: ResearchRun,
+    company_id: str,
+) -> dict[str, Any] | None:
+    if not run.linked_job_id:
+        return None
+    c = run.confirmed_criteria
+    records = list(
+        db.scalars(
+            select(AcceptedRecord).where(AcceptedRecord.job_id == run.linked_job_id)
+        ).all()
+    )
+    insights_by_record, track_b_rows = _load_insights_and_track_b(db, company_id, records)
+    updated_report = build_decision_report(
+        sector=str(c.get("sector", "Dining")),
+        keyword=str(c.get("keyword", "")),
+        goal=str(c.get("goal", "conversions")),
+        language=str(c.get("language", "Cantonese")),
+        budget_hkd=int(c.get("budget_hkd", 20000)),
+        records=records,
+        insights_by_record=insights_by_record,
+        track_b_rows=track_b_rows,
+        linked_job_id=run.linked_job_id,
+        ai_configured=bool(settings.llm_api_key.strip()),
+        platforms=c.get("platforms"),
+        product_price_hkd=c.get("product_price_hkd"),
+        target_audience=c.get("target_audience"),
+        content_format=c.get("content_format"),
+        creator_tier=c.get("creator_tier"),
+        recency_window=str(c.get("recency_window", "12m")),
+    )
+    run.allocation_result = updated_report
+    return updated_report
 
 
 def _load_insights_and_track_b(
@@ -552,6 +622,170 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         db.commit()
         db.refresh(row)
         return serialize_evidence(row)
+
+    @router.post("/evidence/import-csv", status_code=status.HTTP_201_CREATED)
+    def import_evidence_csv(
+        payload: BulkCsvImportRequest,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+
+        run: ResearchRun | None = None
+        if payload.run_id:
+            run = db.get(ResearchRun, payload.run_id)
+            if run is None or run.company_id != user.company_id:
+                raise HTTPException(status_code=404, detail="Analysis run not found")
+
+        csv_body = payload.csv_text.lstrip("\ufeff").strip()
+        reader = csv.DictReader(io.StringIO(csv_body))
+        if not reader.fieldnames:
+            raise HTTPException(status_code=422, detail="CSV header row is missing or empty")
+
+        norm_fields = [f.strip().lower() for f in reader.fieldnames if f is not None]
+        required_cols = {
+            "creator_name",
+            "platform",
+            "deliverable",
+            "quote_hkd",
+            "median_views",
+            "hk_audience_share",
+            "verified_linkage",
+            "quote_type",
+        }
+        missing_cols = sorted(required_cols - set(norm_fields))
+        if missing_cols:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Missing required CSV columns: {', '.join(missing_cols)}",
+            )
+
+        valid_entries: list[CommercialEvidence] = []
+        errors: list[dict[str, Any]] = []
+        expires_at = utcnow() + timedelta(days=payload.valid_days)
+
+        for row_num, raw_row in enumerate(reader, start=2):
+            row = {
+                (k.strip().lower() if k is not None else ""): (v.strip() if v is not None else "")
+                for k, v in raw_row.items()
+            }
+            if not any(row.values()):
+                continue
+
+            reasons: list[str] = []
+            creator_name = row.get("creator_name", "")
+            if len(creator_name) < 2 or len(creator_name) > 128:
+                reasons.append("creator_name must be 2–128 characters")
+
+            platform = row.get("platform", "")
+            if len(platform) < 2 or len(platform) > 32:
+                reasons.append("platform must be 2–32 characters")
+
+            deliverable = row.get("deliverable", "")
+            if len(deliverable) < 2 or len(deliverable) > 64:
+                reasons.append("deliverable must be 2–64 characters")
+
+            quote_hkd = _parse_positive_int(row.get("quote_hkd"))
+            if quote_hkd is None or quote_hkd > 10_000_000:
+                reasons.append("quote_hkd must be a positive integer (> 0)")
+
+            median_views = _parse_positive_int(row.get("median_views"))
+            if median_views is None:
+                reasons.append("median_views must be a positive integer (> 0)")
+
+            hk_share: float | None = None
+            raw_share = row.get("hk_audience_share", "")
+            try:
+                hk_share_val = float(raw_share)
+                if 0.0 < hk_share_val <= 1.0:
+                    hk_share = hk_share_val
+                else:
+                    reasons.append("hk_audience_share must be > 0 and <= 1.0")
+            except ValueError:
+                reasons.append("hk_audience_share must be a valid decimal (> 0 and <= 1.0)")
+
+            verified_linkage = _parse_bool_strict(row.get("verified_linkage"))
+            if verified_linkage is not True:
+                reasons.append("verified_linkage must be true")
+
+            quote_type = row.get("quote_type", "").lower()
+            if quote_type != "firm":
+                reasons.append("quote_type must be 'firm' (indicative quotes are rejected)")
+
+            ir = 0.045
+            raw_ir = row.get("interaction_rate", "")
+            if raw_ir:
+                try:
+                    ir_val = float(raw_ir)
+                    if 0.0 <= ir_val <= 1.0:
+                        ir = ir_val
+                    else:
+                        reasons.append("interaction_rate must be between 0.0 and 1.0")
+                except ValueError:
+                    reasons.append("interaction_rate must be a decimal between 0.0 and 1.0")
+
+            market = (row.get("market") or "Hong Kong").strip()[:64] or "Hong Kong"
+            source_ref = (
+                row.get("source_reference") or "Bulk CSV Rate Card Import"
+            ).strip()[:160] or "Bulk CSV Rate Card Import"
+
+            if reasons:
+                errors.append(
+                    {
+                        "row": row_num,
+                        "creator_name": creator_name or "—",
+                        "reasons": reasons,
+                    }
+                )
+                continue
+
+            valid_entries.append(
+                CommercialEvidence(
+                    company_id=user.company_id,
+                    creator_name=creator_name,
+                    platform=platform,
+                    deliverable=deliverable,
+                    market=market,
+                    verified_linkage=True,
+                    median_views=median_views,
+                    interaction_rate=ir,
+                    hk_audience_share=hk_share,
+                    quote_hkd=quote_hkd,
+                    quote_type="firm",
+                    valid_until=expires_at,
+                    source_reference=source_ref,
+                )
+            )
+
+        if not valid_entries:
+            fallback_err = [{"row": 1, "creator_name": "—", "reasons": ["CSV has no data rows"]}]
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "No valid firm Track B quotes found in CSV",
+                    "errors": errors or fallback_err,
+                },
+            )
+
+        db.add_all(valid_entries)
+        db.commit()
+        for item in valid_entries:
+            db.refresh(item)
+
+        updated_report: dict[str, Any] | None = None
+        if run is not None:
+            updated_report = _rebuild_run_report(db, run, user.company_id)
+            db.commit()
+
+        return {
+            "imported_count": len(valid_entries),
+            "rejected_count": len(errors),
+            "errors": errors,
+            "imported": [serialize_evidence(r).model_dump(mode="json") for r in valid_entries],
+            "run_id": run.id if run else None,
+            "report": updated_report,
+        }
 
     @router.post("/evidence/{evidence_id}/withdraw", response_model=CommercialEvidenceItem)
     def withdraw_evidence(
@@ -880,15 +1114,30 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         if run is None or run.company_id != user.company_id or not run.linked_job_id:
             raise HTTPException(status_code=404, detail="Analysis run not found")
 
-        c = run.confirmed_criteria
+        records = list(
+            db.scalars(
+                select(AcceptedRecord).where(AcceptedRecord.job_id == run.linked_job_id)
+            ).all()
+        )
+        matched_platform = "YouTube"
+        matched_views = 30_000
+        target_key = canonical_creator_key(payload.creator_name)
+        for rec in records:
+            if canonical_creator_key(str(rec.payload.get("creator") or "")) == target_key:
+                matched_platform = str(rec.payload.get("platform") or matched_platform)
+                v = rec.payload.get("views")
+                if isinstance(v, int) and v > 0:
+                    matched_views = v
+                break
+
         ev = CommercialEvidence(
             company_id=user.company_id,
             creator_name=payload.creator_name,
-            platform="YouTube",
+            platform=matched_platform,
             deliverable="Dedicated Video",
             market="Hong Kong",
             verified_linkage=True,
-            median_views=30_000,
+            median_views=matched_views,
             interaction_rate=0.045,
             hk_audience_share=0.82,
             quote_hkd=payload.quote_hkd,
@@ -899,49 +1148,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         db.add(ev)
         db.commit()
 
-        records = list(
-            db.scalars(
-                select(AcceptedRecord).where(AcceptedRecord.job_id == run.linked_job_id)
-            ).all()
-        )
-        record_ids = [r.id for r in records]
-        insights_by_record = (
-            {
-                ins.accepted_record_id: ins
-                for ins in db.scalars(
-                    select(AIInsight).where(AIInsight.accepted_record_id.in_(record_ids))
-                ).all()
-            }
-            if record_ids
-            else {}
-        )
-        track_b_rows = list(
-            db.scalars(
-                select(CommercialEvidence)
-                .where(CommercialEvidence.company_id == user.company_id)
-                .order_by(CommercialEvidence.created_at.desc())
-            ).all()
-        )
-
-        updated_report = build_decision_report(
-            sector=str(c.get("sector", "Dining")),
-            keyword=str(c.get("keyword", "")),
-            goal=str(c.get("goal", "conversions")),
-            language=str(c.get("language", "Cantonese")),
-            budget_hkd=int(c.get("budget_hkd", 20000)),
-            records=records,
-            insights_by_record=insights_by_record,
-            track_b_rows=track_b_rows,
-            linked_job_id=run.linked_job_id,
-            ai_configured=bool(settings.llm_api_key.strip()),
-            platforms=c.get("platforms"),
-            product_price_hkd=c.get("product_price_hkd"),
-            target_audience=c.get("target_audience"),
-            content_format=c.get("content_format"),
-            creator_tier=c.get("creator_tier"),
-            recency_window=str(c.get("recency_window", "12m")),
-        )
-        run.allocation_result = updated_report
+        updated_report = _rebuild_run_report(db, run, user.company_id)
         db.commit()
         return {"run_id": run.id, "report": updated_report}
 
@@ -1120,14 +1327,20 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         export_format: str = Query(default="html", alias="format"),
         kol: Annotated[list[str] | None, Query()] = None,
         kols: str | None = Query(default=None),
+        empty: bool = Query(default=False),
         aov: float | None = Query(default=None, ge=1.0, le=1_000_000.0),
         margin: float | None = Query(default=None, ge=0.05, le=1.0),
+        ltv_multiplier: float | None = Query(default=None, ge=1.0, le=10.0),
+        ctr: float | None = Query(default=None, ge=0.0, le=1.0),
+        cvr: float | None = Query(default=None, ge=0.0, le=1.0),
     ) -> Response:
         run = db.get(ResearchRun, run_id)
         if run is None or run.company_id != user.company_id:
             raise HTTPException(status_code=404, detail="Analysis run not found")
-        if kol:
-            selected_names: list[str] | None = [n.strip() for n in kol if n.strip()]
+        if empty:
+            selected_names: list[str] | None = []
+        elif kol:
+            selected_names = [n.strip() for n in kol if n.strip()]
         elif kols:
             selected_names = [n.strip() for n in kols.split(",") if n.strip()]
         else:
@@ -1137,6 +1350,9 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             selected_kol_names=selected_names,
             aov_override=aov,
             margin_override=margin,
+            ltv_multiplier=ltv_multiplier if ltv_multiplier is not None else 1.0,
+            ctr_override=ctr,
+            cvr_override=cvr,
         )
         if export_format == "json":
             filename = f"harbourline_proposal_{run.id[:8]}.json"
@@ -1222,6 +1438,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             cvr_override=payload.cvr_override,
             aov_override=payload.aov_override,
             margin_override=payload.margin_override,
+            ltv_multiplier=payload.ltv_multiplier,
         )
 
     def _serialize_plan(plan: CampaignPlan) -> dict[str, Any]:
@@ -1281,11 +1498,11 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         plan = CampaignPlan(
             company_id=user.company_id,
             name=payload.name,
-            sector=payload.sector,
-            keyword=payload.keyword,
+            sector=payload.sector[:64],
+            keyword=payload.keyword[:120],
             platforms=payload.platforms,
             budget_hkd=payload.budget_hkd,
-            goal=payload.goal,
+            goal=(payload.goal.strip()[:32] or "conversions"),
             linked_run_id=payload.linked_run_id,
             selected_kols=payload.selected_kols,
             predicted_summary=payload.predicted_summary,

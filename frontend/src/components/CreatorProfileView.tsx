@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   Check,
+  Copy,
   ExternalLink,
   GitCompare,
   Globe,
   Loader2,
+  Mail,
+  MessageCircle,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -24,6 +27,12 @@ import {
   YAxis,
 } from "recharts";
 import { api, type KolRecommendationItem } from "../lib/api";
+import {
+  buildOutreachDraft,
+  copyTextToClipboard,
+  type OutreachChannel,
+  type OutreachLanguage,
+} from "../lib/harbourlineV6Api";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "./ToastProvider";
 import { Badge, Button, Card } from "./ui";
@@ -85,7 +94,14 @@ const SOCIAL_META: Record<string, { label: string; color: string }> = {
 interface CreatorProfileViewProps {
   kol: KolRecommendationItem;
   runId: string | null;
-  assumptions: { aov: number; margin: number; ctr: number; cvr: number };
+  assumptions: { aov: number; margin: number; ctr: number; cvr: number; ltvMultiplier?: number };
+  campaignContext?: {
+    brandName?: string | null;
+    keyword: string;
+    goal: string;
+    budgetHkd: number;
+    productPriceHkd?: number | null;
+  };
   isSelected: boolean;
   isInCompare: boolean;
   compareFull: boolean;
@@ -100,6 +116,7 @@ export function CreatorProfileView({
   kol,
   runId,
   assumptions,
+  campaignContext,
   isSelected,
   isInCompare,
   compareFull,
@@ -109,18 +126,65 @@ export function CreatorProfileView({
   onUpgradeQuote,
   onInsightUpdated,
 }: CreatorProfileViewProps) {
-  const { pick } = useI18n();
+  const { locale, pick } = useI18n();
   const toast = useToast();
 
   const [quoteInput, setQuoteInput] = useState(String(kol.quote_hkd));
   const [savingQuote, setSavingQuote] = useState(false);
   const [runningAi, setRunningAi] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [outreachLang, setOutreachLang] = useState<OutreachLanguage>(
+    locale === "zh-HK" ? "yue" : "en"
+  );
+  const [outreachChannel, setOutreachChannel] = useState<OutreachChannel>("dm");
+  const [copiedOutreach, setCopiedOutreach] = useState(false);
 
   useEffect(() => {
     setQuoteInput(String(kol.quote_hkd));
     setAiError(null);
+    setCopiedOutreach(false);
   }, [kol.creator_name, kol.quote_hkd]);
+
+  const outreachDraft = useMemo(
+    () =>
+      buildOutreachDraft(
+        {
+          creatorName: kol.creator_name,
+          platform: kol.platform,
+          recentVideoTitle: kol.sample_title,
+          recommendedFormat: kol.recommended_format,
+          creatorQuoteHkd: kol.quote_hkd,
+          brandName: campaignContext?.brandName,
+          productKeyword: campaignContext?.keyword || kol.sample_title || "HK Campaign",
+          productPriceHkd: campaignContext?.productPriceHkd ?? assumptions.aov,
+          campaignGoal: campaignContext?.goal || "conversions",
+          campaignBudgetHkd: campaignContext?.budgetHkd ?? 20000,
+        },
+        outreachLang,
+        outreachChannel
+      ),
+    [kol, campaignContext, assumptions.aov, outreachLang, outreachChannel]
+  );
+
+  const handleCopyOutreach = async () => {
+    const fullText =
+      outreachChannel === "email"
+        ? `Subject: ${outreachDraft.subject}\n\n${outreachDraft.body}`
+        : outreachDraft.body;
+    const ok = await copyTextToClipboard(fullText);
+    if (ok) {
+      setCopiedOutreach(true);
+      window.setTimeout(() => setCopiedOutreach(false), 2000);
+      toast.success(
+        pick(
+          `Copied ${outreachLang === "yue" ? "Cantonese" : "English"} ${outreachChannel === "email" ? "Email" : "DM"} for ${kol.creator_name}`,
+          `已複製 ${kol.creator_name} 嘅${outreachLang === "yue" ? "廣東話" : "英文"}${outreachChannel === "email" ? "電郵" : "私訊"}`
+        )
+      );
+    } else {
+      toast.error(pick("Clipboard unavailable", "無法存取剪貼簿"));
+    }
+  };
 
   const videos =
     kol.all_videos && kol.all_videos.length > 0
@@ -152,10 +216,11 @@ export function CreatorProfileView({
     viewNums.length > 0 ? Math.round(viewNums.reduce((a, b) => a + b, 0) / viewNums.length) : null;
   const peakViews = viewNums.length > 0 ? Math.max(...viewNums) : null;
 
+  const ltvMult = assumptions.ltvMultiplier ?? 1.0;
   const estViews = Math.max(8000, kol.observed_views ?? medianViews ?? avgViews ?? 18000);
   const estClicks = estViews * assumptions.ctr;
   const estOrders = estClicks * assumptions.cvr;
-  const estRevenue = estOrders * assumptions.aov;
+  const estRevenue = estOrders * assumptions.aov * ltvMult;
   const grossProfit = estRevenue * assumptions.margin;
   const netProfit = grossProfit - kol.quote_hkd;
   const cpm = kol.quote_hkd > 0 ? (kol.quote_hkd / estViews) * 1000 : 0;
@@ -273,8 +338,7 @@ export function CreatorProfileView({
               )}
             </div>
             <p className="mt-1 text-xs text-[#6E6E73]">
-              {kol.recommended_format} · {videos.length} {pick("videos captured", "條已擷取影片")} ·{" "}
-              <span className="font-mono">{kol.raw_evidence_id.slice(0, 10)}</span>
+              {kol.recommended_format} · {videos.length} {pick("videos captured", "條已擷取影片")}
               {kol.captured_at && (
                 <> · {pick("Captured", "擷取於")} {new Date(kol.captured_at).toLocaleDateString()}</>
               )}
@@ -389,6 +453,108 @@ export function CreatorProfileView({
 
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="space-y-5 lg:col-span-7">
+          {/* 1-Click Outreach DM / Email Kit */}
+          <Card className="editorial-card p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-[#141413]">
+                <MessageCircle className="h-4 w-4 text-emerald-600" />
+                {pick("1-Click Outreach Kit", "一鍵邀約範本 (DM / 電郵)")}
+              </h3>
+              <div className="flex items-center gap-1.5">
+                <div className="inline-flex rounded-full border border-[#E7E5E0] bg-[#FAF9F5] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setOutreachLang("yue")}
+                    className={`rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachLang === "yue"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    粵語
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutreachLang("en")}
+                    className={`rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachLang === "en"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    EN
+                  </button>
+                </div>
+                <div className="inline-flex rounded-full border border-[#E7E5E0] bg-[#FAF9F5] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setOutreachChannel("dm")}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachChannel === "dm"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    <MessageCircle className="h-3 w-3" />
+                    DM
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutreachChannel("email")}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachChannel === "email"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    <Mail className="h-3 w-3" />
+                    Email
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {outreachChannel === "email" && (
+              <div className="rounded-xl border border-[#E7E5E0] bg-[#FAF9F5] px-3 py-1.5 text-[11px] text-[#52525B]">
+                <span className="font-semibold text-[#141413]">{pick("Subject:", "主旨：")}</span>{" "}
+                {outreachDraft.subject}
+              </div>
+            )}
+
+            <textarea
+              readOnly
+              rows={outreachChannel === "email" ? 7 : 5}
+              value={outreachDraft.body}
+              className="w-full rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3 text-xs leading-relaxed text-[#141413] focus:outline-none"
+            />
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#6E6E73]">
+                {pick(
+                  "Pre-filled with video title, price, goal & quote",
+                  "已自動帶入近期影片、產品定價、目標及報價"
+                )}
+              </span>
+              <Button
+                size="sm"
+                onClick={() => void handleCopyOutreach()}
+                className="rounded-full bg-[#141413] text-white hover:bg-[#272725]"
+              >
+                {copiedOutreach ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedOutreach
+                  ? pick("Copied!", "已複製")
+                  : pick(
+                      `Copy ${outreachChannel === "email" ? "Email" : "DM"}`,
+                      `複製${outreachChannel === "email" ? "電郵" : "私訊"}`
+                    )}
+              </Button>
+            </div>
+          </Card>
+
           <Card className="editorial-card p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -429,10 +595,11 @@ export function CreatorProfileView({
             ) : (
               <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+                  <BarChart data={chartData} margin={{ top: 16, right: 56, left: 4, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E0" />
                     <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#6E6E73" }} />
                     <YAxis
+                      width={44}
                       tick={{ fontSize: 11, fill: "#6E6E73" }}
                       tickFormatter={(v: number) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v))}
                     />
@@ -449,7 +616,14 @@ export function CreatorProfileView({
                         y={avgViews}
                         stroke="#F59E0B"
                         strokeDasharray="4 4"
-                        label={{ value: pick("Avg", "平均"), position: "right", fill: "#D97706", fontSize: 11 }}
+                        label={{
+                          value: pick("Avg", "平均"),
+                          position: "right",
+                          fill: "#D97706",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          dx: 4,
+                        }}
                       />
                     )}
                     <Bar dataKey="views" fill="#141413" radius={[8, 8, 0, 0]} maxBarSize={46} />
@@ -501,9 +675,9 @@ export function CreatorProfileView({
               {pick("Creator ROI & Payback Forecast", "單一 KOL 回報與回本試算")}
             </h3>
             <p className="mt-0.5 text-[11px] text-[#6E6E73]">
-              {pick("AOV", "客單價")} HK${assumptions.aov} · {pick("Margin", "毛利")}{" "}
-              {Math.round(assumptions.margin * 100)}% · CTR {(assumptions.ctr * 100).toFixed(1)}% ·
-              CVR {(assumptions.cvr * 100).toFixed(1)}%
+              {pick("AOV", "客單價")} HK${assumptions.aov} · LTV {ltvMult.toFixed(1)}× ·{" "}
+              {pick("Margin", "毛利")} {Math.round(assumptions.margin * 100)}% · CTR{" "}
+              {(assumptions.ctr * 100).toFixed(1)}% · CVR {(assumptions.cvr * 100).toFixed(1)}%
             </p>
 
             <div className="mt-4 grid grid-cols-2 gap-2.5">
@@ -568,6 +742,108 @@ export function CreatorProfileView({
               >
                 {savingQuote ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                 {savingQuote ? pick("Saving…", "更新中…") : pick("Verify Quote", "鎖定核實報價")}
+              </Button>
+            </div>
+          </Card>
+
+          {/* 1-Click Outreach DM / Email Kit */}
+          <Card className="editorial-card p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-[#141413]">
+                <MessageCircle className="h-4 w-4 text-emerald-600" />
+                {pick("1-Click Outreach Kit", "一鍵邀約範本 (DM / 電郵)")}
+              </h3>
+              <div className="flex items-center gap-1.5">
+                <div className="inline-flex rounded-full border border-[#E7E5E0] bg-[#FAF9F5] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setOutreachLang("yue")}
+                    className={`rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachLang === "yue"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    粵語
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutreachLang("en")}
+                    className={`rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachLang === "en"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    EN
+                  </button>
+                </div>
+                <div className="inline-flex rounded-full border border-[#E7E5E0] bg-[#FAF9F5] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setOutreachChannel("dm")}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachChannel === "dm"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    <MessageCircle className="h-3 w-3" />
+                    DM
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutreachChannel("email")}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition cursor-pointer ${
+                      outreachChannel === "email"
+                        ? "bg-[#141413] text-white"
+                        : "text-[#6E6E73] hover:text-[#141413]"
+                    }`}
+                  >
+                    <Mail className="h-3 w-3" />
+                    Email
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {outreachChannel === "email" && (
+              <div className="rounded-xl border border-[#E7E5E0] bg-[#FAF9F5] px-3 py-1.5 text-[11px] text-[#52525B]">
+                <span className="font-semibold text-[#141413]">{pick("Subject:", "主旨：")}</span>{" "}
+                {outreachDraft.subject}
+              </div>
+            )}
+
+            <textarea
+              readOnly
+              rows={outreachChannel === "email" ? 7 : 5}
+              value={outreachDraft.body}
+              className="w-full rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3 text-xs leading-relaxed text-[#141413] focus:outline-none"
+            />
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#6E6E73]">
+                {pick(
+                  "Pre-filled with video title, price, goal & quote",
+                  "已自動帶入近期影片、產品定價、目標及報價"
+                )}
+              </span>
+              <Button
+                size="sm"
+                onClick={() => void handleCopyOutreach()}
+                className="rounded-full bg-[#141413] text-white hover:bg-[#272725]"
+              >
+                {copiedOutreach ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedOutreach
+                  ? pick("Copied!", "已複製")
+                  : pick(
+                      `Copy ${outreachChannel === "email" ? "Email" : "DM"}`,
+                      `複製${outreachChannel === "email" ? "電郵" : "私訊"}`
+                    )}
               </Button>
             </div>
           </Card>
@@ -668,7 +944,7 @@ export function CreatorProfileView({
 interface KolCompareModalProps {
   open: boolean;
   kols: KolRecommendationItem[];
-  assumptions: { aov: number; margin: number; ctr: number; cvr: number };
+  assumptions: { aov: number; margin: number; ctr: number; cvr: number; ltvMultiplier?: number };
   onRemove: (creatorName: string) => void;
   onClose: () => void;
 }
@@ -683,21 +959,32 @@ export function KolCompareModal({
   const { pick } = useI18n();
   if (!open || kols.length === 0) return null;
 
+  const ltvMult = assumptions.ltvMultiplier ?? 1.0;
   const computed = kols.map((k) => {
     const views = Math.max(8000, k.observed_views ?? 18000);
     const clicks = views * assumptions.ctr;
     const orders = clicks * assumptions.cvr;
-    const rev = orders * assumptions.aov;
+    const rev = orders * assumptions.aov * ltvMult;
     const gross = rev * assumptions.margin;
+    const netProfit = gross - k.quote_hkd;
     const cpm = k.quote_hkd > 0 ? (k.quote_hkd / views) * 1000 : 99999;
     const cpc = clicks > 0 ? k.quote_hkd / clicks : 99999;
     const paybackDays = gross > 0 ? Math.ceil(k.quote_hkd / (gross / 30)) : 999;
-    return { kol: k, views, cpm, cpc, paybackDays, roas: k.quote_hkd > 0 ? rev / k.quote_hkd : 0 };
+    return {
+      kol: k,
+      views,
+      cpm,
+      cpc,
+      netProfit,
+      paybackDays,
+      roas: k.quote_hkd > 0 ? rev / k.quote_hkd : 0,
+    };
   });
 
   const maxViews = Math.max(...computed.map((c) => c.views));
   const minCpm = Math.min(...computed.map((c) => c.cpm));
-  const minPayback = Math.min(...computed.map((c) => c.paybackDays));
+  const validPaybacks = computed.map((c) => c.paybackDays).filter((d) => d < 999);
+  const minPayback = validPaybacks.length > 0 ? Math.min(...validPaybacks) : 999;
 
   return (
     <div
@@ -809,10 +1096,25 @@ export function KolCompareModal({
                 <td className="py-2.5 pr-4 font-medium text-[#6E6E73]">{pick("Payback / ROAS", "回本期 / ROAS")}</td>
                 {computed.map(({ kol, paybackDays, roas }) => (
                   <td key={kol.creator_name} className="px-3 py-2.5 font-mono">
-                    <span className={paybackDays === minPayback ? "font-bold text-emerald-600" : ""}>
+                    <span className={paybackDays < 999 && paybackDays === minPayback ? "font-bold text-emerald-600" : ""}>
                       {paybackDays < 999 ? `${paybackDays}d` : "—"}
                     </span>{" "}
                     <span className="text-[#6E6E73]">({roas.toFixed(2)}×)</span>
+                  </td>
+                ))}
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-4 font-medium text-[#6E6E73]">{pick("Est. Net Profit", "預計淨利潤")}</td>
+                {computed.map(({ kol, netProfit }) => (
+                  <td
+                    key={kol.creator_name}
+                    className={`px-3 py-2.5 font-mono font-semibold ${
+                      netProfit >= 0 ? "text-emerald-600" : "text-rose-600"
+                    }`}
+                  >
+                    {netProfit >= 0
+                      ? `+HK$${Math.round(netProfit).toLocaleString()}`
+                      : `-HK$${Math.round(Math.abs(netProfit)).toLocaleString()}`}
                   </td>
                 ))}
               </tr>
