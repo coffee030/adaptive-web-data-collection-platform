@@ -12,6 +12,53 @@ export interface KolRecommendationV6 extends KolRecommendationItem {
   tier_match?: boolean;
   estimated_net_profit_hkd?: number;
   estimated_roas?: number;
+  aqs_score?: number;
+  aqs_grade?: "A" | "B" | "C" | "D";
+  aqs_factors?: string[];
+  view_volatility?: "steady" | "moderate" | "viral_spike" | "insufficient_data";
+  contact_emails?: string[];
+}
+
+export type PipelineStage = "shortlisted" | "contacted" | "negotiating" | "booked" | "live";
+
+export interface CreatorPipelineItem {
+  id: string;
+  company_id: string;
+  creator_name: string;
+  platform: string;
+  stage: PipelineStage;
+  quoted_hkd: number | null;
+  agreed_hkd: number | null;
+  contact_email: string | null;
+  utm_code: string;
+  promo_code: string;
+  tracking_url: string;
+  notes: string | null;
+  deliverables: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LookalikeCreator {
+  creator_name: string;
+  platform: string;
+  creator_tier: string;
+  observed_views: number | null;
+  quote_hkd: number;
+  sample_title: string;
+  sample_url: string;
+  social_links: Record<string, string>;
+  contact_emails: string[];
+  aqs_score?: number | null;
+  aqs_grade?: "A" | "B" | "C" | "D" | null;
+  similarity_score: number;
+  similarity_reason: string;
+}
+
+export interface LookalikeResponse {
+  seed_creator: string;
+  count: number;
+  lookalikes: LookalikeCreator[];
 }
 
 export interface UnitEconomicsDiagnostics {
@@ -84,6 +131,9 @@ async function v6Request<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
+  if (res.status === 204) {
+    return undefined as T;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = data?.detail;
@@ -136,6 +186,61 @@ export const harbourlineV6Api = {
     v6Request<TrackBCsvImportResponse>("/api/harbourline/evidence/import-csv", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  findLookalikes: (payload: {
+    creator_name: string;
+    run_id?: string | null;
+    platform?: string;
+    creator_tier?: string;
+    observed_views?: number | null;
+    sample_title?: string;
+    topics?: string[];
+    social_links?: Record<string, string>;
+    limit?: number;
+  }) =>
+    v6Request<LookalikeResponse>("/api/harbourline/lookalike", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listPipeline: () => v6Request<CreatorPipelineItem[]>("/api/harbourline/pipeline"),
+
+  addToPipeline: (payload: {
+    creator_name: string;
+    platform?: string;
+    stage?: PipelineStage;
+    quoted_hkd?: number | null;
+    agreed_hkd?: number | null;
+    contact_email?: string | null;
+    notes?: string | null;
+    deliverables?: string[];
+    brand_domain?: string;
+  }) =>
+    v6Request<CreatorPipelineItem>("/api/harbourline/pipeline", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updatePipelineItem: (
+    itemId: string,
+    payload: {
+      stage?: PipelineStage;
+      quoted_hkd?: number | null;
+      agreed_hkd?: number | null;
+      contact_email?: string | null;
+      notes?: string | null;
+      deliverables?: string[];
+    }
+  ) =>
+    v6Request<CreatorPipelineItem>(`/api/harbourline/pipeline/${encodeURIComponent(itemId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deletePipelineItem: (itemId: string) =>
+    v6Request<void>(`/api/harbourline/pipeline/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
     }),
 };
 

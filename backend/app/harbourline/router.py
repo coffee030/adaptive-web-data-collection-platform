@@ -21,8 +21,12 @@ from app.harbourline.advisor import (
     SUPPORTED_PLATFORMS,
     build_decision_report,
     canonical_creator_key,
+    compute_creator_aqs,
     compute_freshness,
     compute_payback_scenario,
+    estimate_kol_quote_hkd,
+    find_lookalike_creators,
+    generate_creator_tracking_codes,
     parse_natural_language_brief,
     render_plan_csv,
     render_printable_html_report,
@@ -40,6 +44,7 @@ from app.models import (
     CampaignPlan,
     CollectionJob,
     CommercialEvidence,
+    CreatorPipelineItem,
     JobStatus,
     ProfileVersion,
     ResearchRun,
@@ -152,10 +157,52 @@ class AnalyzeCampaignRequest(BaseModel):
 
 class ParseBriefRequest(BaseModel):
     brief_text: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=2000)
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=8000)
     ]
     language: str | None = Field(default=None, pattern="^(Cantonese|English)$")
     use_llm_polish: bool = True
+
+
+class LookalikeRequest(BaseModel):
+    creator_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]
+    run_id: str | None = None
+    platform: str | None = Field(default=None, max_length=32)
+    creator_tier: str | None = Field(default=None, max_length=32)
+    observed_views: int | None = Field(default=None, ge=0)
+    sample_title: str | None = Field(default=None, max_length=300)
+    topics: list[str] = Field(default_factory=list)
+    social_links: dict[str, str] = Field(default_factory=dict)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+PIPELINE_STAGES_PATTERN = "^(shortlisted|contacted|negotiating|booked|live)$"
+
+
+class PipelineItemCreate(BaseModel):
+    creator_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]
+    platform: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=32)
+    ] = "YouTube"
+    stage: str = Field(default="shortlisted", pattern=PIPELINE_STAGES_PATTERN)
+    quoted_hkd: int | None = Field(default=None, ge=0, le=10_000_000)
+    agreed_hkd: int | None = Field(default=None, ge=0, le=10_000_000)
+    contact_email: str | None = Field(default=None, max_length=160)
+    notes: str | None = Field(default=None, max_length=2000)
+    deliverables: list[str] = Field(default_factory=list)
+    brand_domain: str = Field(default="brand.hk", max_length=120)
+
+
+class PipelineItemUpdate(BaseModel):
+    stage: str | None = Field(default=None, pattern=PIPELINE_STAGES_PATTERN)
+    quoted_hkd: int | None = Field(default=None, ge=0, le=10_000_000)
+    agreed_hkd: int | None = Field(default=None, ge=0, le=10_000_000)
+    contact_email: str | None = Field(default=None, max_length=160)
+    notes: str | None = Field(default=None, max_length=2000)
+    deliverables: list[str] | None = None
 
 
 class RefreshStaleRequest(BaseModel):
@@ -483,6 +530,12 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                         seen_urls.add(u)
                         video_history.append(cand)
 
+                raw_emails = rec.payload.get("contact_emails")
+                contact_emails = (
+                    [str(e).strip() for e in raw_emails if isinstance(e, str) and "@" in e]
+                    if isinstance(raw_emails, list)
+                    else []
+                )
                 qkw_txt = str(rec.payload.get("query_keyword") or "")
                 grouped[key] = {
                     "record_id": rec.id,
@@ -492,6 +545,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     "videos_found": len(video_history),
                     "video_history": video_history,
                     "social_links": social_links,
+                    "contact_emails": list(dict.fromkeys(contact_emails)),
                     "_search_blob": f"{title} {creator or ''} {summary} {qkw_txt}",
                     "observed_track_a": {
                         "title": title,
@@ -548,6 +602,14 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                     for sk, sv in rec.payload["social_links"].items():
                         if sv and sk not in existing["social_links"]:
                             existing["social_links"][sk] = str(sv)
+                if isinstance(rec.payload.get("contact_emails"), list):
+                    for em in rec.payload["contact_emails"]:
+                        if (
+                            isinstance(em, str)
+                            and "@" in em
+                            and em.strip() not in existing["contact_emails"]
+                        ):
+                            existing["contact_emails"].append(em.strip())
                 if existing["ai_insight"] is None and ins is not None:
                     existing["ai_insight"] = {
                         "status": ins.status,
@@ -566,6 +628,16 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             blob = item.pop("_search_blob", "")
             if needle and needle not in blob.lower():
                 continue
+            aqs = compute_creator_aqs(
+                video_history=item.get("video_history"),
+                observed_views=item["observed_track_a"].get("views"),
+                social_links=item.get("social_links"),
+                contact_emails=item.get("contact_emails"),
+                brand_safe=True,
+            )
+            item["aqs_score"] = aqs["aqs_score"]
+            item["aqs_grade"] = aqs["aqs_grade"]
+            item["aqs_factors"] = aqs["aqs_factors"]
             results.append(item)
         return results
 
@@ -1542,6 +1614,247 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         if plan is None or plan.company_id != user.company_id:
             raise HTTPException(status_code=404, detail="Campaign plan not found")
         db.delete(plan)
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.post("/lookalike")
+    def find_lookalikes(
+        payload: LookalikeRequest,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+
+        candidates: list[dict[str, Any]] = []
+        seed: dict[str, Any] = {
+            "creator_name": payload.creator_name,
+            "platform": payload.platform or "YouTube",
+            "creator_tier": payload.creator_tier,
+            "observed_views": payload.observed_views,
+            "sample_title": payload.sample_title or "",
+            "topics": payload.topics,
+            "social_links": payload.social_links,
+        }
+        seed_key = canonical_creator_key(payload.creator_name)
+
+        if payload.run_id:
+            run = db.get(ResearchRun, payload.run_id)
+            if run is None or run.company_id != user.company_id:
+                raise HTTPException(status_code=404, detail="Analysis run not found")
+            run_kols = (run.allocation_result or {}).get("kol_recommendations") or []
+            for k in run_kols:
+                if not isinstance(k, dict):
+                    continue
+                if canonical_creator_key(str(k.get("creator_name") or "")) == seed_key:
+                    # Enrich seed from report if not provided explicitly
+                    if seed["observed_views"] is None:
+                        seed["observed_views"] = k.get("observed_views")
+                    if not seed["creator_tier"]:
+                        seed["creator_tier"] = k.get("creator_tier")
+                    if not seed["sample_title"]:
+                        seed["sample_title"] = k.get("sample_title") or ""
+                    if not seed["social_links"]:
+                        seed["social_links"] = dict(k.get("social_links") or {})
+                    if not seed["topics"] and isinstance(k.get("ai_insight"), dict):
+                        seed["topics"] = list(k["ai_insight"].get("topics") or [])
+                else:
+                    candidates.append(k)
+
+        # Supplement from non-fixture DB records
+        db_records = db.scalars(
+            select(AcceptedRecord)
+            .join(Source, AcceptedRecord.source_id == Source.id)
+            .where(Source.is_fixture.is_(False))
+            .order_by(AcceptedRecord.captured_at.desc())
+            .limit(200)
+        ).all()
+        db_grouped: dict[str, dict[str, Any]] = {}
+        for rec in db_records:
+            if rec.payload.get("platform") == "HK Web / Editorial":
+                continue
+            cname = str(rec.payload.get("creator") or "").strip()
+            ckey = canonical_creator_key(cname)
+            if not ckey or ckey == seed_key or ckey in db_grouped:
+                continue
+            views = rec.payload.get("views")
+            views_int = int(views) if isinstance(views, int) else None
+            social_links = (
+                dict(rec.payload["social_links"])
+                if isinstance(rec.payload.get("social_links"), dict)
+                else {}
+            )
+            raw_emails = rec.payload.get("contact_emails")
+            emails = (
+                [str(e).strip() for e in raw_emails if isinstance(e, str) and "@" in e]
+                if isinstance(raw_emails, list)
+                else []
+            )
+            v_hist = (
+                list(rec.payload["recent_videos"])
+                if isinstance(rec.payload.get("recent_videos"), list)
+                else [
+                    {
+                        "title": rec.payload.get("title") or "",
+                        "views": views_int,
+                        "published_at": rec.payload.get("published_at"),
+                    }
+                ]
+            )
+            aqs = compute_creator_aqs(
+                video_history=v_hist,
+                observed_views=views_int,
+                social_links=social_links,
+                contact_emails=emails,
+                brand_safe=True,
+            )
+            db_grouped[ckey] = {
+                "creator_name": cname,
+                "platform": str(rec.payload.get("platform") or "YouTube"),
+                "observed_views": views_int,
+                "quote_hkd": estimate_kol_quote_hkd(views_int, 210),
+                "sample_title": str(rec.payload.get("title") or ""),
+                "sample_url": rec.url,
+                "social_links": social_links,
+                "contact_emails": emails,
+                "aqs_score": aqs["aqs_score"],
+                "aqs_grade": aqs["aqs_grade"],
+            }
+        candidates.extend(db_grouped.values())
+
+        matches = find_lookalike_creators(seed, candidates, limit=payload.limit)
+        return {
+            "seed_creator": payload.creator_name,
+            "count": len(matches),
+            "lookalikes": matches,
+        }
+
+    def _serialize_pipeline_item(row: CreatorPipelineItem) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "company_id": row.company_id,
+            "creator_name": row.creator_name,
+            "platform": row.platform,
+            "stage": row.stage,
+            "quoted_hkd": row.quoted_hkd,
+            "agreed_hkd": row.agreed_hkd,
+            "contact_email": row.contact_email,
+            "utm_code": row.utm_code,
+            "promo_code": row.promo_code,
+            "tracking_url": row.tracking_url,
+            "notes": row.notes,
+            "deliverables": list(row.deliverables or []),
+            "created_at": row.created_at.isoformat(),
+            "updated_at": row.updated_at.isoformat(),
+        }
+
+    @router.get("/pipeline")
+    def list_pipeline_items(user: CompanyUser, db: DbSession) -> list[dict[str, Any]]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        rows = db.scalars(
+            select(CreatorPipelineItem)
+            .where(CreatorPipelineItem.company_id == user.company_id)
+            .order_by(CreatorPipelineItem.updated_at.desc())
+        ).all()
+        return [_serialize_pipeline_item(r) for r in rows]
+
+    @router.post("/pipeline", status_code=status.HTTP_201_CREATED)
+    def create_pipeline_item(
+        payload: PipelineItemCreate,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+
+        # Check if creator already exists in this company's pipeline; update instead of duplicating
+        existing_rows = db.scalars(
+            select(CreatorPipelineItem).where(CreatorPipelineItem.company_id == user.company_id)
+        ).all()
+        target_key = canonical_creator_key(payload.creator_name)
+        for existing in existing_rows:
+            if canonical_creator_key(existing.creator_name) == target_key:
+                existing.stage = payload.stage
+                if payload.quoted_hkd is not None:
+                    existing.quoted_hkd = payload.quoted_hkd
+                if payload.agreed_hkd is not None:
+                    existing.agreed_hkd = payload.agreed_hkd
+                if payload.contact_email is not None:
+                    existing.contact_email = payload.contact_email.strip() or None
+                if payload.notes is not None:
+                    existing.notes = payload.notes
+                if payload.deliverables:
+                    existing.deliverables = payload.deliverables
+                existing.updated_at = utcnow()
+                db.commit()
+                db.refresh(existing)
+                return _serialize_pipeline_item(existing)
+
+        codes = generate_creator_tracking_codes(
+            payload.creator_name,
+            brand_domain=payload.brand_domain,
+        )
+        row = CreatorPipelineItem(
+            company_id=user.company_id,
+            creator_name=payload.creator_name,
+            platform=payload.platform,
+            stage=payload.stage,
+            quoted_hkd=payload.quoted_hkd,
+            agreed_hkd=payload.agreed_hkd,
+            contact_email=(payload.contact_email.strip() if payload.contact_email else None),
+            utm_code=codes["utm_code"],
+            promo_code=codes["promo_code"],
+            tracking_url=codes["tracking_url"],
+            notes=payload.notes,
+            deliverables=payload.deliverables,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _serialize_pipeline_item(row)
+
+    @router.patch("/pipeline/{item_id}")
+    def update_pipeline_item(
+        item_id: str,
+        payload: PipelineItemUpdate,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        row = db.get(CreatorPipelineItem, item_id)
+        if row is None or row.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Pipeline item not found")
+        if payload.stage is not None:
+            row.stage = payload.stage
+        if payload.quoted_hkd is not None:
+            row.quoted_hkd = payload.quoted_hkd
+        if payload.agreed_hkd is not None:
+            row.agreed_hkd = payload.agreed_hkd
+        if payload.contact_email is not None:
+            row.contact_email = payload.contact_email.strip() or None
+        if payload.notes is not None:
+            row.notes = payload.notes
+        if payload.deliverables is not None:
+            row.deliverables = payload.deliverables
+        row.updated_at = utcnow()
+        db.commit()
+        db.refresh(row)
+        return _serialize_pipeline_item(row)
+
+    @router.delete("/pipeline/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_pipeline_item(
+        item_id: str,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> Response:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        row = db.get(CreatorPipelineItem, item_id)
+        if row is None or row.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Pipeline item not found")
+        db.delete(row)
         db.commit()
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 

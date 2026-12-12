@@ -30,6 +30,7 @@ import { api, type KolRecommendationItem } from "../lib/api";
 import {
   buildOutreachDraft,
   copyTextToClipboard,
+  type KolRecommendationV6,
   type OutreachChannel,
   type OutreachLanguage,
 } from "../lib/harbourlineV6Api";
@@ -92,7 +93,7 @@ const SOCIAL_META: Record<string, { label: string; color: string }> = {
 };
 
 interface CreatorProfileViewProps {
-  kol: KolRecommendationItem;
+  kol: KolRecommendationV6;
   runId: string | null;
   assumptions: { aov: number; margin: number; ctr: number; cvr: number; ltvMultiplier?: number };
   campaignContext?: {
@@ -104,10 +105,13 @@ interface CreatorProfileViewProps {
   };
   isSelected: boolean;
   isInCompare: boolean;
+  isInPipeline?: boolean;
   compareFull: boolean;
   onBack: () => void;
   onToggleSelect: () => void;
   onToggleCompare: () => void;
+  onAddToPipeline?: () => void;
+  onFindSimilar?: () => void;
   onUpgradeQuote: (creatorName: string, quoteHkd: number) => Promise<void>;
   onInsightUpdated: (creatorName: string, insight: KolRecommendationItem["ai_insight"]) => void;
 }
@@ -119,10 +123,13 @@ export function CreatorProfileView({
   campaignContext,
   isSelected,
   isInCompare,
+  isInPipeline = false,
   compareFull,
   onBack,
   onToggleSelect,
   onToggleCompare,
+  onAddToPipeline,
+  onFindSimilar,
   onUpgradeQuote,
   onInsightUpdated,
 }: CreatorProfileViewProps) {
@@ -347,6 +354,30 @@ export function CreatorProfileView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onFindSimilar && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onFindSimilar}
+              className="rounded-full"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+              {pick("Similar", "相似創作者")}
+            </Button>
+          )}
+          {onAddToPipeline && (
+            <Button
+              variant={isInPipeline ? "secondary" : "secondary"}
+              size="sm"
+              onClick={onAddToPipeline}
+              className={`rounded-full ${
+                isInPipeline ? "border-emerald-300 bg-emerald-50 text-emerald-700" : ""
+              }`}
+            >
+              {isInPipeline ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : null}
+              {isInPipeline ? pick("In CRM Pipeline", "已入 CRM 跟進") : pick("+ CRM Pipeline", "+ 加入 CRM")}
+            </Button>
+          )}
           <Button
             variant={isInCompare ? "primary" : "secondary"}
             size="sm"
@@ -378,6 +409,126 @@ export function CreatorProfileView({
           </Button>
         </div>
       </div>
+
+      {/* Deterministic AQS Authenticity & Public Contact Strip */}
+      {(kol.aqs_score != null || (kol.contact_emails && kol.contact_emails.length > 0)) && (
+        <div className="grid gap-4 lg:grid-cols-12">
+          {kol.aqs_score != null && (
+            <Card className="editorial-card p-5 lg:col-span-8">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-full border-2 font-mono ${
+                      kol.aqs_score >= 80
+                        ? "border-emerald-500 bg-emerald-50 text-emerald-700"
+                        : kol.aqs_score >= 65
+                          ? "border-blue-500 bg-blue-50 text-blue-700"
+                          : kol.aqs_score >= 50
+                            ? "border-amber-500 bg-amber-50 text-amber-700"
+                            : "border-rose-500 bg-rose-50 text-rose-700"
+                    }`}
+                  >
+                    <span className="text-sm font-bold leading-none">{kol.aqs_score}</span>
+                    <span className="text-[9px] font-semibold">
+                      {kol.aqs_grade ?? "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#141413]">
+                      {pick(
+                        "Audience Quality & Consistency Score (AQS)",
+                        "受眾真實度與表現穩定評分 (AQS)"
+                      )}
+                    </h3>
+                    <p className="text-[11px] text-[#6E6E73]">
+                      {pick(
+                        "Pure deterministic audit of view volatility, upload cadence, cross-platform presence & brand safety.",
+                        "純確定性演算法分析影片觀看穩定度、更新頻率、跨平台驗證及品牌安全，絕不虛構數據。"
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {kol.view_volatility && (
+                  <Badge
+                    tone={
+                      kol.view_volatility === "steady"
+                        ? "emerald"
+                        : kol.view_volatility === "viral_spike"
+                          ? "amber"
+                          : "neutral"
+                    }
+                  >
+                    {kol.view_volatility === "steady"
+                      ? pick("Steady Views", "觀看表現穩定")
+                      : kol.view_volatility === "viral_spike"
+                        ? pick("Viral Spike Volatility", "單片爆紅波動")
+                        : kol.view_volatility === "moderate"
+                          ? pick("Moderate Variance", "中度波動")
+                          : pick("Limited Sample", "樣本較少")}
+                  </Badge>
+                )}
+              </div>
+              {kol.aqs_factors && kol.aqs_factors.length > 0 && (
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {kol.aqs_factors.map((f) => (
+                    <span
+                      key={f}
+                      className="rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2.5 py-1 text-[11px] text-[#52525B]"
+                    >
+                      {f}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </Card>
+          )}
+
+          <Card className={`editorial-card p-5 ${kol.aqs_score != null ? "lg:col-span-4" : "lg:col-span-12"}`}>
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#141413]">
+              <Mail className="h-3.5 w-3.5 text-blue-600" />
+              {pick("Public Business Email", "公開商務聯絡電郵")}
+            </h3>
+            {kol.contact_emails && kol.contact_emails.length > 0 ? (
+              <div className="mt-2.5 space-y-2">
+                {kol.contact_emails.map((email) => (
+                  <div
+                    key={email}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[#E7E5E0] bg-[#FAF9F5] px-3 py-2 text-xs"
+                  >
+                    <a
+                      href={`mailto:${email}`}
+                      className="truncate font-mono text-blue-700 hover:underline"
+                    >
+                      {email}
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(email).then((ok) => {
+                          if (ok) {
+                            toast.success(pick(`Copied ${email}`, `已複製 ${email}`));
+                          }
+                        });
+                      }}
+                      className="shrink-0 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#141413] hover:bg-black/[0.04] cursor-pointer"
+                    >
+                      <Copy className="inline h-2.5 w-2.5 mr-0.5" />
+                      {pick("Copy", "複製")}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-2 text-xs text-[#6E6E73]">
+                {pick(
+                  "No public business email listed in channel bio (—). Use DM outreach below.",
+                  "公開頻道簡介未列出商務電郵（—），可使用下方一鍵 DM 範本。"
+                )}
+              </p>
+            )}
+          </Card>
+        </div>
+      )}
 
       {/* Cross-Platform Public Links & Metadata */}
       <Card className="editorial-card p-5">

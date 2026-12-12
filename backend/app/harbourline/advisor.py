@@ -1,16 +1,18 @@
 import csv
+import hashlib
 import html
 import io
 import json
 import math
 import re
 from datetime import UTC, datetime
-from statistics import median
+from statistics import median, pstdev
 from typing import Any
 
 import httpx
 
 from app.config import settings
+from app.core.live_discovery import parse_published_age_days
 from app.harbourline.optimizer import (
     EligiblePlacement,
     compute_scenario_metrics,
@@ -1521,6 +1523,323 @@ def _infer_sector_from_text(text: str) -> tuple[str, bool]:
     return "Dining", False
 
 
+def compute_creator_aqs(
+    video_history: list[dict[str, Any]] | None = None,
+    observed_views: int | None = None,
+    social_links: dict[str, Any] | None = None,
+    contact_emails: list[str] | None = None,
+    brand_safe: bool = True,
+) -> dict[str, Any]:
+    """Pure deterministic Authenticity & Consistency Score (AQS 0-100).
+
+    Evaluates view consistency/volatility across captured videos, upload recency & cadence,
+    cross-platform verifiability, and brand safety without fabricating any metrics.
+    """
+    videos = [v for v in (video_history or []) if isinstance(v, dict)]
+    valid_views: list[int] = []
+    for v in videos:
+        raw_v = v.get("views")
+        if (
+            isinstance(raw_v, (int, float))
+            and not isinstance(raw_v, bool)
+            and math.isfinite(raw_v)
+            and raw_v > 0
+        ):
+            valid_views.append(int(raw_v))
+    if (
+        not valid_views
+        and isinstance(observed_views, (int, float))
+        and not isinstance(observed_views, bool)
+        and math.isfinite(observed_views)
+        and observed_views > 0
+    ):
+        valid_views = [int(observed_views)]
+
+    factors: list[str] = []
+    score = 0.0
+
+    # 1. View Consistency & Volatility (up to 35 pts)
+    volatility_label = "insufficient_data"
+    if len(valid_views) >= 2:
+        med = float(median(valid_views))
+        mean_v = sum(valid_views) / len(valid_views)
+        peak = float(max(valid_views))
+        sd = pstdev(valid_views) if len(valid_views) >= 2 else 0.0
+        cv = (sd / mean_v) if mean_v > 0 else 0.0
+        peak_ratio = (peak / med) if med > 0 else 1.0
+
+        if peak_ratio >= 5.0 or cv > 1.25:
+            volatility_label = "viral_spike"
+            score += 15.0
+            factors.append(
+                f"Single viral spike detected (peak {peak_ratio:.1f}x median "
+                f"across {len(valid_views)} videos)"
+            )
+        elif peak_ratio >= 2.8 or cv > 0.75:
+            volatility_label = "moderate"
+            score += 25.0
+            factors.append(
+                f"Moderate view variance (CV {cv:.2f} across {len(valid_views)} videos)"
+            )
+        else:
+            volatility_label = "steady"
+            score += 35.0
+            factors.append(
+                f"Steady view consistency (CV {cv:.2f} across {len(valid_views)} videos)"
+            )
+    elif len(valid_views) == 1:
+        volatility_label = "insufficient_data"
+        score += 20.0
+        factors.append("Limited video sample (1 video with public views)")
+    else:
+        volatility_label = "insufficient_data"
+        score += 14.0
+        factors.append("No public view history available")
+
+    # 2. Upload Recency & Cadence (up to 25 pts)
+    ages: list[float] = []
+    for v in videos:
+        age = parse_published_age_days(v.get("published_at"))
+        if age is not None and math.isfinite(age) and age >= 0:
+            ages.append(age)
+
+    if ages:
+        newest_age = min(ages)
+        recent_90d = sum(1 for a in ages if a <= 90.0)
+        if newest_age <= 30.0:
+            cadence_pts = 20.0 + min(5.0, max(0, recent_90d - 1) * 1.5)
+            score += cadence_pts
+            factors.append(f"Active uploader (latest video {int(round(newest_age))}d ago)")
+        elif newest_age <= 180.0:
+            cadence_pts = 15.0 + min(4.0, max(0, recent_90d - 1) * 1.0)
+            score += cadence_pts
+            factors.append(f"Moderate recency (latest video {int(round(newest_age))}d ago)")
+        else:
+            score += 9.0
+            factors.append(f"Infrequent uploads (latest video {int(round(newest_age))}d ago)")
+    else:
+        score += 12.0
+        factors.append("Upload cadence unavailable from public feed")
+
+    # 3. Cross-Platform Verifiability & Contactability (up to 25 pts)
+    links = {
+        str(k).lower(): str(v).strip()
+        for k, v in (social_links or {}).items()
+        if isinstance(v, str) and v.strip().startswith("http")
+    }
+    emails = [
+        e.strip()
+        for e in (contact_emails or [])
+        if isinstance(e, str) and "@" in e and "." in e
+    ]
+    link_count = len(links)
+    if link_count >= 3:
+        score += 20.0
+        factors.append(f"Verified across {link_count} public platforms")
+    elif link_count == 2:
+        score += 16.0
+        factors.append("Verified across 2 public platforms")
+    elif link_count == 1:
+        score += 10.0
+        factors.append("Single public channel linked")
+    else:
+        score += 4.0
+        factors.append("No cross-platform social links found")
+
+    if emails:
+        score += 5.0
+        factors.append("Public business email available")
+
+    # 4. Brand Safety (up to 15 pts)
+    if brand_safe:
+        score += 15.0
+        factors.append("No brand safety risk flags")
+    else:
+        score += 4.0
+        factors.append("Brand safety review recommended")
+
+    final_score = max(0, min(100, int(round(score))))
+    if final_score >= 80:
+        grade = "A"
+    elif final_score >= 65:
+        grade = "B"
+    elif final_score >= 50:
+        grade = "C"
+    else:
+        grade = "D"
+
+    return {
+        "aqs_score": final_score,
+        "aqs_grade": grade,
+        "aqs_factors": factors,
+        "view_volatility": volatility_label,
+    }
+
+
+def generate_creator_tracking_codes(
+    creator_name: str,
+    *,
+    brand_domain: str = "brand.hk",
+) -> dict[str, str]:
+    """Generate clean, deterministic UTM code, promo code, and tracking URL for a creator."""
+    cleaned_ascii = re.sub(r"[^a-zA-Z0-9]+", "", creator_name or "").lower()
+    if len(cleaned_ascii) >= 3:
+        slug = cleaned_ascii[:16]
+        promo_core = cleaned_ascii[:6].upper()
+    else:
+        digest = hashlib.sha256((creator_name or "creator").encode("utf-8")).hexdigest()[:6]
+        slug = f"kol{digest}"
+        promo_core = f"K{digest[:5].upper()}"
+
+    utm_code = f"hl_{slug}"[:96]
+    promo_code = f"HL-{promo_core}10"[:48]
+    cleaned_dom = re.sub(r"^https?://", "", (brand_domain or "brand.hk").strip()).strip("/")
+    domain = cleaned_dom or "brand.hk"
+    tracking_url = (
+        f"https://{domain}/?utm_source=harbourline&utm_medium=creator&utm_campaign={utm_code}"
+    )[:512]
+    return {
+        "utm_code": utm_code,
+        "promo_code": promo_code,
+        "tracking_url": tracking_url,
+    }
+
+
+def _tokenize_topics(text: str, topics: list[str] | None = None) -> set[str]:
+    tokens: set[str] = set()
+    for t in topics or []:
+        for part in re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", str(t).lower()):
+            tokens.add(part)
+    for part in re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", (text or "").lower()):
+        if part not in {"the", "and", "for", "with", "hong", "kong", "video", "youtube"}:
+            tokens.add(part)
+    return tokens
+
+
+def find_lookalike_creators(
+    seed: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Rank similar creators by tier proximity, view-band similarity, platform & topic overlap."""
+    tier_order = {"nano": 0, "micro": 1, "mid": 2, "macro": 3}
+    seed_key = canonical_creator_key(str(seed.get("creator_name") or ""))
+    seed_views = seed.get("observed_views")
+    seed_tier = str(seed.get("creator_tier") or _classify_creator_tier(seed_views)).lower()
+    seed_platform = str(seed.get("platform") or "YouTube").lower()
+    seed_socials = {
+        str(k).lower()
+        for k, v in (seed.get("social_links") or {}).items()
+        if isinstance(v, str) and v.strip()
+    }
+    seed_socials.add(seed_platform)
+    seed_tokens = _tokenize_topics(
+        str(seed.get("sample_title") or ""),
+        seed.get("topics") if isinstance(seed.get("topics"), list) else None,
+    )
+
+    scored: list[dict[str, Any]] = []
+    seen_keys: set[str] = {seed_key} if seed_key else set()
+
+    for cand in candidates:
+        cname = str(cand.get("creator_name") or "").strip()
+        ckey = canonical_creator_key(cname)
+        if not ckey or ckey in seen_keys:
+            continue
+        seen_keys.add(ckey)
+
+        c_views = cand.get("observed_views")
+        c_tier = str(cand.get("creator_tier") or _classify_creator_tier(c_views)).lower()
+        c_platform = str(cand.get("platform") or "YouTube").lower()
+        c_socials = {
+            str(k).lower()
+            for k, v in (cand.get("social_links") or {}).items()
+            if isinstance(v, str) and v.strip()
+        }
+        c_socials.add(c_platform)
+
+        ai_ins = cand.get("ai_insight") if isinstance(cand.get("ai_insight"), dict) else {}
+        c_topics = cand.get("topics") if isinstance(cand.get("topics"), list) else (
+            ai_ins.get("topics") if isinstance(ai_ins.get("topics"), list) else []
+        )
+        c_tokens = _tokenize_topics(str(cand.get("sample_title") or ""), c_topics)
+
+        reasons: list[str] = []
+
+        # 1. Tier proximity (0-30)
+        tier_dist = abs(tier_order.get(seed_tier, 1) - tier_order.get(c_tier, 1))
+        if tier_dist == 0:
+            tier_pts = 30.0
+            reasons.append(f"Same {c_tier} tier")
+        elif tier_dist == 1:
+            tier_pts = 18.0
+            reasons.append(f"Adjacent {c_tier} tier")
+        else:
+            tier_pts = 6.0
+
+        # 2. View-band similarity (0-30)
+        if (
+            isinstance(seed_views, int)
+            and seed_views > 0
+            and isinstance(c_views, int)
+            and c_views > 0
+        ):
+            log_diff = abs(math.log10(seed_views) - math.log10(c_views))
+            view_pts = max(0.0, round(30.0 * max(0.0, 1.0 - (log_diff / 1.5)), 1))
+            if view_pts >= 18.0:
+                reasons.append(f"similar ~{c_views:,} views")
+        else:
+            view_pts = 12.0
+
+        # 3. Platform overlap (0-20)
+        overlap_plats = sorted(seed_socials & c_socials)
+        plat_pts = 0.0
+        if c_platform == seed_platform:
+            plat_pts += 12.0
+        if overlap_plats:
+            plat_pts += min(8.0, len(overlap_plats) * 4.0)
+            reasons.append("shared " + "/".join(p.title() for p in overlap_plats[:2]))
+
+        # 4. Topic / title overlap (0-20)
+        topic_pts = 0.0
+        if seed_tokens and c_tokens:
+            shared = seed_tokens & c_tokens
+            union = seed_tokens | c_tokens
+            if shared:
+                jaccard = len(shared) / max(1, len(union))
+                topic_pts = min(20.0, round(8.0 + jaccard * 24.0, 1))
+                reasons.append("topic overlap")
+
+        total_sim = max(10, min(99, int(round(tier_pts + view_pts + plat_pts + topic_pts))))
+        fallback_reason = f"{c_tier.title()} creator on {cand.get('platform') or 'YouTube'}"
+        reason_str = " · ".join(reasons[:3]) if reasons else fallback_reason
+
+        scored.append(
+            {
+                "creator_name": cname,
+                "platform": cand.get("platform") or "YouTube",
+                "creator_tier": c_tier,
+                "observed_views": c_views if isinstance(c_views, int) else None,
+                "quote_hkd": int(cand.get("quote_hkd") or 0),
+                "sample_title": str(cand.get("sample_title") or ""),
+                "sample_url": str(cand.get("sample_url") or ""),
+                "social_links": dict(cand.get("social_links") or {}),
+                "contact_emails": list(cand.get("contact_emails") or []),
+                "aqs_score": cand.get("aqs_score"),
+                "aqs_grade": cand.get("aqs_grade"),
+                "similarity_score": total_sim,
+                "similarity_reason": reason_str,
+            }
+        )
+
+    scored.sort(
+        key=lambda x: (x["similarity_score"], x["observed_views"] or 0),
+        reverse=True,
+    )
+    return scored[: max(1, min(limit, 10))]
+
+
 def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
     """Optional LLM polish when an API key is configured; never overrides numeric constraints."""
     api_key = settings.llm_api_key.strip()
@@ -1535,6 +1854,9 @@ def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
     prompt = (
         "Extract structured HK creator campaign brief fields from this text. "
         "Return ONLY valid JSON with optional keys: "
+        "keyword (a crisp 2-5 word YouTube search phrase under 45 chars representing "
+        "the core product or topic, e.g. '深水埗點心' or 'HK hydrating serum', "
+        "never a full sentence), "
         "sector (one of Dining, Skincare, Tech, Fashion, Fitness, Travel, Finance, "
         "Coffee & Beverages, Health, Home & Garden, Pets & Animals, Jobs & Education, Custom), "
         "target_audience (concise 2-5 word consumer label under 40 chars e.g. 'HK Dim Sum Lovers', "
@@ -1542,7 +1864,7 @@ def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
         "content_format (deliverable style ONLY like Short Reels or Unboxing Video, "
         "never platform names like YouTube/IG). "
         "Do NOT invent budgets or quotes.\n\n"
-        f"Brief: {brief_text}"
+        f"Brief: {brief_text[:2500]}"
     )
     try:
         if cfg["provider"] == "gemini":
@@ -1588,14 +1910,213 @@ def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
         return None
 
 
+_LABEL_LINE_RE = re.compile(
+    r"^\s*(?:[-*•>]\s*|\d+[.)]\s*)?(?:[*_`#]+\s*)*"
+    r"(?:product(?:\s+name)?|campaign(?:\s+name|\s+title)?|brand(?:\s+name)?|"
+    r"topic|keyword|sku|offer|item|"
+    r"產品(?:名稱)?|推廣(?:產品|主題|項目)?|品牌(?:名稱)?|主題|關鍵字|貨品|項目)"
+    r"\s*(?:[*_`]+\s*)*[:：]\s*(.+)$",
+    flags=re.IGNORECASE,
+)
+
+_QUOTED_PHRASE_RE = re.compile(
+    r"(?:「([^」]{2,48})」|『([^』]{2,48})』|《([^》]{2,48})》|“([^”]{2,48})”|\"([^\"]{2,48})\")"
+)
+
+_BOILERPLATE_TOKENS = {
+    "budget",
+    "spend",
+    "price",
+    "aov",
+    "kpi",
+    "kpis",
+    "roas",
+    "roi",
+    "ctr",
+    "cvr",
+    "cpm",
+    "cpc",
+    "cpa",
+    "objective",
+    "objectives",
+    "goal",
+    "goals",
+    "target",
+    "audience",
+    "deliverables",
+    "deliverable",
+    "timeline",
+    "schedule",
+    "phase",
+    "strategy",
+    "overview",
+    "summary",
+    "notes",
+    "requirements",
+    "constraints",
+    "preferences",
+    "platform",
+    "platforms",
+    "creator",
+    "creators",
+    "influencer",
+    "influencers",
+    "kol",
+    "kols",
+    "campaign",
+    "plan",
+    "brief",
+    "marketing",
+    "test",
+    "testing",
+    "hong",
+    "kong",
+    "hk",
+    "hkd",
+    "youtube",
+    "instagram",
+    "threads",
+    "twitter",
+    "media",
+    "micro",
+    "nano",
+    "mid",
+    "macro",
+    "month",
+    "months",
+    "days",
+    "week",
+    "weeks",
+    "year",
+    "want",
+    "need",
+    "looking",
+    "must",
+    "should",
+    "prefer",
+    "ideally",
+    "please",
+    "help",
+    "find",
+    "recommend",
+    "promote",
+    "launch",
+    "sell",
+    "selling",
+    "with",
+    "from",
+    "that",
+    "this",
+    "they",
+    "their",
+    "have",
+    "will",
+    "into",
+    "about",
+    "under",
+    "over",
+    "around",
+    "within",
+}
+
+
+def _strip_markdown(raw: str) -> str:
+    s = re.sub(r"```[\s\S]*?```", " ", raw)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"(?m)^\s*#{1,6}\s*", "", s)
+    s = re.sub(r"(?m)^\s*(?:[-*•>]+|\d+[.)])\s+", "", s)
+    s = re.sub(r"[*_`~]+", " ", s)
+    return s
+
+
+def _sanitize_search_keyword(raw: str, fallback: str) -> str:
+    """Produce a crisp 2-5 word YouTube search keyword (1 <= len <= 45), never punctuation-only."""
+    s = _strip_markdown(raw or "")
+    s = re.sub(
+        r"(?:hk\$|hkd|\$)\s*[0-9,]+(?:\.[0-9]+)?\s*(?:萬|万|w|千|k)?",
+        " ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff\s-]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -")
+
+    # Drop leading/trailing boilerplate ASCII words while preserving CJK product phrases
+    tokens = [t for t in s.split(" ") if t]
+    filtered: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in _BOILERPLATE_TOKENS:
+            continue
+        if re.fullmatch(r"\d+", tok):
+            continue
+        filtered.append(tok)
+
+    candidate_tokens = filtered if filtered else [t for t in tokens if not re.fullmatch(r"\d+", t)]
+    # Cap at 5 space-separated tokens
+    candidate = " ".join(candidate_tokens[:5]).strip(" -")
+
+    # Trim to <= 45 chars cleanly on word boundary if space-delimited
+    if len(candidate) > 45:
+        if " " in candidate:
+            parts: list[str] = []
+            for tok in candidate.split(" "):
+                joined = " ".join([*parts, tok])
+                if len(joined) > 45:
+                    break
+                parts.append(tok)
+            candidate = " ".join(parts).strip(" -") or candidate[:45].strip(" -")
+        else:
+            candidate = candidate[:45].strip(" -")
+
+    if len(candidate) < 2 or not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", candidate):
+        fb = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff\s-]", " ", fallback or "香港 KOL")
+        fb = re.sub(r"\s+", " ", fb).strip(" -")[:45].strip(" -")
+        return fb if len(fb) >= 2 else "香港 KOL"
+    return candidate
+
+
+def _extract_explicit_keyword(raw_brief: str) -> str | None:
+    """Extract crisp product/topic phrase from labeled lines or quoted spans."""
+    # 1. Explicit Product / Campaign / Brand / 產品 / 推廣 labels
+    for line in raw_brief.splitlines():
+        m = _LABEL_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        val = m.group(1).strip()
+        # Strip trailing parentheticals or second clauses after dash/pipe
+        val = re.split(r"\s*[|｜—–]\s*|\s+-\s+", val)[0].strip()
+        val = re.sub(r"\([^)]*\)|（[^）]*）", " ", val).strip()
+        cleaned = _sanitize_search_keyword(val, "")
+        if cleaned and cleaned != "香港 KOL" and len(cleaned) >= 2:
+            return cleaned
+
+    # 2. Quoted phrases e.g. 「深水埗點心」 or "Hydrating Serum"
+    for m in _QUOTED_PHRASE_RE.finditer(raw_brief):
+        phrase = next((g for g in m.groups() if g), "").strip()
+        if not phrase:
+            continue
+        cleaned = _sanitize_search_keyword(phrase, "")
+        if cleaned and cleaned != "香港 KOL" and len(cleaned) >= 2:
+            return cleaned
+
+    return None
+
+
 def parse_natural_language_brief(
     brief_text: str,
     *,
     language_hint: str | None = None,
     use_llm_polish: bool = True,
 ) -> dict[str, Any]:
-    """Parse Cantonese/English brief into mandatory constraints vs preferences."""
-    text = re.sub(r"\s+", " ", brief_text).strip()
+    """Parse Cantonese/English 1-sentence or multi-paragraph brief into validated inputs."""
+    raw_input = (brief_text or "")[:8000]
+    explicit_kw = _extract_explicit_keyword(raw_input)
+    cleaned_md = _strip_markdown(raw_input)
+    text = re.sub(r"\s+", " ", cleaned_md).strip()
+    if not text:
+        text = re.sub(r"\s+", " ", raw_input).strip()
     has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
     if language_hint in ("Cantonese", "English"):
         language = language_hint
@@ -1849,35 +2370,80 @@ def parse_natural_language_brief(
     if not audience_matched:
         defaults_applied.append("target_audience")
 
-    # 8. Extract clean search keyword by removing stripped constraint spans + filler tokens
-    chars = list(text)
-    for s_idx, e_idx in spans_to_strip:
-        for i in range(max(0, s_idx), min(len(chars), e_idx)):
-            chars[i] = " "
-    residual = "".join(chars)
-    filler_pats = [
-        r"(?:一定要|必須要|必須|最好有|最好係|最好|希望|想要|想搵|幫我搵|幫我找|"
-        r"我想推廣|推廣|宣傳|廣告)",
-        r"(?:香港|本地|本地市場|hong\s*kong|(?<![a-z0-9])hk(?![a-z0-9]))",
-        r"(?:同埋|以及|加上|還有|仲有|同|和|及|與)",
-        r"(?:must\s+(?:be|have|use)|ideally|prefer(?:ably)?|looking\s+for|"
-        r"want\s+to\s+promote|promote|campaign\s+for|in\s+hk|with|and|from|"
-        r"the|for|last|past|creators?|influencers?|kols?)",
-        r"(?:\b(?:in|on|at|to|of)\b|(?<![\u4e00-\u9fff])要(?![\u4e00-\u9fff]))",
-    ]
-    for fpat in filler_pats:
-        residual = re.sub(fpat, " ", residual, flags=re.IGNORECASE)
-    residual = re.sub(r"[,，、。．.!！?？:：;；/\\|()（）\[\]{}·•+&~]+", " ", residual)
-    keyword = re.sub(r"\s+", " ", residual).strip()
-    if len(keyword) < 2:
-        sub_list = bench.get("subcategories") or []
-        keyword = sub_list[0]["suggested_keyword"] if sub_list else text[:40].strip()
+    # 8. Extract clean 2-5 word search keyword (1 <= len <= 45)
+    sub_list = bench.get("subcategories") or []
+    fallback_kw = sub_list[0]["suggested_keyword"] if sub_list else bench["name"]
+
+    if explicit_kw:
+        keyword = _sanitize_search_keyword(explicit_kw, fallback_kw)
+    else:
+        chars = list(text)
+        for s_idx, e_idx in spans_to_strip:
+            for i in range(max(0, s_idx), min(len(chars), e_idx)):
+                chars[i] = " "
+        residual = "".join(chars)
+        filler_pats = [
+            r"(?:一定要|必須要|必須|最好有|最好係|最好|希望|想要|想搵|幫我搵|幫我找|"
+            r"我想推廣|推廣|宣傳|廣告|目標|受眾|交付|策略|時間表|備註|計劃|簡報)",
+            r"(?:香港|本地|本地市場|hong\s*kong|(?<![a-z0-9])hk(?![a-z0-9]))",
+            r"(?:同埋|以及|加上|還有|仲有|同|和|及|與)",
+            r"(?:must\s+(?:be|have|use)|ideally|prefer(?:ably)?|looking\s+for|"
+            r"want\s+to\s+promote|promote|campaign\s+for|in\s+hk|with|and|from|"
+            r"the|for|last|past|creators?|influencers?|kols?)",
+            r"(?:\b(?:in|on|at|to|of|a|an|is|are|be|we|our|my|this|that)\b|"
+            r"(?<![\u4e00-\u9fff])要(?![\u4e00-\u9fff]))",
+        ]
+        for fpat in filler_pats:
+            residual = re.sub(fpat, " ", residual, flags=re.IGNORECASE)
+
+        # Pick highest-signal clause from multi-sentence residuals
+        clauses = [
+            c.strip()
+            for c in re.split(r"[.!?\n;。！？；,，、:：/\\|()（）\[\]{}·•+&~]+", residual)
+            if c.strip()
+        ]
+        best_clause = ""
+        best_clause_score = -1
+        for clause in clauses:
+            cand = _sanitize_search_keyword(clause, "")
+            if not cand or cand == "香港 KOL":
+                continue
+            cjk_count = len(re.findall(r"[\u4e00-\u9fff]", cand))
+            word_count = len(cand.split())
+            c_score = cjk_count * 3 + min(word_count, 5) * 4 + min(len(cand), 24)
+            # Bonus if clause contains a sector cue
+            if _infer_sector_from_text(cand)[1]:
+                c_score += 20
+            if c_score > best_clause_score:
+                best_clause_score = c_score
+                best_clause = cand
+        keyword = _sanitize_search_keyword(best_clause or residual, fallback_kw)
+
+    # Hard-clamp ALL outputs so 100% of parsed briefs pass AnalyzeCampaignRequest with zero 422s
+    budget_hkd = max(3_000, min(10_000_000, int(budget_hkd)))
+    product_price_hkd = max(1, min(500_000, int(product_price_hkd)))
+    content_format = (content_format.strip() or str(bench["formats"][0]))[:64]
+    default_aud = (
+        "香港本地消費者 (18–45歲)"
+        if language == "Cantonese"
+        else "Hong Kong Local Consumers 18–45"
+    )
+    target_audience = (target_audience.strip() or default_aud)[:48]
+    if creator_tier not in ("any", "nano", "micro", "mid", "macro"):
+        creator_tier = "any"
+    if recency_window not in ("30d", "6m", "12m", "any"):
+        recency_window = "12m"
+    valid_plats = [p for p in platforms if p in PLATFORM_BY_ID]
+    platforms = valid_plats or ["YouTube", "Instagram", "HK Media"]
+    goal = (goal.strip() or "conversions")[:120]
+    if len(goal) < 2:
+        goal = "conversions"
 
     result: dict[str, Any] = {
-        "brief_text": text,
+        "brief_text": text[:2000],
         "language": language,
-        "keyword": keyword,
-        "sector": sector,
+        "keyword": keyword[:45].strip() or "香港 KOL",
+        "sector": sector[:64],
         "sector_label_zh": bench["label_zh"],
         "goal": goal,
         "mandatory_constraints": {
@@ -1902,11 +2468,19 @@ def parse_natural_language_brief(
         if llm_hint:
             result["parser_mode"] = "deterministic+llm"
             if (
+                not explicit_kw
+                and isinstance(llm_hint.get("keyword"), str)
+                and llm_hint["keyword"].strip()
+            ):
+                llm_kw = _sanitize_search_keyword(llm_hint["keyword"], result["keyword"])
+                if llm_kw and len(llm_kw) <= 45:
+                    result["keyword"] = llm_kw
+            if (
                 not sector_matched
                 and isinstance(llm_hint.get("sector"), str)
                 and llm_hint["sector"] in SECTOR_BENCHMARKS
             ):
-                result["sector"] = llm_hint["sector"]
+                result["sector"] = llm_hint["sector"][:64]
                 result["sector_label_zh"] = get_sector_benchmark(llm_hint["sector"])["label_zh"]
             if not audience_matched and isinstance(llm_hint.get("target_audience"), str):
                 cand_aud = re.sub(r"\s+", " ", llm_hint["target_audience"]).strip()
@@ -1929,7 +2503,7 @@ def parse_natural_language_brief(
                     )
                 )
                 if cand_aud and not bad_aud:
-                    result["preferences"]["target_audience"] = cand_aud
+                    result["preferences"]["target_audience"] = cand_aud[:48]
             if not format_matched and isinstance(llm_hint.get("content_format"), str):
                 cand_fmt = llm_hint["content_format"].strip()
                 fmt_tokens = {
@@ -1949,6 +2523,11 @@ def parse_natural_language_brief(
                 }
                 if cand_fmt and not plat_only:
                     result["preferences"]["content_format"] = cand_fmt[:64]
+
+    # Final invariant enforcement after optional LLM polish
+    result["keyword"] = _sanitize_search_keyword(result["keyword"], fallback_kw)[:45]
+    result["preferences"]["content_format"] = str(result["preferences"]["content_format"])[:64]
+    result["preferences"]["target_audience"] = str(result["preferences"]["target_audience"])[:48]
 
     return result
 
@@ -2069,6 +2648,12 @@ def build_decision_report(
                 dict(rec_profiles) if isinstance(rec_profiles, dict) else {}
             )
             social_status = str(rec.payload.get("social_enrichment_status") or "youtube_only")
+            raw_emails = rec.payload.get("contact_emails")
+            contact_emails: list[str] = (
+                [str(e).strip() for e in raw_emails if isinstance(e, str) and "@" in e]
+                if isinstance(raw_emails, list)
+                else []
+            )
 
             merged_videos: list[dict[str, Any]] = []
             seen_vurls: set[str] = set()
@@ -2086,6 +2671,7 @@ def build_decision_report(
                 "social_links": social_links,
                 "social_profiles": social_profiles,
                 "social_enrichment_status": social_status,
+                "contact_emails": list(dict.fromkeys(contact_emails)),
                 "creator_tier": _classify_creator_tier(best_views),
                 "sample_title": video_item["title"],
                 "sample_url": rec.url,
@@ -2149,6 +2735,12 @@ def build_decision_report(
                 for pk, pv in rec_profiles.items():
                     if pk not in entry["social_profiles"]:
                         entry["social_profiles"][pk] = pv
+            raw_emails = rec.payload.get("contact_emails")
+            if isinstance(raw_emails, list):
+                existing_emails = entry.setdefault("contact_emails", [])
+                for em in raw_emails:
+                    if isinstance(em, str) and "@" in em and em.strip() not in existing_emails:
+                        existing_emails.append(em.strip())
             if rec.payload.get("social_enrichment_status") in (
                 "public_metadata",
                 "channel_linked",
@@ -2277,6 +2869,17 @@ def build_decision_report(
         entry["platform_match"] = plat_match
         entry["estimated_net_profit_hkd"] = round(est_net, 2)
         entry["estimated_roas"] = est_roas
+        aqs = compute_creator_aqs(
+            video_history=entry.get("all_videos"),
+            observed_views=entry.get("observed_views"),
+            social_links=entry.get("social_links"),
+            contact_emails=entry.get("contact_emails"),
+            brand_safe=entry.get("brand_safety") != "review_recommended",
+        )
+        entry["aqs_score"] = aqs["aqs_score"]
+        entry["aqs_grade"] = aqs["aqs_grade"]
+        entry["aqs_factors"] = aqs["aqs_factors"]
+        entry["view_volatility"] = aqs["view_volatility"]
 
     kol_candidates = sorted(
         creator_map.values(),

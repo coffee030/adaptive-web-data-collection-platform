@@ -15,6 +15,7 @@ import {
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowRight,
   BookmarkCheck,
   Check,
   CheckCircle2,
@@ -28,18 +29,25 @@ import {
   FolderKanban,
   GitCompare,
   Info,
+  Kanban,
   Layers,
+  Link2,
   Loader2,
+  Mail,
   MessageSquareText,
   Plus,
+  Presentation,
+  Printer,
   RefreshCw,
   Search,
   Sliders,
   SlidersHorizontal,
   Sparkles,
+  Tag,
   Trash2,
   TrendingUp,
   Upload,
+  Users,
   Wand2,
   X,
 } from "lucide-react";
@@ -61,9 +69,12 @@ import {
   CsvImportApiError,
   harbourlineV6Api,
   SAMPLE_TRACK_B_CSV,
+  type CreatorPipelineItem,
   type DecisionReportV6,
   type KolRecommendationV6,
+  type LookalikeCreator,
   type OutreachLanguage,
+  type PipelineStage,
   type SimulatedPlanResponseV6,
   type TrackBCsvImportError,
 } from "../lib/harbourlineV6Api";
@@ -139,7 +150,47 @@ const CARD_SOCIAL_BADGE: Record<string, string> = {
   x: "border-sky-200 bg-sky-50/70 text-sky-700 hover:bg-sky-100",
 };
 
-type NavSection = "discover" | "budget" | "plans";
+type NavSection = "discover" | "pipeline" | "budget" | "plans" | "deck";
+
+const PIPELINE_STAGES: { id: PipelineStage; en: string; zh: string; accent: string }[] = [
+  { id: "shortlisted", en: "Shortlisted", zh: "已入圍", accent: "bg-slate-100 text-slate-700" },
+  { id: "contacted", en: "Contacted", zh: "已聯絡", accent: "bg-blue-50 text-blue-700" },
+  { id: "negotiating", en: "Negotiating", zh: "議價中", accent: "bg-amber-50 text-amber-700" },
+  { id: "booked", en: "Booked", zh: "已落實", accent: "bg-indigo-50 text-indigo-700" },
+  { id: "live", en: "Live", zh: "已上線", accent: "bg-emerald-50 text-emerald-700" },
+];
+
+function MiniVideoSparkline({
+  videos,
+}: {
+  videos?: { views: number | null; title?: string }[];
+}) {
+  const vals = (videos ?? [])
+    .map((v) => v.views)
+    .filter((n): n is number => typeof n === "number" && n > 0)
+    .slice(0, 8);
+  if (vals.length === 0) {
+    return <span className="font-mono text-[10px] text-[#8E8E93]">—</span>;
+  }
+  const max = Math.max(...vals, 1);
+  return (
+    <div
+      className="inline-flex h-5 items-end gap-[2px]"
+      title={`Recent ${vals.length} video views: ${vals.map((v) => v.toLocaleString()).join(", ")}`}
+    >
+      {vals.map((v, idx) => {
+        const pct = Math.max(18, Math.round((v / max) * 100));
+        return (
+          <span
+            key={idx}
+            style={{ height: `${pct}%` }}
+            className="w-1.5 rounded-t-[2px] bg-[#141413]/75 transition-all"
+          />
+        );
+      })}
+    </div>
+  );
+}
 
 function formatNumber(n: number | null | undefined): string {
   if (n === null || n === undefined) return "—";
@@ -254,6 +305,17 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [actualRevenue, setActualRevenue] = useState("");
   const [actualNotes, setActualNotes] = useState("");
 
+  // v7 CRM Pipeline & Lookalike Creator Finder state
+  const [pipelineItems, setPipelineItems] = useState<CreatorPipelineItem[]>([]);
+  const [pipelineSavingId, setPipelineSavingId] = useState<string | null>(null);
+  const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
+  const [editAgreedHkd, setEditAgreedHkd] = useState("");
+  const [editPipelineNotes, setEditPipelineNotes] = useState("");
+  const [lookalikeOpen, setLookalikeOpen] = useState(false);
+  const [lookalikeSeed, setLookalikeSeed] = useState<string>("");
+  const [lookalikeLoading, setLookalikeLoading] = useState(false);
+  const [lookalikeResults, setLookalikeResults] = useState<LookalikeCreator[]>([]);
+
   useEffect(() => {
     return () => {
       if (adjusterTimerRef.current !== null) {
@@ -282,15 +344,17 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [cat, plans, evidence] = await Promise.all([
+      const [cat, plans, evidence, pipeline] = await Promise.all([
         api.getHarbourlineCatalog(),
         api.listCampaignPlans(),
         api.listCommercialEvidence(),
+        harbourlineV6Api.listPipeline().catch(() => [] as CreatorPipelineItem[]),
       ]);
       setCategories(cat.categories);
       setPlatformsCatalog(cat.platforms);
       setSavedPlans(plans);
       setTrackBEvidence(evidence);
+      setPipelineItems(pipeline);
     } catch (err) {
       onError(err instanceof ApiError ? err.message : pick("Failed to load catalog", "無法載入平台資料"));
     }
@@ -1046,6 +1110,113 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     }
   };
 
+  const pipelineByCreatorKey = useMemo(() => {
+    const map = new Map<string, CreatorPipelineItem>();
+    for (const item of pipelineItems) {
+      map.set(item.creator_name.trim().toLowerCase(), item);
+    }
+    return map;
+  }, [pipelineItems]);
+
+  const handleAddCreatorToPipeline = async (kol: {
+    creator_name: string;
+    platform: string;
+    quote_hkd?: number | null;
+    contact_emails?: string[];
+    recommended_format?: string;
+  }) => {
+    try {
+      const created = await harbourlineV6Api.addToPipeline({
+        creator_name: kol.creator_name,
+        platform: kol.platform || "YouTube",
+        stage: "shortlisted",
+        quoted_hkd: kol.quote_hkd ?? null,
+        contact_email: kol.contact_emails?.[0] ?? null,
+        deliverables: kol.recommended_format ? [kol.recommended_format] : [],
+      });
+      setPipelineItems((prev) => [
+        created,
+        ...prev.filter((p) => p.id !== created.id),
+      ]);
+      toast.success(
+        pick(
+          `Added ${kol.creator_name} to CRM Pipeline (${created.promo_code})`,
+          `已將 ${kol.creator_name} 加入 CRM 合作管線（優惠碼 ${created.promo_code}）`
+        )
+      );
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Failed to add to pipeline", "加入管線失敗"));
+    }
+  };
+
+  const handleAdvancePipelineStage = async (item: CreatorPipelineItem, nextStage: PipelineStage) => {
+    setPipelineSavingId(item.id);
+    try {
+      const updated = await harbourlineV6Api.updatePipelineItem(item.id, { stage: nextStage });
+      setPipelineItems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      toast.success(
+        pick(`Moved ${item.creator_name} to ${nextStage}`, `已將 ${item.creator_name} 移至 ${nextStage}`)
+      );
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Stage update failed", "更新階段失敗"));
+    } finally {
+      setPipelineSavingId(null);
+    }
+  };
+
+  const handleSavePipelineEdit = async (itemId: string) => {
+    setPipelineSavingId(itemId);
+    try {
+      const agreedVal = editAgreedHkd.trim() ? Number(editAgreedHkd) : undefined;
+      const updated = await harbourlineV6Api.updatePipelineItem(itemId, {
+        agreed_hkd: agreedVal !== undefined && Number.isFinite(agreedVal) && agreedVal >= 0 ? Math.round(agreedVal) : undefined,
+        notes: editPipelineNotes.trim() || undefined,
+      });
+      setPipelineItems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setEditingPipelineId(null);
+      toast.success(pick("CRM card updated", "已更新 CRM 跟進資料"));
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Update failed", "更新失敗"));
+    } finally {
+      setPipelineSavingId(null);
+    }
+  };
+
+  const handleDeletePipelineItem = async (itemId: string) => {
+    try {
+      await harbourlineV6Api.deletePipelineItem(itemId);
+      setPipelineItems((prev) => prev.filter((p) => p.id !== itemId));
+      toast.info(pick("Removed from CRM pipeline", "已從 CRM 管線移除"));
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Delete failed", "刪除失敗"));
+    }
+  };
+
+  const handleOpenLookalike = async (kol: KolRecommendationV6) => {
+    setLookalikeSeed(kol.creator_name);
+    setLookalikeResults([]);
+    setLookalikeOpen(true);
+    setLookalikeLoading(true);
+    try {
+      const res = await harbourlineV6Api.findLookalikes({
+        creator_name: kol.creator_name,
+        run_id: runId,
+        platform: kol.platform,
+        creator_tier: kol.creator_tier,
+        observed_views: kol.observed_views,
+        sample_title: kol.sample_title,
+        topics: kol.ai_insight?.topics ?? [],
+        social_links: kol.social_links ?? {},
+        limit: 5,
+      });
+      setLookalikeResults(res.lookalikes);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Lookalike search failed", "相似創作者搜尋失敗"));
+    } finally {
+      setLookalikeLoading(false);
+    }
+  };
+
   const activeSim = simulation;
   const activeBase = activeSim ? activeSim.scenarios.base : report?.scenarios.base ?? null;
   const paybackCurveData = activeSim ? activeSim.payback_curve : report?.payback_curve ?? [];
@@ -1213,13 +1384,20 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     <div className="space-y-7 pb-12">
       {/* Floating Translucent Top Pill Navigation (Zero SaaS Sidebar) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-white/85 p-1 shadow-xs backdrop-blur-xl">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-full border border-black/10 bg-white/85 p-1 shadow-xs backdrop-blur-xl">
           {[
             { id: "discover" as const, en: "Discover", zh: "探索創作者", icon: Compass },
             {
+              id: "pipeline" as const,
+              en: "CRM Pipeline",
+              zh: "合作管線",
+              icon: Kanban,
+              badge: pipelineItems.length > 0 ? String(pipelineItems.length) : undefined,
+            },
+            {
               id: "budget" as const,
-              en: "Shortlist & ROI",
-              zh: "預算與回本報告",
+              en: "ROI & Budget Lab",
+              zh: "預算與回本試算",
               icon: TrendingUp,
               badge: pickedNames.length > 0 ? String(pickedNames.length) : undefined,
             },
@@ -1229,6 +1407,12 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
               zh: "已存企劃",
               icon: FolderKanban,
               badge: savedPlans.length > 0 ? String(savedPlans.length) : undefined,
+            },
+            {
+              id: "deck" as const,
+              en: "Executive Deck",
+              zh: "行政提案簡報",
+              icon: Presentation,
             },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -1317,10 +1501,13 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
               }
               isSelected={pickedNames.includes(activeKol.creator_name)}
               isInCompare={pkCompareNames.includes(activeKol.creator_name)}
+              isInPipeline={pipelineByCreatorKey.has(activeKol.creator_name.trim().toLowerCase())}
               compareFull={pkCompareNames.length >= 3}
               onBack={() => setActiveKol(null)}
               onToggleSelect={() => toggleKolSelection(activeKol.creator_name)}
               onToggleCompare={() => togglePkCompare(activeKol.creator_name)}
+              onAddToPipeline={() => void handleAddCreatorToPipeline(activeKol)}
+              onFindSimilar={() => void handleOpenLookalike(activeKol)}
               onUpgradeQuote={handleUpgradeQuoteForCreator}
               onInsightUpdated={handleCreatorInsightUpdated}
             />
@@ -1390,12 +1577,12 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                         </div>
                         <textarea
                           id="hl-nl-brief"
-                          rows={2}
+                          rows={3}
                           value={nlBriefText}
                           onChange={(e) => setNlBriefText(e.target.value)}
                           placeholder={pick(
-                            "e.g. Budget HK$20,000 selling $180 dim sum in HK, must be YouTube & IG, prefer micro creators from last 6 months",
-                            "例如：預算2萬賣$180深水埗點心，一定要香港YouTube同IG，最好近半年微網紅"
+                            "Paste a 1-sentence brief OR a full multi-paragraph AI campaign plan (up to 8,000 chars) — we extract a crisp search keyword, budget, price & platforms automatically.",
+                            "輸入一句簡報，或直接貼上完整多段 AI 推廣計劃（支援高達 8,000 字）——系統自動提取精準關鍵字、預算、定價及平台。"
                           )}
                           className="w-full rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-3 text-sm text-[#141413] placeholder:text-[#A1A1AA] focus:border-[#141413] focus:bg-white focus:outline-none"
                           required
@@ -2516,6 +2703,22 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                                         ? pick(`Aging${ageShort ? ` · ${ageShort}` : ""}`, `稍舊${ageShort ? ` · ${ageShort}` : ""}`)
                                         : pick(`Stale${ageShort ? ` · ${ageShort}` : ""}`, `過時${ageShort ? ` · ${ageShort}` : ""}`)}
                                   </span>
+                                  {kol.aqs_score != null && (
+                                    <span
+                                      title={(kol.aqs_factors ?? []).join(" · ")}
+                                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                                        kol.aqs_score >= 80
+                                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                          : kol.aqs_score >= 65
+                                            ? "border-blue-200 bg-blue-50 text-blue-700"
+                                            : kol.aqs_score >= 50
+                                              ? "border-amber-200 bg-amber-50 text-amber-700"
+                                              : "border-rose-200 bg-rose-50 text-rose-700"
+                                      }`}
+                                    >
+                                      AQS {kol.aqs_score} · {kol.aqs_grade ?? "—"}
+                                    </span>
+                                  )}
                                   {kol.ai_insight?.hk_relevance_score != null ? (
                                     <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
                                       {pick("AI Fit", "AI 契合")} {kol.ai_insight.hk_relevance_score}
@@ -2556,14 +2759,45 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                               </button>
                             </div>
 
-                            <a
-                              href={kol.sample_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="line-clamp-2 text-xs font-medium text-[#52525B] hover:text-[#141413]"
-                            >
-                              {kol.sample_title}
-                            </a>
+                            <div className="flex items-center justify-between gap-2">
+                              <a
+                                href={kol.sample_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="line-clamp-2 flex-1 text-xs font-medium text-[#52525B] hover:text-[#141413]"
+                              >
+                                {kol.sample_title}
+                              </a>
+                              <div className="shrink-0 flex flex-col items-end gap-0.5">
+                                <MiniVideoSparkline videos={kol.all_videos} />
+                                <span className="font-mono text-[9px] text-[#8E8E93]">
+                                  {kol.videos_found} {pick("vids", "片")}
+                                </span>
+                              </div>
+                            </div>
+
+                            {kol.contact_emails && kol.contact_emails.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <a
+                                  href={`mailto:${kol.contact_emails[0]}`}
+                                  className="inline-flex max-w-[210px] items-center gap-1 rounded-full border border-blue-200 bg-blue-50/70 px-2.5 py-0.5 font-mono text-[10px] text-blue-700 hover:bg-blue-100"
+                                >
+                                  <Mail className="h-2.5 w-2.5 shrink-0" />
+                                  <span className="truncate">{kol.contact_emails[0]}</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void copyTextToClipboard(kol.contact_emails![0]).then((ok) => {
+                                      if (ok) toast.success(pick("Copied business email", "已複製商務電郵"));
+                                    });
+                                  }}
+                                  className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] text-[#52525B] hover:text-[#141413] cursor-pointer"
+                                >
+                                  {pick("Copy", "複製")}
+                                </button>
+                              </div>
+                            )}
 
                             {/* Money-First Trio */}
                             <div className="grid grid-cols-3 gap-2 rounded-2xl bg-[#FAF9F5] p-3 text-xs">
@@ -2622,7 +2856,37 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenLookalike(kol)}
+                                title={pick("Find similar creators", "尋找相似創作者")}
+                                className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#141413] hover:bg-[#FAF9F5] cursor-pointer"
+                              >
+                                <Users className="h-3 w-3 text-indigo-600" />
+                                {pick("Similar", "相似")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleAddCreatorToPipeline(kol)}
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                                  pipelineByCreatorKey.has(kol.creator_name.trim().toLowerCase())
+                                    ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
+                                    : "border border-[#E7E5E0] bg-white text-[#141413] hover:bg-[#FAF9F5]"
+                                }`}
+                              >
+                                {pipelineByCreatorKey.has(kol.creator_name.trim().toLowerCase()) ? (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    {pick("In CRM", "已入管線")}
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus className="h-3 w-3" />
+                                    {pick("Pipeline", "跟進")}
+                                  </>
+                                )}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => void handleCopyCardOutreach(kol)}
@@ -2673,7 +2937,302 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         </div>
       )}
 
-      {/* VIEW 2: SHORTLIST & ROI REPORT */}
+      {/* VIEW 2: CRM PIPELINE (5-Column Interactive Kanban) */}
+      {nav === "pipeline" && (
+        <div className="space-y-6">
+          <div className="editorial-card flex flex-wrap items-center justify-between gap-4 p-6">
+            <div>
+              <h2 className="font-editorial text-3xl text-[#141413]">
+                {pick("Creator CRM Pipeline", "創作者合作跟進管線")}
+              </h2>
+              <p className="mt-1 text-xs text-[#6E6E73]">
+                {pick(
+                  "Track outreach stages, negotiated fees, auto-generated UTM links & promo codes — strictly scoped to your company workspace.",
+                  "一站式追蹤邀約進度、落實報價、自動生成 UTM 追蹤連結及專屬優惠碼，嚴格隔離貴公司數據。"
+                )}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
+                <div className="text-[10px] text-[#6E6E73]">{pick("In Pipeline", "跟進中")}</div>
+                <div className="font-mono text-base font-semibold text-[#141413]">
+                  {pipelineItems.length}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
+                <div className="text-[10px] text-[#6E6E73]">{pick("Booked / Live", "已落實 / 上線")}</div>
+                <div className="font-mono text-base font-semibold text-emerald-700">
+                  {pipelineItems.filter((p) => p.stage === "booked" || p.stage === "live").length}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
+                <div className="text-[10px] text-[#6E6E73]">{pick("Agreed Spend", "已落實預算")}</div>
+                <div className="font-mono text-base font-semibold text-[#141413]">
+                  {formatHkd(
+                    pipelineItems.reduce(
+                      (acc, p) => acc + (p.agreed_hkd ?? p.quoted_hkd ?? 0),
+                      0
+                    )
+                  )}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                onClick={() => setNav("discover")}
+                className="rounded-full bg-[#141413] text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {pick("Add Creators", "探索並加入")}
+              </Button>
+            </div>
+          </div>
+
+          {pipelineItems.length === 0 ? (
+            <div className="editorial-card p-10 text-center space-y-3">
+              <p className="font-editorial text-2xl text-[#141413]">
+                {pick("Your CRM pipeline is empty", "合作管線暫未加入創作者")}
+              </p>
+              <p className="text-xs text-[#6E6E73]">
+                {pick(
+                  "Click '+ Pipeline' on any creator card in Discover to auto-generate their UTM link, promo code, and start tracking.",
+                  "於「探索創作者」卡片點擊「+ 跟進」，即可自動產生專屬 UTM 連結與優惠碼並開始追蹤。"
+                )}
+              </p>
+              <Button
+                size="sm"
+                onClick={() => setNav("discover")}
+                className="rounded-full bg-[#141413] text-white"
+              >
+                {pick("Go to Discover", "前往探索創作者")}
+              </Button>
+            </div>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
+              {PIPELINE_STAGES.map((col, colIdx) => {
+                const colItems = pipelineItems.filter((p) => p.stage === col.id);
+                const nextCol = PIPELINE_STAGES[colIdx + 1] ?? null;
+                const prevCol = PIPELINE_STAGES[colIdx - 1] ?? null;
+                return (
+                  <div
+                    key={col.id}
+                    className="flex flex-col rounded-3xl border border-[#E7E5E0] bg-[#FAF9F5]/80 p-3 space-y-3"
+                  >
+                    <div className="flex items-center justify-between px-1">
+                      <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${col.accent}`}>
+                        {pick(col.en, col.zh)}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#6E6E73]">{colItems.length}</span>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {colItems.length === 0 ? (
+                        <div className="rounded-2xl border border-dashed border-[#E7E5E0] px-3 py-6 text-center text-[11px] text-[#8E8E93]">
+                          {pick("No creators", "暫無項目")}
+                        </div>
+                      ) : (
+                        colItems.map((item) => {
+                          const isEditing = editingPipelineId === item.id;
+                          const isBusy = pipelineSavingId === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-2xl border border-[#E7E5E0] bg-white p-3.5 shadow-2xs space-y-2.5 text-xs"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="truncate font-semibold text-[#141413]">
+                                    {item.creator_name}
+                                  </div>
+                                  <div className="text-[10px] text-[#6E6E73]">
+                                    {item.platform}
+                                    {item.contact_email ? ` · ${item.contact_email}` : ""}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeletePipelineItem(item.id)}
+                                  className="rounded-full p-1 text-[#8E8E93] hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                                  title={pick("Remove", "移除")}
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#FAF9F5] p-2 font-mono text-[11px]">
+                                <div>
+                                  <div className="font-sans text-[9px] text-[#6E6E73]">
+                                    {pick("Quoted", "初步報價")}
+                                  </div>
+                                  <div className="font-semibold text-[#141413]">
+                                    {formatHkd(item.quoted_hkd)}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="font-sans text-[9px] text-[#6E6E73]">
+                                    {pick("Agreed", "落實價")}
+                                  </div>
+                                  <div className="font-semibold text-emerald-700">
+                                    {formatHkd(item.agreed_hkd)}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Auto-generated UTM & Promo Code quick copy */}
+                              <div className="flex flex-wrap items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void copyTextToClipboard(item.promo_code).then((ok) => {
+                                      if (ok) toast.success(pick(`Copied ${item.promo_code}`, `已複製優惠碼 ${item.promo_code}`));
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 font-mono text-[10px] font-medium text-[#141413] hover:bg-black/[0.06] cursor-pointer"
+                                  title={pick("Copy Promo Code", "複製優惠碼")}
+                                >
+                                  <Tag className="h-2.5 w-2.5 text-indigo-600" />
+                                  {item.promo_code}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void copyTextToClipboard(item.tracking_url).then((ok) => {
+                                      if (ok) toast.success(pick("Copied UTM Tracking Link", "已複製 UTM 追蹤連結"));
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
+                                  title={item.tracking_url}
+                                >
+                                  <Link2 className="h-2.5 w-2.5" />
+                                  UTM
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const draft = buildOutreachDraft(
+                                      {
+                                        creatorName: item.creator_name,
+                                        platform: item.platform,
+                                        recentVideoTitle: item.deliverables[0] || "your recent video",
+                                        recommendedFormat: item.deliverables[0] || "Dedicated Integration",
+                                        creatorQuoteHkd: item.agreed_hkd ?? item.quoted_hkd ?? 8000,
+                                        brandName: user.company_name,
+                                        productKeyword: report?.query.keyword || keyword,
+                                        productPriceHkd: report?.query.product_price_hkd ?? Number(productPriceHkd) ?? null,
+                                        campaignGoal: report?.query.goal || goal,
+                                        campaignBudgetHkd: report?.query.budget_hkd ?? (Number(budgetHkd) || 20000),
+                                      },
+                                      cardOutreachLang,
+                                      "dm"
+                                    );
+                                    const bodyWithPromo = `${draft.body}\n\nPromo Code: ${item.promo_code}\nTracking Link: ${item.tracking_url}`;
+                                    void copyTextToClipboard(bodyWithPromo).then((ok) => {
+                                      if (ok) toast.success(pick("Copied Outreach DM + UTM", "已複製邀約 DM 及 UTM"));
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
+                                >
+                                  <Copy className="h-2.5 w-2.5" />
+                                  DM
+                                </button>
+                              </div>
+
+                              {item.notes && !isEditing && (
+                                <p className="line-clamp-2 text-[11px] text-[#6E6E73]">{item.notes}</p>
+                              )}
+
+                              {isEditing ? (
+                                <div className="space-y-1.5 rounded-xl border border-[#E7E5E0] bg-[#FAF9F5] p-2">
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    value={editAgreedHkd}
+                                    onChange={(e) => setEditAgreedHkd(e.target.value)}
+                                    placeholder={pick("Agreed HK$", "落實價 HK$")}
+                                    className="h-7 rounded-lg bg-white font-mono text-[11px]"
+                                  />
+                                  <Input
+                                    value={editPipelineNotes}
+                                    onChange={(e) => setEditPipelineNotes(e.target.value)}
+                                    placeholder={pick("Notes…", "備註…")}
+                                    className="h-7 rounded-lg bg-white text-[11px]"
+                                  />
+                                  <div className="flex justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingPipelineId(null)}
+                                      className="rounded-full px-2 py-0.5 text-[10px] text-[#6E6E73] hover:text-[#141413] cursor-pointer"
+                                    >
+                                      {pick("Cancel", "取消")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void handleSavePipelineEdit(item.id)}
+                                      className="rounded-full bg-[#141413] px-2.5 py-0.5 text-[10px] font-medium text-white cursor-pointer"
+                                    >
+                                      {pick("Save", "儲存")}
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-between gap-1 border-t border-[#E7E5E0] pt-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingPipelineId(item.id);
+                                      setEditAgreedHkd(
+                                        item.agreed_hkd != null
+                                          ? String(item.agreed_hkd)
+                                          : item.quoted_hkd != null
+                                            ? String(item.quoted_hkd)
+                                            : ""
+                                      );
+                                      setEditPipelineNotes(item.notes ?? "");
+                                    }}
+                                    className="text-[10px] font-medium text-[#6E6E73] underline hover:text-[#141413] cursor-pointer"
+                                  >
+                                    {pick("Edit Fee/Notes", "編輯價錢/備註")}
+                                  </button>
+                                  <div className="flex items-center gap-1">
+                                    {prevCol && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => void handleAdvancePipelineStage(item, prevCol.id)}
+                                        className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] text-[#52525B] hover:text-[#141413] cursor-pointer"
+                                        title={pick(`Back to ${prevCol.en}`, `退回 ${prevCol.zh}`)}
+                                      >
+                                        ←
+                                      </button>
+                                    )}
+                                    {nextCol && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => void handleAdvancePipelineStage(item, nextCol.id)}
+                                        className="inline-flex items-center gap-0.5 rounded-full bg-[#141413] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#272725] cursor-pointer"
+                                      >
+                                        {pick(nextCol.en, nextCol.zh)}
+                                        <ArrowRight className="h-2.5 w-2.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* VIEW 3: ROI & BUDGET LAB (Split-Screen Layout) */}
       {nav === "budget" && (
         <div className="space-y-6">
           {!report ? (
@@ -2790,39 +3349,23 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                 </div>
               )}
 
-              {/* Interactive Unit-Economics Sensitivity Lab + Save Plan */}
-              <div className="grid gap-4 lg:grid-cols-12">
-                <div className="editorial-card p-5 lg:col-span-8 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
-                        <Sliders className="h-4 w-4 text-blue-600" />
-                        {pick("Unit-Economics Sensitivity Lab", "單位經濟敏感度實驗室")}
-                      </h3>
-                      <p className="text-[11px] text-[#6E6E73]">
-                        {pick(
-                          "Drag sliders to stress-test AOV, repeat orders (LTV), margin, CTR & CVR live.",
-                          "即時拖動滑桿測試客單價、複購 LTV、毛利率、點擊率及轉化率對回本期與利潤影響。"
-                        )}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="rounded-full bg-blue-50 px-2.5 py-1 font-mono font-semibold text-blue-700">
-                        ROAS {activeBase?.roas != null ? `${activeBase.roas}×` : "—"}
-                      </span>
-                      <span
-                        className={`rounded-full px-2.5 py-1 font-mono font-semibold ${
-                          (activeBase?.net_profit_hkd ?? 0) >= 0
-                            ? "bg-emerald-50 text-emerald-700"
-                            : "bg-rose-50 text-rose-700"
-                        }`}
-                      >
-                        {formatSignedHkd(activeBase?.net_profit_hkd)}
-                      </span>
-                      <span className="rounded-full bg-[#FAF9F5] border border-[#E7E5E0] px-2.5 py-1 font-mono text-[#141413]">
-                        {pick("Break-even", "回本")}: {activeBase?.break_even_orders ?? "—"}{" "}
-                        {pick("orders", "單")}
-                      </span>
+              {/* Split-Screen ROI & Budget Lab: Left = 5 Sliders + Track B CSV Importer + Save Plan; Right = Sticky DP KPIs + 30-Day Payback Chart */}
+              <div className="grid gap-5 lg:grid-cols-12 items-start">
+                <div className="space-y-5 lg:col-span-5">
+                  <div className="editorial-card p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
+                          <Sliders className="h-4 w-4 text-blue-600" />
+                          {pick("Unit-Economics Sensitivity Lab", "單位經濟敏感度實驗室")}
+                        </h3>
+                        <p className="text-[11px] text-[#6E6E73]">
+                          {pick(
+                            "Drag sliders to stress-test AOV, repeat orders (LTV), margin, CTR & CVR live.",
+                            "即時拖動滑桿測試客單價、複購 LTV、毛利率、點擊率及轉化率。"
+                          )}
+                        </p>
+                      </div>
                       <button
                         type="button"
                         onClick={handleResetSensitivity}
@@ -2831,9 +3374,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                         {pick("Reset", "重設")}
                       </button>
                     </div>
-                  </div>
 
-                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
                     {/* Slider 1: Product Price / AOV */}
                     <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
                       <div className="flex items-center justify-between text-xs">
@@ -3008,7 +3550,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   </div>
                 </div>
 
-                <div className="editorial-card p-5 lg:col-span-4 flex flex-col justify-between gap-4">
+                <div className="editorial-card p-5 flex flex-col justify-between gap-4">
                   <div className="space-y-3">
                     <div>
                       <label htmlFor="hl-plan-name" className="text-xs font-semibold text-[#141413]">
@@ -3037,7 +3579,6 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                     {savingPlan ? pick("Saving…", "儲存中…") : pick("Save Plan", "儲存企劃")}
                   </Button>
                 </div>
-              </div>
 
               {/* Track B Bulk Quote CSV Import Panel */}
               {showCsvImporter && (
@@ -3195,71 +3736,116 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   )}
                 </div>
               )}
-
-              {/* 30-Day Payback Curve + Scenario Matrix */}
-              <div className="grid gap-5 lg:grid-cols-12">
-                <div className="editorial-card p-5 lg:col-span-7">
-                  <h3 className="mb-3 text-sm font-semibold text-[#141413]">
-                    {pick("30-Day Cumulative Payback Curve", "30 日累計毛利回本曲線")}
-                  </h3>
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={paybackCurveData}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E0" />
-                        <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#6E6E73" }} />
-                        <YAxis tick={{ fontSize: 11, fill: "#6E6E73" }} />
-                        <Tooltip />
-                        <ReferenceLine y={0} stroke="#141413" strokeDasharray="4 4" />
-                        <Area
-                          type="monotone"
-                          dataKey="net_position_hkd"
-                          stroke="#141413"
-                          fill="#E7E5E0"
-                          name={pick("Net Position (HK$)", "淨回本水位 (HK$)")}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
                 </div>
 
-                <div className="editorial-card p-5 lg:col-span-5 space-y-3">
-                  <h3 className="text-sm font-semibold text-[#141413]">
-                    {pick("Scenario Sensitivity", "三種情景投資回報預估")}
-                  </h3>
-                  {(["conservative", "base", "optimistic"] as const).map((tier) => {
-                    const sc = activeSim?.scenarios[tier] ?? report.scenarios[tier];
-                    return (
-                      <div
-                        key={tier}
-                        className="flex items-center justify-between rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 text-xs"
-                      >
-                        <div>
-                          <div className="font-semibold text-[#141413]">
-                            {tier === "conservative"
-                              ? pick("Conservative Floor", "保守底線")
-                              : tier === "base"
-                                ? pick("Base Forecast", "基準預測")
-                                : pick("Optimistic Upside", "樂觀潛力")}
-                          </div>
-                          <div className="text-[11px] text-[#6E6E73]">
-                            {sc.expected_conversions.toFixed(1)} {pick("orders", "訂單")} · {sc.roas ?? "—"}× ROAS
-                          </div>
-                        </div>
-                        <div className="text-right font-mono">
-                          <div className="font-semibold text-[#141413]">
-                            {formatHkd(sc.attributed_revenue_hkd)}
-                          </div>
-                          <div
-                            className={`text-[11px] ${
-                              (sc.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600"
-                            }`}
-                          >
-                            {formatSignedHkd(sc.net_profit_hkd)}
-                          </div>
-                        </div>
+                {/* Right Sticky Pane: DP Optimizer KPIs + 30-Day Payback Area Chart + Scenario Sensitivity */}
+                <div className="space-y-5 lg:col-span-7 lg:sticky lg:top-6">
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="editorial-card p-4">
+                      <div className="text-[11px] text-[#6E6E73]">{pick("Allocated Spend", "預計總投放")}</div>
+                      <div className="mt-1 font-mono text-lg font-semibold text-[#141413]">
+                        {formatHkd(totalSpend)}
                       </div>
-                    );
-                  })}
+                      <div className="text-[10px] text-[#6E6E73]">
+                        {utilPct.toFixed(0)}% {pick("of cap", "預算佔比")}
+                      </div>
+                    </div>
+                    <div className="editorial-card p-4">
+                      <div className="text-[11px] text-[#6E6E73]">{pick("Projected ROAS", "預計 ROAS")}</div>
+                      <div className="mt-1 font-mono text-lg font-semibold text-blue-700">
+                        {activeBase?.roas != null ? `${activeBase.roas}×` : "—"}
+                      </div>
+                      <div className="text-[10px] text-[#6E6E73]">
+                        {formatHkd(activeBase?.attributed_revenue_hkd)}
+                      </div>
+                    </div>
+                    <div className="editorial-card p-4">
+                      <div className="text-[11px] text-[#6E6E73]">{pick("Net Profit", "預計淨利潤")}</div>
+                      <div
+                        className={`mt-1 font-mono text-lg font-semibold ${
+                          (activeBase?.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600"
+                        }`}
+                      >
+                        {formatSignedHkd(activeBase?.net_profit_hkd)}
+                      </div>
+                      <div className="text-[10px] text-[#6E6E73]">
+                        {activeBase?.payback_days != null
+                          ? pick(`~${activeBase.payback_days}d payback`, `約 ${activeBase.payback_days} 日回本`)
+                          : pick("> 30d payback", "> 30 日回本")}
+                      </div>
+                    </div>
+                    <div className="editorial-card p-4">
+                      <div className="text-[11px] text-[#6E6E73]">{pick("Orders / Break-Even", "訂單 / 回本單數")}</div>
+                      <div className="mt-1 font-mono text-lg font-semibold text-[#141413]">
+                        {(activeBase?.expected_conversions ?? 0).toFixed(1)}
+                      </div>
+                      <div className="text-[10px] text-[#6E6E73]">
+                        {pick("Need", "需")} {activeBase?.break_even_orders ?? "—"} {pick("orders", "單")}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="editorial-card p-5">
+                    <h3 className="mb-3 text-sm font-semibold text-[#141413]">
+                      {pick("30-Day Cumulative Payback Curve", "30 日累計毛利回本曲線")}
+                    </h3>
+                    <div className="h-64 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={paybackCurveData}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E0" />
+                          <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#6E6E73" }} />
+                          <YAxis tick={{ fontSize: 11, fill: "#6E6E73" }} />
+                          <Tooltip />
+                          <ReferenceLine y={0} stroke="#141413" strokeDasharray="4 4" />
+                          <Area
+                            type="monotone"
+                            dataKey="net_position_hkd"
+                            stroke="#141413"
+                            fill="#E7E5E0"
+                            name={pick("Net Position (HK$)", "淨回本水位 (HK$)")}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  <div className="editorial-card p-5 space-y-3">
+                    <h3 className="text-sm font-semibold text-[#141413]">
+                      {pick("Scenario Sensitivity", "三種情景投資回報預估")}
+                    </h3>
+                    <div className="grid gap-2.5 sm:grid-cols-3">
+                      {(["conservative", "base", "optimistic"] as const).map((tier) => {
+                        const sc = activeSim?.scenarios[tier] ?? report.scenarios[tier];
+                        return (
+                          <div
+                            key={tier}
+                            className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 text-xs space-y-1"
+                          >
+                            <div className="font-semibold text-[#141413]">
+                              {tier === "conservative"
+                                ? pick("Conservative", "保守底線")
+                                : tier === "base"
+                                  ? pick("Base Forecast", "基準預測")
+                                  : pick("Optimistic", "樂觀潛力")}
+                            </div>
+                            <div className="font-mono text-sm font-bold text-[#141413]">
+                              {formatHkd(sc.attributed_revenue_hkd)}
+                            </div>
+                            <div
+                              className={`font-mono text-[11px] font-semibold ${
+                                (sc.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600"
+                              }`}
+                            >
+                              {formatSignedHkd(sc.net_profit_hkd)}
+                            </div>
+                            <div className="text-[10px] text-[#6E6E73]">
+                              {sc.expected_conversions.toFixed(1)} {pick("orders", "單")} · {sc.roas ?? "—"}×
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -3541,9 +4127,23 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                         </div>
                       </div>
                       <div className="rounded-2xl bg-[#FAF9F5] p-3">
-                        <div className="text-[#6E6E73]">{pick("Actual Clicks / Conv.", "實際點擊 / 轉化")}</div>
+                        <div className="text-[#6E6E73]">{pick("Variance (ROAS / Orders / CPA)", "預測 vs 實際差異")}</div>
                         <div className="mt-0.5 font-mono font-semibold text-[#141413]">
-                          {formatNumber(plan.actual_clicks)} / {formatNumber(plan.actual_conversions)}
+                          {(() => {
+                            const predRoas = plan.predicted_summary.expected_roas;
+                            const actRoas = plan.actual_roas;
+                            const roasDelta =
+                              predRoas != null && actRoas != null
+                                ? `${actRoas - predRoas >= 0 ? "+" : ""}${(actRoas - predRoas).toFixed(2)}×`
+                                : "—";
+                            const actCpa =
+                              plan.actual_spend_hkd != null &&
+                              plan.actual_conversions != null &&
+                              plan.actual_conversions > 0
+                                ? `HK$${Math.round(plan.actual_spend_hkd / plan.actual_conversions)}`
+                                : "—";
+                            return `${roasDelta} · CPA ${actCpa}`;
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -3630,6 +4230,291 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* VIEW 5: EXECUTIVE DECK (Magazine-Grade Client Proposal) */}
+      {nav === "deck" && (
+        <div className="space-y-6">
+          {!report ? (
+            <div className="editorial-card p-10 text-center space-y-3">
+              <p className="font-editorial text-3xl text-[#141413]">
+                {pick("Generate a campaign discovery first", "請先於「探索創作者」執行搜尋")}
+              </p>
+              <Button onClick={() => setNav("discover")} className="rounded-full bg-[#141413] text-white">
+                {pick("Go to Discover", "前往探索")}
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {/* Action Bar (hidden when printing) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+                <div>
+                  <h2 className="font-editorial text-3xl text-[#141413]">
+                    {pick("Executive Client Proposal Deck", "行政級客戶提案簡報")}
+                  </h2>
+                  <p className="text-xs text-[#6E6E73]">
+                    {pick(
+                      "Boardroom-ready editorial layout synced live with your sensitivity assumptions & shortlisted creators.",
+                      "雜誌級提案排版，即時同步敏感度假設與已選創作者名單，支援一鍵列印或存為 PDF。"
+                    )}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => window.print()}
+                    className="rounded-full bg-[#141413] text-white"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    {pick("Print / Save PDF", "列印 / 儲存 PDF")}
+                  </Button>
+                  {runId && (
+                    <a
+                      href={`/api/harbourline/analyze/${runId}/export?format=html${
+                        exportQuery ? `&${exportQuery}` : ""
+                      }`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E0] bg-white px-4 py-2 text-xs font-medium text-[#141413] hover:bg-[#FAF9F5]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {pick("Export Standalone HTML", "匯出獨立 HTML")}
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              {/* Magazine Editorial Cover + Thesis */}
+              <div className="editorial-card overflow-hidden bg-white">
+                <div className="border-b border-[#E7E5E0] bg-[#FAF9F5] p-8 sm:p-10">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono uppercase tracking-widest text-[#6E6E73]">
+                    <span>{user.company_name || "Harbourline Client"} · HK Creator Strategy</span>
+                    <span>{new Date().toLocaleDateString("en-HK", { year: "numeric", month: "long", day: "numeric" })}</span>
+                  </div>
+                  <h1 className="mt-4 font-editorial text-4xl sm:text-5xl tracking-tight text-[#141413]">
+                    {report.query.keyword}
+                  </h1>
+                  <p className="mt-3 max-w-2xl text-sm leading-relaxed text-[#52525B]">
+                    {pick(
+                      `Prepared for ${user.company_name || "Brand Team"} · Sector: ${report.query.sector} · Objective: ${report.query.goal} · Budget Cap: ${formatHkd(report.query.budget_hkd)}. Deterministic ROI modeling with strict Track A / Track B commercial separation.`,
+                      `專為 ${user.company_name || "品牌團隊"} 擬定 · 行業：${report.query.sector_label_zh ?? report.query.sector} · 目標：${report.query.goal} · 預算上限：${formatHkd(report.query.budget_hkd)}。採用純確定性財務模型與嚴格 Track A / Track B 商業核實隔離。`
+                    )}
+                  </p>
+                </div>
+
+                {/* Executive KPI Strip */}
+                <div className="grid grid-cols-2 divide-x divide-y divide-[#E7E5E0] border-b border-[#E7E5E0] sm:grid-cols-4 sm:divide-y-0">
+                  <div className="p-6">
+                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
+                      {pick("Planned Allocation", "建議總投放")}
+                    </div>
+                    <div className="mt-1 font-mono text-2xl font-bold text-[#141413]">
+                      {formatHkd(totalSpend)}
+                    </div>
+                    <div className="mt-1 text-xs text-[#6E6E73]">
+                      {pickedNames.length} {pick("selected creators", "位精選創作者")}
+                    </div>
+                  </div>
+                  <div className="p-6">
+                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
+                      {pick("Projected Reach", "預計總觀看")}
+                    </div>
+                    <div className="mt-1 font-mono text-2xl font-bold text-[#141413]">
+                      {formatNumber(activeSim?.estimated_impressions ?? report.executive_summary.expected_impressions)}
+                    </div>
+                    <div className="mt-1 text-xs text-[#6E6E73]">
+                      ~{(activeBase?.expected_conversions ?? 0).toFixed(1)} {pick("projected orders", "宗預計訂單")}
+                    </div>
+                  </div>
+                  <div className="p-6">
+                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
+                      {pick("Attributed Revenue", "預計歸因營業額")}
+                    </div>
+                    <div className="mt-1 font-mono text-2xl font-bold text-blue-700">
+                      {formatHkd(activeBase?.attributed_revenue_hkd)}
+                    </div>
+                    <div className="mt-1 text-xs font-medium text-blue-600">
+                      {activeBase?.roas != null ? `${activeBase.roas}× ROAS` : "— ROAS"}
+                    </div>
+                  </div>
+                  <div className="p-6">
+                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
+                      {pick("Net Profit & Payback", "淨利潤與回本期")}
+                    </div>
+                    <div
+                      className={`mt-1 font-mono text-2xl font-bold ${
+                        (activeBase?.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600"
+                      }`}
+                    >
+                      {formatSignedHkd(activeBase?.net_profit_hkd)}
+                    </div>
+                    <div className="mt-1 text-xs text-[#6E6E73]">
+                      {activeBase?.payback_days != null
+                        ? pick(`Break-even in ~${activeBase.payback_days} days`, `約 ${activeBase.payback_days} 日回本`)
+                        : pick("> 30 days", "超過 30 日")}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Shortlisted Creator Roster */}
+                <div className="p-8 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-editorial text-2xl text-[#141413]">
+                      {pick("Recommended Creator Roster", "建議合作創作者名單")}
+                    </h3>
+                    <span className="text-xs text-[#6E6E73]">
+                      AOV HK${Math.round(activeAssumptions.aov)} · LTV {activeAssumptions.ltvMultiplier.toFixed(1)}× ·{" "}
+                      {pick("Margin", "毛利")} {Math.round(activeAssumptions.margin * 100)}%
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto rounded-2xl border border-[#E7E5E0]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#FAF9F5] text-[#6E6E73]">
+                        <tr>
+                          <th className="px-4 py-3 font-medium">{pick("Creator", "創作者")}</th>
+                          <th className="px-4 py-3 font-medium">{pick("Deliverable", "建議內容")}</th>
+                          <th className="px-4 py-3 text-right font-medium">{pick("Quote", "報價")}</th>
+                          <th className="px-4 py-3 text-right font-medium">{pick("Est. Views", "預計觀看")}</th>
+                          <th className="px-4 py-3 text-right font-medium">{pick("Revenue", "預計營業額")}</th>
+                          <th className="px-4 py-3 text-right font-medium">{pick("Net Profit", "淨利潤")}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E7E5E0]">
+                        {(activeSim?.kol_breakdown ?? report.kol_breakdown ?? []).map((row) => (
+                          <tr key={row.creator_name}>
+                            <td className="px-4 py-3 font-semibold text-[#141413]">
+                              {row.creator_name}
+                              <div className="text-[10px] font-normal text-[#6E6E73]">
+                                {row.active_media.join(" · ")} ·{" "}
+                                {row.pricing_basis === "verified_track_b"
+                                  ? pick("Verified Firm Quote", "已核實正式報價")
+                                  : pick("Market Estimate", "市場估算")}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-[#52525B]">{row.recommended_format}</td>
+                            <td className="px-4 py-3 text-right font-mono">{formatHkd(row.quote_hkd)}</td>
+                            <td className="px-4 py-3 text-right font-mono">{formatNumber(row.expected_views)}</td>
+                            <td className="px-4 py-3 text-right font-mono text-blue-700">
+                              {formatHkd(row.expected_revenue_hkd)}
+                            </td>
+                            <td
+                              className={`px-4 py-3 text-right font-mono font-semibold ${
+                                row.net_profit_hkd >= 0 ? "text-emerald-600" : "text-rose-600"
+                              }`}
+                            >
+                              {formatSignedHkd(row.net_profit_hkd)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Lookalike Creators Modal */}
+      {lookalikeOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => setLookalikeOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[85vh] w-full max-w-2xl overflow-auto rounded-3xl border border-[#E7E5E0] bg-white p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="flex items-center gap-2 font-editorial text-2xl text-[#141413]">
+                  <Users className="h-5 w-5 text-indigo-600" />
+                  {pick(`Creators Similar to ${lookalikeSeed}`, `與「${lookalikeSeed}」相似的創作者`)}
+                </h3>
+                <p className="text-xs text-[#6E6E73]">
+                  {pick(
+                    "Ranked by tier proximity, view-band similarity, platform overlap & topic match.",
+                    "根據體量級數、觀看區間、跨平台重疊度及主題相關性精準排序。"
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLookalikeOpen(false)}
+                className="rounded-full p-1.5 text-[#6E6E73] hover:bg-black/5 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {lookalikeLoading ? (
+              <div className="flex items-center justify-center py-10 text-xs text-[#6E6E73] gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {pick("Finding lookalike creators…", "正在配對相似創作者…")}
+              </div>
+            ) : lookalikeResults.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[#E7E5E0] p-8 text-center text-xs text-[#6E6E73]">
+                {pick(
+                  "No other creators in the current pool yet — run another discovery to expand the pool.",
+                  "目前搜尋池暫無其他相似創作者，可執行更多關鍵字搜尋以擴充名單。"
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {lookalikeResults.map((peer) => {
+                  const inCrm = pipelineByCreatorKey.has(peer.creator_name.trim().toLowerCase());
+                  return (
+                    <div
+                      key={peer.creator_name}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[#141413]">{peer.creator_name}</span>
+                          <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700">
+                            {peer.similarity_score}% {pick("match", "相似")}
+                          </span>
+                          {peer.aqs_score != null && (
+                            <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700">
+                              AQS {peer.aqs_score}
+                            </span>
+                          )}
+                          <span className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] uppercase text-[#52525B]">
+                            {peer.creator_tier}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#52525B]">{peer.similarity_reason}</div>
+                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#6E6E73] font-mono">
+                          <span>
+                            {peer.observed_views != null ? `${formatNumber(peer.observed_views)} views` : "—"}
+                          </span>
+                          <span>· Est. {formatHkd(peer.quote_hkd)}</span>
+                          {peer.contact_emails[0] && (
+                            <a
+                              href={`mailto:${peer.contact_emails[0]}`}
+                              className="text-blue-700 hover:underline"
+                            >
+                              · {peer.contact_emails[0]}
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={inCrm ? "secondary" : "primary"}
+                        onClick={() => void handleAddCreatorToPipeline(peer)}
+                        className="rounded-full"
+                      >
+                        {inCrm ? pick("In CRM", "已入管線") : pick("+ Pipeline", "+ 加入管線")}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
