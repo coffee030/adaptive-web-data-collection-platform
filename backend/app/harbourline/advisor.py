@@ -1537,7 +1537,8 @@ def _polish_brief_with_llm(brief_text: str) -> dict[str, Any] | None:
         "Return ONLY valid JSON with optional keys: "
         "sector (one of Dining, Skincare, Tech, Fashion, Fitness, Travel, Finance, "
         "Coffee & Beverages, Health, Home & Garden, Pets & Animals, Jobs & Education, Custom), "
-        "target_audience (end consumer demographic ONLY, never creator tier or time window), "
+        "target_audience (concise 2-5 word consumer label under 40 chars e.g. 'HK Dim Sum Lovers', "
+        "never mention platforms like YouTube/IG, creator tiers, or time windows), "
         "content_format (deliverable style ONLY like Short Reels or Unboxing Video, "
         "never platform names like YouTube/IG). "
         "Do NOT invent budgets or quotes.\n\n"
@@ -1908,8 +1909,8 @@ def parse_natural_language_brief(
                 result["sector"] = llm_hint["sector"]
                 result["sector_label_zh"] = get_sector_benchmark(llm_hint["sector"])["label_zh"]
             if not audience_matched and isinstance(llm_hint.get("target_audience"), str):
-                cand_aud = llm_hint["target_audience"].strip()
-                bad_aud = any(
+                cand_aud = re.sub(r"\s+", " ", llm_hint["target_audience"]).strip()
+                bad_aud = len(cand_aud) > 48 or any(
                     tok in cand_aud.lower()
                     for tok in (
                         "influencer",
@@ -1920,11 +1921,15 @@ def parse_natural_language_brief(
                         "macro",
                         "months",
                         "days",
+                        "youtube",
+                        "instagram",
+                        "threads",
+                        "twitter",
                         "網紅",
                     )
                 )
                 if cand_aud and not bad_aud:
-                    result["preferences"]["target_audience"] = cand_aud[:120]
+                    result["preferences"]["target_audience"] = cand_aud
             if not format_matched and isinstance(llm_hint.get("content_format"), str):
                 cand_fmt = llm_hint["content_format"].strip()
                 fmt_tokens = {

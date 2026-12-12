@@ -464,12 +464,15 @@ def test_export_parity_empty_shortlist_nl_parser_and_long_goal_plan(
         ).json()
         assert p2["keyword"] == "hydrating serum"
 
-        # LLM hint pollution guard
+        # LLM hint pollution guard (creator tiers, platforms, and over-long sentences rejected)
         monkeypatch.setattr(settings, "llm_api_key", "dummy-key")
         monkeypatch.setattr(
             "app.harbourline.advisor._polish_brief_with_llm",
             lambda _txt: {
-                "target_audience": "Hong Kong micro-influencers active in last 6 months",
+                "target_audience": (
+                    "Hong Kong diners interested in affordable dim sum "
+                    "willing to purchase online on YouTube"
+                ),
                 "content_format": "YouTube and IG",
             },
         )
@@ -477,7 +480,8 @@ def test_export_parity_empty_shortlist_nl_parser_and_long_goal_plan(
             "/api/harbourline/parse-brief",
             json={"brief_text": "預算2萬賣$180深水埗點心"},
         ).json()
-        assert "micro-influencers" not in p3["preferences"]["target_audience"].lower()
+        assert "youtube" not in p3["preferences"]["target_audience"].lower()
+        assert len(p3["preferences"]["target_audience"]) <= 48
         assert p3["preferences"]["content_format"] != "YouTube and IG"
         monkeypatch.setattr(settings, "llm_api_key", "")
 
