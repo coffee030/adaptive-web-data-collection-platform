@@ -416,3 +416,47 @@ class ScheduledJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     source: Mapped[Source] = relationship(back_populates="schedules")
+
+
+class CreatorPipelineItem(Base):
+    __tablename__ = "creator_pipeline_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    company_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    creator_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    platform: Mapped[str] = mapped_column(String(32), default="YouTube", nullable=False)
+    stage: Mapped[str] = mapped_column(String(24), default="shortlisted", nullable=False)
+    quoted_hkd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    agreed_hkd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    contact_email: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    utm_code: Mapped[str] = mapped_column(String(96), nullable=False)
+    promo_code: Mapped[str] = mapped_column(String(48), nullable=False)
+    tracking_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    deliverables: Mapped[list[Any]] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class WebhookEndpoint(Base):
+    __tablename__ = "webhook_endpoints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    target_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    source_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("sources.id", ondelete="SET NULL"), nullable=True
+    )
+    events: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_triggered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+

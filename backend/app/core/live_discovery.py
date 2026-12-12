@@ -7,6 +7,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from html import unescape as html_unescape
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
@@ -365,6 +366,122 @@ def extract_social_links(text: str, channel_url: str | None = None) -> dict[str,
     return links
 
 
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])"
+    r"([A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24})"
+    r"(?![A-Za-z0-9._%+-])"
+)
+
+_IGNORED_EMAIL_TLDS = {
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+    "svg",
+    "ico",
+    "bmp",
+    "avif",
+    "tiff",
+    "tif",
+    "js",
+    "mjs",
+    "cjs",
+    "css",
+    "scss",
+    "map",
+    "json",
+    "xml",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "eot",
+    "mp4",
+    "mp3",
+    "wav",
+    "webm",
+    "mov",
+    "avi",
+    "pdf",
+    "zip",
+    "gz",
+    "wasm",
+}
+
+_IGNORED_EMAIL_DOMAINS = (
+    "example.com",
+    "example.org",
+    "example.net",
+    "wixpress.com",
+    "sentry.io",
+    "localhost",
+    "invalid",
+)
+
+_IGNORED_EMAIL_LOCAL_PREFIXES = (
+    "noreply",
+    "no-reply",
+    "no_reply",
+    "donotreply",
+    "do-not-reply",
+    "do_not_reply",
+)
+
+
+def extract_public_emails(text: str) -> list[str]:
+    """Extract deduplicated public business contact emails, filtering static/placeholder noise."""
+    if not text or not isinstance(text, str):
+        return []
+    decoded = html_unescape(unquote(text))
+    decoded = re.sub(r"\\[nrt]", " ", decoded)
+    decoded = re.sub(r"\\u0040", "@", decoded, flags=re.IGNORECASE)
+    decoded = re.sub(r"\\u00(?:3c|3e|26|2f)", " ", decoded, flags=re.IGNORECASE)
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _EMAIL_RE.finditer(decoded):
+        email = match.group(1).strip().lower()
+        if not email or len(email) > 160 or ".." in email:
+            continue
+        local_part, domain = email.split("@", 1)
+        if (
+            not local_part
+            or local_part.startswith(".")
+            or local_part.endswith(".")
+            or local_part.startswith(_IGNORED_EMAIL_LOCAL_PREFIXES)
+        ):
+            continue
+        if domain.startswith(".") or domain.startswith("-") or ".-" in domain or "-." in domain:
+            continue
+        labels = domain.split(".")
+        if labels[-1] in _IGNORED_EMAIL_TLDS:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?x", labels[0]) or domain.startswith(
+            ("1x-", "1x_", "2x-", "2x_", "3x-", "3x_")
+        ):
+            continue
+        if any(domain == d or domain.endswith(f".{d}") for d in _IGNORED_EMAIL_DOMAINS):
+            continue
+        if email not in seen:
+            seen.add(email)
+            found.append(email)
+    return found
+
+
+def _merge_contact_emails(existing: Any, new_emails: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in [*(existing if isinstance(existing, list) else []), *new_emails]:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            merged.append(cleaned)
+    return merged
+
+
 def _canonical_social_url(platform_key: str, handle: str) -> str:
     clean_handle = handle.lstrip("@").strip("/")
     if platform_key == "instagram":
@@ -452,12 +569,16 @@ def _fetch_channel_social_links(
         resp = client.get(about_url, timeout=timeout)
         if resp.status_code != 200 and about_url != channel_url:
             resp = client.get(channel_url, timeout=timeout)
-        if resp.status_code != 200:
-            return {"links": {}, "status": "unavailable", "channel_id": None}
+        if resp.status_code != 200 or _is_wall_response(
+            resp.status_code, str(resp.url), resp.text[:4000]
+        ):
+            return {"links": {}, "emails": [], "status": "unavailable", "channel_id": None}
         links = extract_social_links(resp.text, channel_url)
+        emails = extract_public_emails(resp.text)
         cid = _extract_channel_id_from_html(resp.text, channel_url)
         return {
             "links": {k: v for k, v in links.items() if k != "youtube"},
+            "emails": emails,
             "status": "channel_linked" if len(links) > 1 else "youtube_only",
             "channel_id": cid,
         }
@@ -468,7 +589,7 @@ def _fetch_channel_social_links(
         with httpx.Client(**kwargs) as client:
             return _get(client)
     except Exception:
-        return {"links": {}, "status": "timeout", "channel_id": None}
+        return {"links": {}, "emails": [], "status": "timeout", "channel_id": None}
 
 
 def _fetch_public_social_og(
@@ -573,12 +694,21 @@ def enrich_public_social_links(
             except Exception:
                 continue
             found_links: dict[str, str] = res.get("links") or {}
+            found_emails: list[str] = res.get("emails") or []
             found_cid: str | None = res.get("channel_id")
-            if found_cid:
+            if found_cid or found_emails:
                 for rec in channels.get(ch, []):
-                    if not rec.payload.get("channel_id"):
-                        payload = dict(rec.payload)
+                    payload = dict(rec.payload)
+                    changed = False
+                    if found_cid and not payload.get("channel_id"):
                         payload["channel_id"] = found_cid
+                        changed = True
+                    if found_emails:
+                        payload["contact_emails"] = _merge_contact_emails(
+                            payload.get("contact_emails"), found_emails
+                        )
+                        changed = True
+                    if changed:
                         rec.payload = payload
             if not found_links:
                 continue
@@ -610,6 +740,11 @@ def enrich_public_social_links(
                     continue
                 if og.get("status") == "public_metadata":
                     public_og += 1
+                og_emails = (
+                    extract_public_emails(og.get("snippet") or "")
+                    if og.get("status") == "public_metadata"
+                    else []
+                )
                 for rec in channels.get(ch, []):
                     payload = dict(rec.payload)
                     profiles = dict(payload.get("social_profiles") or {})
@@ -617,6 +752,10 @@ def enrich_public_social_links(
                     payload["social_profiles"] = profiles
                     if og.get("status") in ("public_metadata", "login_walled"):
                         payload["social_enrichment_status"] = og["status"]
+                    if og_emails:
+                        payload["contact_emails"] = _merge_contact_emails(
+                            payload.get("contact_emails"), og_emails
+                        )
                     rec.payload = payload
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -684,6 +823,7 @@ def parse_youtube_channel_rss_xml(
 
         desc = _find_local_text(entry, ("description",))
         desc_links = extract_social_links(desc) if desc else {}
+        desc_emails = extract_public_emails(desc) if desc else []
         videos.append(
             {
                 "video_id": video_id or None,
@@ -692,6 +832,7 @@ def parse_youtube_channel_rss_xml(
                 "views": views,
                 "published_at": published_at or None,
                 "social_links": desc_links,
+                "contact_emails": desc_emails,
             }
         )
     return videos
@@ -796,10 +937,13 @@ def enrich_youtube_channel_rss(
             # Merge RSS videos with already-scraped videos for this channel, deduplicated by URL
             merged_by_url: dict[str, dict[str, Any]] = {}
             extra_social: dict[str, str] = {}
+            extra_emails: list[str] = []
             for v in rss_videos:
                 for sk, sv in (v.get("social_links") or {}).items():
                     if sv and sk not in extra_social:
                         extra_social[sk] = sv
+                if v.get("contact_emails"):
+                    extra_emails = _merge_contact_emails(extra_emails, v["contact_emails"])
                 merged_by_url[v["url"]] = {
                     "title": v["title"],
                     "url": v["url"],
@@ -841,6 +985,10 @@ def enrich_youtube_channel_rss(
                     for sk, sv in extra_social.items():
                         social.setdefault(sk, sv)
                     payload["social_links"] = social
+                if extra_emails:
+                    payload["contact_emails"] = _merge_contact_emails(
+                        payload.get("contact_emails"), extra_emails
+                    )
                 rec.payload = payload
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -914,7 +1062,9 @@ def parse_youtube_search_html(
                     desc_runs = vr.get("descriptionSnippet", {}).get("runs", [])
                     if desc_runs:
                         snippet_parts.append("".join(r.get("text", "") for r in desc_runs))
-                    social_links = extract_social_links(" ".join(snippet_parts), channel_url)
+                    snippet_text = " ".join(snippet_parts)
+                    social_links = extract_social_links(snippet_text, channel_url)
+                    contact_emails = extract_public_emails(snippet_text)
 
                     views_text = vr.get("viewCountText", {}).get("simpleText") or "".join(
                         r.get("text", "") for r in vr.get("viewCountText", {}).get("runs", [])
@@ -931,6 +1081,7 @@ def parse_youtube_search_html(
                                     "channel_id": channel_id,
                                     "channel_url": channel_url,
                                     "social_links": social_links,
+                                    "contact_emails": contact_emails,
                                     "views": parse_view_count(views_text or ""),
                                     "views_raw": views_text or "",
                                     "published_at": published_text
@@ -1233,6 +1384,7 @@ def fetch_youtube_api_v3(
         duration = _parse_iso_duration(str(details.get("duration") or ""))
         desc = str(snip.get("description") or "")
         social_links = extract_social_links(desc, channel_url)
+        contact_emails = extract_public_emails(desc)
         items.append(
             {
                 "title": title,
@@ -1240,6 +1392,7 @@ def fetch_youtube_api_v3(
                 "channel_id": channel_id,
                 "channel_url": channel_url,
                 "social_links": social_links,
+                "contact_emails": contact_emails,
                 "views": views,
                 "views_raw": str(views) if views is not None else "",
                 "published_at": published_at or ref_now.strftime("%Y-%m-%d"),
