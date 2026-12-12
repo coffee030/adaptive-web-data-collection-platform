@@ -16,6 +16,7 @@ from app.celery_app import celery_app, reclaim_stale_jobs, run_collection_job_ta
 from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
 from app.core.proxies import ordered_enabled_proxies
 from app.core.scraper import (
+    auto_detect_recipes,
     compute_config_hash,
     execute_collection_job,
     preview_profile,
@@ -50,6 +51,8 @@ class ProfileConfigPayload(BaseModel):
     required_fields: list[str] | None = None
     next_page_selector: str = ""
     max_pages: int = Field(default=3, ge=1, le=20)
+    max_depth: int = Field(default=1, ge=1, le=3)
+    link_selector: str = Field(default="", max_length=256)
 
 
 class SourceCreateRequest(BaseModel):
@@ -163,6 +166,12 @@ class LiveScrapeRequest(BaseModel):
     proxy_mode: str = Field(default="auto", max_length=64)
 
 
+class AutoDetectRequest(BaseModel):
+    start_url: str = Field(min_length=8, max_length=1024)
+    render_mode: Literal["http", "js"] = "http"
+    proxy_mode: str = Field(default="auto", max_length=64)
+
+
 class CustomScrapePreviewRequest(BaseModel):
     start_url: str = Field(min_length=8, max_length=1024)
     item_selector: str = Field(min_length=1, max_length=256)
@@ -170,6 +179,8 @@ class CustomScrapePreviewRequest(BaseModel):
     required_fields: list[str] | None = None
     next_page_selector: str = ""
     max_pages: int = Field(default=2, ge=1, le=10)
+    max_depth: int = Field(default=1, ge=1, le=3)
+    link_selector: str = Field(default="", max_length=256)
     proxy_mode: str = Field(default="auto", max_length=64)
     render_mode: Literal["http", "js"] = "http"
 
@@ -316,20 +327,33 @@ def _enrich_jobs(db: Session, jobs: list[CollectionJob]) -> list[JobItem]:
     return result
 
 
-def _resolve_proxy_url(db: Session, proxy_mode: str) -> str | None:
-    if proxy_mode in {"direct", ""}:
+def _resolve_proxy_endpoint(db: Session, proxy_mode: str) -> ProxyEndpoint | None:
+    if proxy_mode in {"direct", "", "auto"}:
         return None
     proxies = ordered_enabled_proxies(db)
-    if proxy_mode == "auto":
-        healthy = [p for p in proxies if p.health_status == "healthy"]
-        return healthy[0].proxy_url if healthy else None
-    matched = [p for p in proxies if p.id == proxy_mode or p.name == proxy_mode]
+    pm_low = proxy_mode.lower()
+    matched = [
+        p
+        for p in proxies
+        if p.id == proxy_mode or p.name == proxy_mode or pm_low in p.proxy_url.lower()
+    ]
     if not matched:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Proxy route '{proxy_mode}' is not enabled or not found",
         )
-    return matched[0].proxy_url
+    return matched[0]
+
+
+def _resolve_proxy_url(db: Session, proxy_mode: str) -> str | None:
+    if proxy_mode in {"direct", ""}:
+        return None
+    if proxy_mode == "auto":
+        proxies = ordered_enabled_proxies(db)
+        healthy = [p for p in proxies if p.health_status == "healthy"]
+        return healthy[0].proxy_url if healthy else None
+    ep = _resolve_proxy_endpoint(db, proxy_mode)
+    return ep.proxy_url if ep else None
 
 
 def _validate_source_and_start_url(base_url: str, start_url: str, *, allow_fixture: bool) -> None:
@@ -633,6 +657,26 @@ def build_core_router(require_core_user) -> APIRouter:
             "accepted_count": len(accepted),
         }
 
+    @router.post("/scrape/auto-detect")
+    def auto_detect_selectors(
+        payload: AutoDetectRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        start_url = payload.start_url.strip()
+        try:
+            validate_target_url(start_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        try:
+            return auto_detect_recipes(
+                start_url,
+                render_mode=payload.render_mode,
+                allow_fixture=False,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     @router.post("/scrape/custom-preview")
     def custom_url_preview(
         payload: CustomScrapePreviewRequest, _: CoreUser, db: DbSession
@@ -651,6 +695,8 @@ def build_core_router(require_core_user) -> APIRouter:
             "fields": payload.fields,
             "next_page_selector": payload.next_page_selector,
             "max_pages": payload.max_pages,
+            "max_depth": payload.max_depth,
+            "link_selector": payload.link_selector.strip(),
             "proxy_mode": payload.proxy_mode,
             "render_mode": payload.render_mode,
         }
@@ -670,8 +716,11 @@ def build_core_router(require_core_user) -> APIRouter:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         parsed = urlparse(start_url)
         base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-        if payload.proxy_mode not in {"auto", "direct", ""}:
-            _resolve_proxy_url(db, payload.proxy_mode)
+        effective_proxy_mode = payload.proxy_mode or "auto"
+        if effective_proxy_mode not in {"auto", "direct", ""}:
+            resolved_ep = _resolve_proxy_endpoint(db, effective_proxy_mode)
+            if resolved_ep is not None:
+                effective_proxy_mode = resolved_ep.name
 
         default_name = f"Custom Web Target ({parsed.netloc.lower()})"
         source_name = (payload.source_name or default_name).strip()
@@ -701,7 +750,9 @@ def build_core_router(require_core_user) -> APIRouter:
             "fields": payload.fields,
             "next_page_selector": payload.next_page_selector,
             "max_pages": payload.max_pages,
-            "proxy_mode": payload.proxy_mode,
+            "max_depth": payload.max_depth,
+            "link_selector": payload.link_selector.strip(),
+            "proxy_mode": effective_proxy_mode,
             "render_mode": payload.render_mode,
         }
         if payload.required_fields:
@@ -808,6 +859,160 @@ def build_core_router(require_core_user) -> APIRouter:
                     detail="Task queue broker unavailable",
                 ) from exc
         return _enrich_jobs(db, [job])[0]
+
+    @router.get("/jobs/{job_id}/diff")
+    def get_job_diff(
+        job_id: str,
+        _: CoreUser,
+        db: DbSession,
+        previous_job_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        job = db.get(CollectionJob, job_id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+        done_statuses = [JobStatus.COMPLETED.value, JobStatus.PARTIAL.value]
+        if previous_job_id:
+            prev_job = db.get(CollectionJob, previous_job_id)
+            if prev_job is None or prev_job.source_id != job.source_id or prev_job.id == job.id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Previous comparison job not found for this source",
+                )
+        else:
+            candidates = list(
+                db.scalars(
+                    select(CollectionJob)
+                    .where(
+                        CollectionJob.source_id == job.source_id,
+                        CollectionJob.id != job.id,
+                        CollectionJob.status.in_(done_statuses),
+                        CollectionJob.created_at <= job.created_at,
+                    )
+                    .order_by(CollectionJob.created_at.desc())
+                    .limit(10)
+                ).all()
+            )
+            prev_job = candidates[0] if candidates else None
+
+        if prev_job is None:
+            return {
+                "job_id": job.id,
+                "source_id": job.source_id,
+                "previous_job_id": None,
+                "previous_created_at": None,
+                "has_previous": False,
+                "summary": {
+                    "added_count": 0,
+                    "changed_count": 0,
+                    "removed_count": 0,
+                    "unchanged_count": 0,
+                },
+                "added": [],
+                "changed": [],
+                "removed": [],
+                "unchanged_count": 0,
+            }
+
+        def _load_keyed(target_job_id: str) -> dict[str, AcceptedRecord]:
+            recs = list(
+                db.scalars(
+                    select(AcceptedRecord)
+                    .where(AcceptedRecord.job_id == target_job_id)
+                    .order_by(AcceptedRecord.captured_at.asc())
+                    .limit(1000)
+                ).all()
+            )
+            ev_urls = set(
+                db.scalars(select(RawEvidence.url).where(RawEvidence.job_id == target_job_id)).all()
+            )
+            url_counts: dict[str, int] = {}
+            for rec in recs:
+                url_counts[rec.url] = url_counts.get(rec.url, 0) + 1
+            keyed: dict[str, AcceptedRecord] = {}
+            for rec in recs:
+                title_key = str((rec.payload or {}).get("title") or "").strip().lower()
+                if rec.url and rec.url not in ev_urls and url_counts.get(rec.url, 0) == 1:
+                    ident = f"url:{rec.url}"
+                elif title_key:
+                    ident = f"title:{title_key}"
+                else:
+                    ident = f"dedup:{rec.deduplication_key}"
+                if ident not in keyed:
+                    keyed[ident] = rec
+            return keyed
+
+        prev_map = _load_keyed(prev_job.id)
+        curr_map = _load_keyed(job.id)
+
+        added: list[dict[str, Any]] = []
+        changed: list[dict[str, Any]] = []
+        removed: list[dict[str, Any]] = []
+        unchanged_count = 0
+
+        for ident, curr_rec in curr_map.items():
+            curr_payload = {k: v for k, v in (curr_rec.payload or {}).items() if v is not None}
+            if ident not in prev_map:
+                added.append(
+                    {
+                        "record_id": curr_rec.id,
+                        "url": curr_rec.url,
+                        "title": curr_payload.get("title"),
+                        "payload": curr_payload,
+                    }
+                )
+                continue
+            prev_rec = prev_map[ident]
+            prev_payload = {k: v for k, v in (prev_rec.payload or {}).items() if v is not None}
+            field_diffs: dict[str, dict[str, Any]] = {}
+            for k in sorted(set(prev_payload.keys()) | set(curr_payload.keys())):
+                old_v = prev_payload.get(k)
+                new_v = curr_payload.get(k)
+                if old_v != new_v:
+                    field_diffs[k] = {"old": old_v, "new": new_v}
+            if field_diffs:
+                changed.append(
+                    {
+                        "record_id": curr_rec.id,
+                        "previous_record_id": prev_rec.id,
+                        "url": curr_rec.url,
+                        "title": curr_payload.get("title") or prev_payload.get("title"),
+                        "changes": field_diffs,
+                        "payload": curr_payload,
+                    }
+                )
+            else:
+                unchanged_count += 1
+
+        for ident, prev_rec in prev_map.items():
+            if ident not in curr_map:
+                prev_payload = {k: v for k, v in (prev_rec.payload or {}).items() if v is not None}
+                removed.append(
+                    {
+                        "record_id": prev_rec.id,
+                        "url": prev_rec.url,
+                        "title": prev_payload.get("title"),
+                        "payload": prev_payload,
+                    }
+                )
+
+        return {
+            "job_id": job.id,
+            "source_id": job.source_id,
+            "previous_job_id": prev_job.id,
+            "previous_created_at": prev_job.created_at.isoformat(),
+            "has_previous": True,
+            "summary": {
+                "added_count": len(added),
+                "changed_count": len(changed),
+                "removed_count": len(removed),
+                "unchanged_count": unchanged_count,
+            },
+            "added": added,
+            "changed": changed,
+            "removed": removed,
+            "unchanged_count": unchanged_count,
+        }
 
     @router.post("/jobs/reclaim-stale")
     def trigger_reclaim_stale_jobs(_: CoreUser, db: DbSession) -> dict[str, Any]:
@@ -922,6 +1127,16 @@ def build_core_router(require_core_user) -> APIRouter:
         if export_format != "csv":
             raise HTTPException(status_code=400, detail="format must be csv or json")
 
+        base_payload_keys = {"title", "creator", "views", "published_at", "url"}
+        extra_keys = sorted(
+            {
+                k
+                for r in rows
+                for k, v in (r.payload or {}).items()
+                if k not in base_payload_keys and v is not None
+            }
+        )
+
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -936,10 +1151,11 @@ def build_core_router(require_core_user) -> APIRouter:
                 "published_at",
                 "url",
                 "captured_at",
+                *extra_keys,
             ]
         )
         for r in rows:
-            p = r.payload
+            p = r.payload or {}
             writer.writerow(
                 [
                     r.id,
@@ -952,6 +1168,7 @@ def build_core_router(require_core_user) -> APIRouter:
                     p.get("published_at", ""),
                     r.url,
                     r.captured_at.isoformat(),
+                    *["" if p.get(k) is None else p.get(k) for k in extra_keys],
                 ]
             )
         return Response(
@@ -1379,6 +1596,11 @@ def build_core_router(require_core_user) -> APIRouter:
         source = db.get(Source, payload.source_id)
         if source is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
+        raw_proxy_mode = (payload.proxy_mode or "direct").strip() or "direct"
+        if raw_proxy_mode not in {"auto", "direct"}:
+            resolved_ep = _resolve_proxy_endpoint(db, raw_proxy_mode)
+            if resolved_ep is not None:
+                raw_proxy_mode = resolved_ep.name
         now = utcnow()
         sched = ScheduledJob(
             name=payload.name,
@@ -1386,7 +1608,7 @@ def build_core_router(require_core_user) -> APIRouter:
             interval_minutes=payload.interval_minutes,
             cron_expr=(payload.cron_expr or "").strip() or None,
             keyword_override=(payload.keyword_override or "").strip() or None,
-            proxy_mode=(payload.proxy_mode or "direct").strip() or "direct",
+            proxy_mode=raw_proxy_mode,
             max_items=payload.max_items,
             is_enabled=True,
             next_run_at=now + timedelta(minutes=payload.interval_minutes),
@@ -1453,10 +1675,43 @@ def build_core_router(require_core_user) -> APIRouter:
             db.refresh(job)
             return _enrich_jobs(db, [job])[0]
 
+        sched_proxy = (sched.proxy_mode or "").strip()
+        target_profile = profile
+        if sched_proxy:
+            if sched_proxy not in {"auto", "direct"}:
+                resolved_ep = _resolve_proxy_endpoint(db, sched_proxy)
+                if resolved_ep is not None:
+                    sched_proxy = resolved_ep.name
+            if profile.configuration.get("proxy_mode") != sched_proxy:
+                updated_cfg = {**profile.configuration, "proxy_mode": sched_proxy}
+                cfg_hash = compute_config_hash(updated_cfg)
+                matched_prof = db.scalar(
+                    select(ProfileVersion).where(
+                        ProfileVersion.source_id == source.id,
+                        ProfileVersion.config_hash == cfg_hash,
+                    )
+                )
+                if matched_prof is None:
+                    latest_ver = db.scalar(
+                        select(ProfileVersion)
+                        .where(ProfileVersion.source_id == source.id)
+                        .order_by(ProfileVersion.version.desc())
+                    )
+                    matched_prof = ProfileVersion(
+                        source_id=source.id,
+                        version=(latest_ver.version + 1) if latest_ver else 1,
+                        config_hash=cfg_hash,
+                        configuration=updated_cfg,
+                        is_active=True,
+                    )
+                    db.add(matched_prof)
+                    db.flush()
+                target_profile = matched_prof
+
         job = CollectionJob(
             source_id=source.id,
-            profile_version_id=profile.id,
-            config_hash=profile.config_hash,
+            profile_version_id=target_profile.id,
+            config_hash=target_profile.config_hash,
             status=JobStatus.QUEUED.value,
         )
         db.add(job)

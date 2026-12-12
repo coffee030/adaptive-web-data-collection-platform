@@ -1,8 +1,10 @@
 import hashlib
 import ipaddress
 import json
+import re
 import socket
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -154,8 +156,10 @@ def extract_field(node: Any, selector_spec: str) -> str:
     el = css_first_match(node, spec)
     if el is None:
         return ""
-    text = el.text if hasattr(el, "text") and el.text is not None else el.get_all_text()
-    return str(text).strip()
+    raw_text = el.text if hasattr(el, "text") and el.text is not None else ""
+    if not str(raw_text).strip() and hasattr(el, "get_all_text"):
+        raw_text = el.get_all_text()
+    return str(raw_text).strip()
 
 
 def validate_and_normalize(
@@ -325,6 +329,604 @@ def render_js_page(
     return html, final_url, status_code, html.encode("utf-8")
 
 
+SKIP_CONTAINER_TAGS = {"script", "style", "noscript", "svg", "head", "meta", "link"}
+SKIP_LINK_EXTENSIONS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".css",
+    ".js",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".woff",
+    ".woff2",
+)
+UTILITY_CLASS_PREFIXES = (
+    "col-",
+    "row-",
+    "flex",
+    "grid",
+    "p-",
+    "px-",
+    "py-",
+    "pt-",
+    "pb-",
+    "m-",
+    "mx-",
+    "my-",
+    "mt-",
+    "mb-",
+    "w-",
+    "h-",
+    "text-",
+    "bg-",
+    "border-",
+    "rounded",
+    "shadow",
+    "items-",
+    "justify-",
+    "gap-",
+    "space-",
+)
+SEMANTIC_GROUP_HINTS = (
+    "product",
+    "item",
+    "card",
+    "post",
+    "quote",
+    "athing",
+    "story",
+    "listing",
+    "result",
+    "entry",
+    "book",
+    "article",
+    "row",
+    "thread",
+    "topic",
+    "repo",
+)
+
+
+def _detect_access_wall(html: str, final_url: str, status_code: int) -> str | None:
+    lowered = html.lower()
+    path = urlparse(final_url).path.lower()
+    if status_code in {401, 403}:
+        return "login_walled"
+    if (
+        '<input type="password"' in lowered or "<input type='password'" in lowered
+    ) and any(tok in path for tok in ("login", "signin", "sign-in", "auth", "accounts")):
+        return "login_walled"
+    if any(
+        marker in lowered
+        for marker in ("cf-turnstile", "g-recaptcha", "h-captcha", "captcha-delivery")
+    ):
+        return "captcha_blocked"
+    return None
+
+
+def extract_follow_links(
+    html: str,
+    page_url: str,
+    base_url: str,
+    *,
+    link_selector: str = "",
+    allow_fixture: bool = False,
+) -> list[str]:
+    """Extract same-origin, SSRF-validated links for bounded depth crawling (FR05)."""
+    selector = Selector(html)
+    raw_hrefs: list[str] = []
+    clean_sel = link_selector.strip()
+    if clean_sel:
+        for el in selector.css(clean_sel):
+            href = el.attrib.get("href")
+            if not href:
+                anchor = css_first_match(el, "a[href]")
+                href = anchor.attrib.get("href") if anchor is not None else None
+            if href:
+                raw_hrefs.append(str(href))
+    else:
+        for el in selector.css("a[href]"):
+            href = el.attrib.get("href")
+            if href:
+                raw_hrefs.append(str(href))
+
+    seen: set[str] = set()
+    results: list[str] = []
+    for raw in raw_hrefs:
+        trimmed = raw.strip()
+        if not trimmed or trimmed.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        try:
+            canonical = canonicalize_url(trimmed, page_url)
+            validate_target_url(canonical, allow_fixture=allow_fixture)
+        except ValueError:
+            continue
+        if not same_origin(canonical, base_url):
+            continue
+        parsed_path = urlparse(canonical).path.lower()
+        if any(parsed_path.endswith(ext) for ext in SKIP_LINK_EXTENSIONS):
+            continue
+        if canonical not in seen:
+            seen.add(canonical)
+            results.append(canonical)
+    return results
+
+
+def _split_classes(el: Any) -> list[str]:
+    raw = str(el.attrib.get("class", "") or "").strip()
+    return [c.strip() for c in raw.split() if c.strip()]
+
+
+def _is_valid_css_token(token: str) -> bool:
+    return bool(re.match(r"^[A-Za-z_-][A-Za-z0-9_-]*$", token))
+
+
+def _is_stable_class(cls_name: str) -> bool:
+    if not _is_valid_css_token(cls_name):
+        return False
+    low = cls_name.lower()
+    if any(low.startswith(pref) for pref in UTILITY_CLASS_PREFIXES):
+        return False
+    return len(cls_name) <= 48
+
+
+def _first_good_class(el: Any) -> str | None:
+    classes = _split_classes(el)
+    for cls in classes:
+        if _is_stable_class(cls):
+            return cls
+    for cls in classes:
+        if _is_valid_css_token(cls):
+            return cls
+    return None
+
+
+def _parent_scope_selector(parent: Any) -> str | None:
+    if parent is None:
+        return None
+    p_tag = str(getattr(parent, "tag", "") or "").lower()
+    if not p_tag or p_tag in {"html", "body", "document"}:
+        return None
+    p_id = str(parent.attrib.get("id", "") or "").strip()
+    if p_id and _is_valid_css_token(p_id):
+        return f"#{p_id}"
+    p_cls = _first_good_class(parent)
+    if p_cls:
+        return f"{p_tag}.{p_cls}"
+    if p_tag in {"main", "section", "ul", "ol", "table", "tbody"}:
+        return p_tag
+    return None
+
+
+def _has_ancestor_tag(el: Any, tags: set[str]) -> bool:
+    cur = getattr(el, "parent", None)
+    depth = 0
+    while cur is not None and depth < 12:
+        t = str(getattr(cur, "tag", "") or "").lower()
+        if t in tags:
+            return True
+        cur = getattr(cur, "parent", None)
+        depth += 1
+    return False
+
+
+def _detect_next_page_selector(selector: Selector) -> str:
+    for candidate in (
+        "a[rel='next']",
+        "li.next > a",
+        "a.next",
+        "a.morelink",
+        "a.next-page",
+    ):
+        el = css_first_match(selector, candidate)
+        if el is not None and el.attrib.get("href"):
+            return candidate
+    for a in selector.css("a[href]")[:120]:
+        txt = (a.get_all_text() or "").strip().lower()
+        if txt in {"next", "next >", "next page", "more", "下一頁", "下頁"}:
+            cls = _first_good_class(a)
+            if cls:
+                return f"a.{cls}"
+    return ""
+
+
+def _build_relative_selector(el: Any) -> str:
+    tag = str(getattr(el, "tag", "") or "").lower()
+    cls = _first_good_class(el)
+    if cls:
+        return f"{tag}.{cls}"
+    return tag
+
+
+def _walk_descendants(root: Any, max_depth: int = 5) -> list[Any]:
+    out: list[Any] = []
+    queue: deque[tuple[Any, int]] = deque([(root, 0)])
+    while queue:
+        node, d = queue.popleft()
+        if d > 0:
+            out.append(node)
+        if d >= max_depth:
+            continue
+        for child in getattr(node, "children", []) or []:
+            c_tag = str(getattr(child, "tag", "") or "").lower()
+            if c_tag and c_tag not in SKIP_CONTAINER_TAGS:
+                queue.append((child, d + 1))
+    return out
+
+
+def _infer_recipe_fields(nodes: list[Any]) -> tuple[dict[str, str], list[str]]:
+    samples = nodes[:5]
+    if not samples:
+        return {}, []
+
+    desc_lists = [_walk_descendants(n, max_depth=5) for n in samples]
+    first_descs = desc_lists[0]
+
+    def best_spec(candidates: list[str]) -> str | None:
+        best_s: str | None = None
+        best_hits = 0
+        for spec in candidates:
+            hits = sum(1 for s in samples if extract_field(s, spec))
+            if hits > best_hits:
+                best_hits = hits
+                best_s = spec
+        if best_s and best_hits >= max(1, (len(samples) + 1) // 2):
+            return best_s
+        return None
+
+    title_candidates: list[str] = []
+    url_candidates: list[str] = []
+    creator_candidates: list[str] = []
+    price_candidates: list[str] = []
+    date_candidates: list[str] = []
+    summary_candidates: list[str] = []
+    tags_candidates: list[str] = []
+
+    for el in first_descs:
+        tag = str(getattr(el, "tag", "") or "").lower()
+        rel = _build_relative_selector(el)
+        cls_joined = " ".join(_split_classes(el)).lower()
+        txt = (el.get_all_text() or "").strip()
+        el_children = [
+            c
+            for c in (getattr(el, "children", []) or [])
+            if str(getattr(c, "tag", "") or "").lower() not in SKIP_CONTAINER_TAGS
+        ]
+        is_leaf_like = len(el_children) == 0 or (len(txt) <= 60 and "\n" not in txt)
+
+        if tag in {"h1", "h2", "h3", "h4", "h5"}:
+            anchor = css_first_match(el, "a[href]")
+            if anchor is not None:
+                if anchor.attrib.get("title"):
+                    title_candidates.append(f"{rel} > a::attr(title)")
+                title_candidates.append(f"{rel} > a")
+                url_candidates.append(f"{rel} > a::attr(href)")
+            title_candidates.append(rel)
+
+        if any(
+            k in cls_joined
+            for k in ("title", "headline", "heading", "subject", "name", "text", "quote")
+        ):
+            anchor = css_first_match(el, "a[href]") if tag != "a" else el
+            if tag != "a" and anchor is not None:
+                title_candidates.append(f"{rel} > a")
+                url_candidates.append(f"{rel} > a::attr(href)")
+            title_candidates.append(rel)
+
+        if tag == "a" and el.attrib.get("href"):
+            href = str(el.attrib.get("href") or "")
+            if not href.startswith(("#", "javascript:", "mailto:")):
+                url_candidates.append(f"{rel}::attr(href)")
+                if len(txt) >= 8:
+                    title_candidates.append(rel)
+
+        if is_leaf_like and (
+            any(
+                k in cls_joined
+                for k in ("author", "creator", "byline", "user", "seller", "brand", "channel")
+            )
+            or tag in {"cite", "small"}
+        ):
+            creator_candidates.append(rel)
+
+        if is_leaf_like and any(
+            k in cls_joined for k in ("price", "cost", "amount", "currency")
+        ):
+            price_candidates.insert(0, rel)
+        elif is_leaf_like and re.search(r"[$£€¥]|HK\$", txt):
+            price_candidates.append(rel)
+
+        if is_leaf_like and (
+            tag == "time" or any(k in cls_joined for k in ("date", "time", "published", "age"))
+        ):
+            date_candidates.append(rel)
+
+        if is_leaf_like and any(
+            k in cls_joined for k in ("tag", "badge", "category", "sitestr", "domain")
+        ):
+            tags_candidates.append(rel)
+
+        if (
+            (tag == "p" or is_leaf_like)
+            and (
+                tag == "p"
+                or any(
+                    k in cls_joined
+                    for k in ("summary", "desc", "excerpt", "snippet", "instock", "avail")
+                )
+            )
+            and not any(k in cls_joined for k in ("price", "star", "rating"))
+        ):
+            summary_candidates.append(rel)
+
+    if str(getattr(samples[0], "tag", "") or "").lower() == "a" and samples[0].attrib.get("href"):
+        url_candidates.insert(0, "::attr(href)")
+
+    # Fallback: longest non-empty text descendant for title if none found yet
+    if not title_candidates:
+        for el in first_descs:
+            rel = _build_relative_selector(el)
+            txt = (el.get_all_text() or "").strip()
+            if 4 <= len(txt) <= 240:
+                title_candidates.append(rel)
+                break
+
+    fields: dict[str, str] = {}
+    title_spec = best_spec(title_candidates)
+    if title_spec:
+        fields["title"] = title_spec
+
+    url_spec = best_spec(url_candidates)
+    if url_spec:
+        fields["url"] = url_spec
+
+    creator_spec = best_spec([c for c in creator_candidates if c != title_spec])
+    if creator_spec:
+        fields["creator"] = creator_spec
+
+    price_spec = best_spec([p for p in price_candidates if p not in fields.values()])
+    if price_spec:
+        fields["price"] = price_spec
+
+    date_spec = best_spec([d for d in date_candidates if d not in fields.values()])
+    if date_spec:
+        sample_dates = [extract_field(s, date_spec) for s in samples]
+        non_empty_dates = [d for d in sample_dates if d]
+        is_iso = bool(non_empty_dates) and all(
+            re.match(r"^\d{4}-\d{2}-\d{2}$", d) for d in non_empty_dates
+        )
+        fields["published_at" if is_iso else "date_label"] = date_spec
+
+    summary_spec = best_spec([sm for sm in summary_candidates if sm not in fields.values()])
+    if summary_spec:
+        fields["summary"] = summary_spec
+
+    tags_spec = best_spec([tg for tg in tags_candidates if tg not in fields.values()])
+    if tags_spec:
+        fields["meta"] = tags_spec
+
+    # Ensure required_fields matches fields actually populated on samples
+    req_fields: list[str] = []
+    if "title" in fields:
+        req_fields.append("title")
+    if "url" in fields:
+        url_hits = sum(1 for s in samples if extract_field(s, fields["url"]))
+        if url_hits == len(samples):
+            req_fields.append("url")
+    if not req_fields and fields:
+        req_fields = [next(iter(fields.keys()))]
+
+    return fields, req_fields
+
+
+def _recipe_label(item_selector: str, fields: dict[str, str], count: int) -> str:
+    if "price" in fields:
+        return f"Product / Price Cards ({count} items)"
+    if item_selector.startswith("tr") or " > tr" in item_selector:
+        return f"Table / Feed Rows ({count} items)"
+    if "creator" in fields:
+        return f"Author / Directory Cards ({count} items)"
+    if "url" in fields and "title" in fields:
+        return f"Article / Link List ({count} items)"
+    return f"Repeating Group: {item_selector} ({count} items)"
+
+
+def auto_detect_recipes(
+    start_url: str,
+    *,
+    render_mode: str = "http",
+    allow_fixture: bool = False,
+    http_client: httpx.Client | None = None,
+    proxy_url: str | None = None,
+    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
+) -> dict[str, Any]:
+    """Fetch an approved public URL and detect top 2-3 repeating DOM selector recipes (FR02)."""
+    clean_url = start_url.strip()
+    mode = (render_mode or "http").strip().lower()
+    validate_target_url(clean_url, allow_fixture=allow_fixture)
+    parsed = urlparse(clean_url)
+    base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    owns_client = http_client is None
+    client_kwargs: dict[str, Any] = {
+        "headers": DEFAULT_SCRAPER_HEADERS,
+        "follow_redirects": False,
+        "timeout": 15.0,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    client = http_client or httpx.Client(**client_kwargs)
+    try:
+        rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
+        if rp is not None and not rp.can_fetch("*", clean_url):
+            raise ValueError(f"Blocked by robots.txt: {clean_url}")
+        if mode == "js":
+            html, final_url, status_code, content_bytes = render_js_page(
+                clean_url,
+                base_url=base_url,
+                allow_fixture=allow_fixture,
+                proxy_url=proxy_url,
+                js_renderer=js_renderer,
+            )
+            if status_code >= 400:
+                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+        else:
+            response = fetch_with_validated_redirects(
+                client, clean_url, base_url, allow_fixture=allow_fixture
+            )
+            response.raise_for_status()
+            html = response.text
+            final_url = str(response.url)
+            content_bytes = response.content
+            status_code = response.status_code
+    finally:
+        if owns_client:
+            client.close()
+
+    wall = _detect_access_wall(html, final_url, status_code)
+    if wall is not None:
+        raise ValueError(
+            f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
+        )
+
+    selector = Selector(html)
+    next_page_sel = _detect_next_page_selector(selector)
+
+    # Discover repeating sibling groups under each container element
+    candidate_selectors: list[str] = []
+    seen_sel: set[str] = set()
+    body_nodes = selector.css("body")
+    roots = [body_nodes[0]] + selector.css("body *") if body_nodes else selector.css("*")
+
+    for parent in roots[:600]:
+        p_tag = str(getattr(parent, "tag", "") or "").lower()
+        if p_tag in SKIP_CONTAINER_TAGS:
+            continue
+        children = [
+            c
+            for c in (getattr(parent, "children", []) or [])
+            if str(getattr(c, "tag", "") or "").lower() not in SKIP_CONTAINER_TAGS | {"a", "span"}
+        ]
+        if len(children) < 2:
+            continue
+
+        grouped: dict[tuple[str, str | None], list[Any]] = {}
+        for child in children:
+            c_tag = str(getattr(child, "tag", "") or "").lower()
+            if not c_tag:
+                continue
+            cls = _first_good_class(child)
+            grouped.setdefault((c_tag, cls), []).append(child)
+
+        parent_scope = _parent_scope_selector(parent)
+        for (c_tag, cls), grp in grouped.items():
+            if len(grp) < 2:
+                continue
+            if cls:
+                sel = f"{c_tag}.{cls}"
+                matched_global = selector.css(sel)
+                if parent_scope and len(matched_global) > max(len(grp) * 2, len(grp) + 6):
+                    sel = f"{parent_scope} > {c_tag}.{cls}"
+            elif parent_scope and c_tag in {"article", "li", "tr", "div", "blockquote", "section"}:
+                sel = f"{parent_scope} > {c_tag}"
+            elif c_tag in {"article", "blockquote"}:
+                sel = c_tag
+            else:
+                continue
+
+            if sel not in seen_sel:
+                seen_sel.add(sel)
+                candidate_selectors.append(sel)
+
+    scored_recipes: list[tuple[float, dict[str, Any]]] = []
+    for item_sel in candidate_selectors:
+        try:
+            matched = selector.css(item_sel)
+        except Exception:
+            continue
+        if len(matched) < 2:
+            continue
+
+        fields, req_fields = _infer_recipe_fields(matched)
+        if not fields:
+            continue
+
+        # Evaluate sample extraction quality
+        cfg_candidate: dict[str, Any] = {
+            "start_url": final_url,
+            "item_selector": item_sel,
+            "fields": fields,
+            "required_fields": req_fields,
+            "next_page_selector": next_page_sel,
+        }
+        parsed_items, _ = parse_html_items(html, final_url, cfg_candidate)
+        valid_rows = [it["normalized"] for it in parsed_items if it["valid"] and it["normalized"]]
+        sample_rows = [
+            {k: v for k, v in row.items() if v is not None} for row in valid_rows[:5]
+        ]
+        if not sample_rows:
+            sample_rows = [it["raw"] for it in parsed_items[:3]]
+
+        avg_text_len = sum(len((m.get_all_text() or "").strip()) for m in matched[:5]) / min(
+            len(matched), 5
+        )
+        in_nav = _has_ancestor_tag(matched[0], {"nav", "footer"})
+        semantic_bonus = 20.0 if any(h in item_sel.lower() for h in SEMANTIC_GROUP_HINTS) else 0.0
+        if item_sel.startswith("article"):
+            semantic_bonus += 12.0
+        nav_penalty = 45.0 if in_nav else 0.0
+        short_penalty = 20.0 if avg_text_len < 12 else 0.0
+        count_score = min(len(matched), 50) * 1.5
+        field_score = len(fields) * 18.0 + (12.0 if valid_rows else 0.0)
+        total_score = count_score + field_score + semantic_bonus - nav_penalty - short_penalty
+
+        scored_recipes.append(
+            (
+                total_score,
+                {
+                    "label": _recipe_label(item_sel, fields, len(matched)),
+                    "item_selector": item_sel,
+                    "fields": fields,
+                    "required_fields": req_fields,
+                    "next_page_selector": next_page_sel,
+                    "sample_count": len(matched),
+                    "valid_count": len(valid_rows),
+                    "sample_rows": sample_rows,
+                },
+            )
+        )
+
+    scored_recipes.sort(key=lambda pair: pair[0], reverse=True)
+
+    # Deduplicate overlapping wrapper/child recipes (e.g. ol.row > li vs article.product_pod)
+    top_recipes: list[dict[str, Any]] = []
+    seen_signatures: set[tuple[int, str]] = set()
+    for _, rec in scored_recipes:
+        first_title = str((rec["sample_rows"][0] if rec["sample_rows"] else {}).get("title") or "")
+        sig = (rec["sample_count"], first_title[:60])
+        if first_title and sig in seen_signatures:
+            continue
+        seen_signatures.add(sig)
+        top_recipes.append(rec)
+        if len(top_recipes) >= 3:
+            break
+
+    return {
+        "url": final_url,
+        "render_mode": mode,
+        "http_status": status_code,
+        "byte_size": len(content_bytes),
+        "content_hash": hashlib.sha256(content_bytes).hexdigest(),
+        "next_page_selector": next_page_sel,
+        "recipes": top_recipes,
+    }
+
+
 def preview_profile(
     base_url: str,
     configuration: dict[str, Any],
@@ -378,6 +980,24 @@ def preview_profile(
             client.close()
 
     items, next_url = parse_html_items(html, final_url, configuration)
+    wall = _detect_access_wall(html, final_url, status_code)
+    if wall is not None and not items:
+        raise ValueError(
+            f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
+        )
+    max_depth = max(1, min(int(configuration.get("max_depth", 1) or 1), 3))
+    link_selector = str(configuration.get("link_selector") or "").strip()
+    follow_links = (
+        extract_follow_links(
+            html,
+            final_url,
+            base_url,
+            link_selector=link_selector,
+            allow_fixture=allow_fixture,
+        )
+        if max_depth > 1 or link_selector
+        else []
+    )
     valid_count = sum(1 for item in items if item["valid"])
     return {
         "url": final_url,
@@ -390,6 +1010,9 @@ def preview_profile(
         "valid_count": valid_count,
         "invalid_count": len(items) - valid_count,
         "sample_items": items[:10],
+        "max_depth": max_depth,
+        "discovered_links_count": len(follow_links),
+        "sample_discovered_links": follow_links[:10],
     }
 
 
@@ -494,12 +1117,18 @@ def execute_collection_job(
 
     config = profile.configuration
     max_pages = max(1, min(int(config.get("max_pages", 3)), 20))
+    max_depth = max(1, min(int(config.get("max_depth", 1) or 1), 3))
+    link_selector = str(config.get("link_selector") or "").strip()
     proxy_mode = str(config.get("proxy_mode") or "auto")
     render_mode = str(config.get("render_mode") or "http").strip().lower()
     start_url = str(config.get("start_url") or source.base_url).strip()
-    current_url: str | None = job.next_url or start_url
+    initial_url = job.next_url or start_url
     visited: set[str] = set(
         db.scalars(select(RawEvidence.url).where(RawEvidence.job_id == job.id)).all()
+    )
+    url_queue: deque[tuple[str, int]] = deque([(initial_url, 1)]) if initial_url else deque()
+    queued_urls: set[str] = (
+        {canonicalize_url(initial_url, source.base_url)} if initial_url else set()
     )
     seen_dedup_keys: set[str] = set(
         db.scalars(
@@ -512,8 +1141,17 @@ def execute_collection_job(
             job_id=job.id,
             stage="fetching",
             level="info",
-            message=f"Started scraping {start_url} (max_pages={max_pages}, proxy={proxy_mode})",
-            details={"start_url": start_url, "max_pages": max_pages, "proxy_mode": proxy_mode},
+            message=(
+                f"Started scraping {start_url} "
+                f"(max_pages={max_pages}, max_depth={max_depth}, proxy={proxy_mode})"
+            ),
+            details={
+                "start_url": start_url,
+                "max_pages": max_pages,
+                "max_depth": max_depth,
+                "link_selector": link_selector or None,
+                "proxy_mode": proxy_mode,
+            },
             occurred_at=utcnow(),
         )
     )
@@ -530,13 +1168,31 @@ def execute_collection_job(
 
         rp = load_robots_parser(client, source.base_url, allow_fixture=source.is_fixture)
 
-        while current_url and job.pages_fetched < max_pages:
+        while url_queue and job.pages_fetched < max_pages:
             if not _is_attempt_still_owner(db, job.id, attempt):
                 return db.get(CollectionJob, job.id) or job
 
-            canonical_page = canonicalize_url(current_url, source.base_url)
+            raw_next_url, current_depth = url_queue.popleft()
+            canonical_page = canonicalize_url(raw_next_url, source.base_url)
             if canonical_page in visited:
-                break
+                continue
+            try:
+                validate_target_url(canonical_page, allow_fixture=source.is_fixture)
+                if not same_origin(canonical_page, source.base_url):
+                    raise ValueError(f"Blocked cross-origin link: {canonical_page}")
+            except ValueError as sec_exc:
+                db.add(
+                    ExecutionEvent(
+                        job_id=job.id,
+                        stage="fetching",
+                        level="warning",
+                        message=str(sec_exc),
+                        details={"url": canonical_page, "depth": current_depth},
+                        occurred_at=utcnow(),
+                    )
+                )
+                continue
+
             if rp is not None and not rp.can_fetch("*", canonical_page):
                 had_page_error = True
                 job.error_message = f"Blocked by robots.txt: {canonical_page}"
@@ -546,7 +1202,7 @@ def execute_collection_job(
                         stage="fetching",
                         level="warning",
                         message=job.error_message,
-                        details={"url": canonical_page},
+                        details={"url": canonical_page, "depth": current_depth},
                         occurred_at=utcnow(),
                     )
                 )
@@ -567,7 +1223,14 @@ def execute_collection_job(
 
                     proxies = ordered_enabled_proxies(db)
                     if proxy_mode not in {"", "auto"}:
-                        proxies = [p for p in proxies if p.id == proxy_mode or p.name == proxy_mode]
+                        pm_low = proxy_mode.lower()
+                        proxies = [
+                            p
+                            for p in proxies
+                            if p.id == proxy_mode
+                            or p.name == proxy_mode
+                            or pm_low in p.proxy_url.lower()
+                        ]
                     proxy_url = proxies[0].proxy_url if proxies else None
 
                 rendered_html, rendered_url, rendered_status, content_bytes = render_js_page(
@@ -592,6 +1255,7 @@ def execute_collection_job(
                                 "url": canonical_page,
                                 "status": rendered_status,
                                 "render_mode": "js",
+                                "depth": current_depth,
                             },
                             occurred_at=utcnow(),
                         )
@@ -695,6 +1359,26 @@ def execute_collection_job(
             evidence.storage_path = save_capture_bytes(job.id, evidence.id, content_bytes)
 
             items, next_url = parse_html_items(rendered_html, rendered_url, config)
+            wall = _detect_access_wall(rendered_html, rendered_url, rendered_status)
+            if wall is not None and not items:
+                had_page_error = True
+                job.next_url = canonical_page
+                job.error_message = (
+                    f"Stopped cleanly at {wall} ({rendered_url}); no bypass attempted"
+                )
+                db.add(
+                    ExecutionEvent(
+                        job_id=job.id,
+                        stage=wall,
+                        level="warning",
+                        message=job.error_message,
+                        details={"url": rendered_url, "wall": wall, "depth": current_depth},
+                        occurred_at=utcnow(),
+                    )
+                )
+                db.commit()
+                break
+
             page_accepted = 0
             page_quarantined = 0
             for item in items:
@@ -740,8 +1424,33 @@ def execute_collection_job(
                 job.accepted_count += 1
                 page_accepted += 1
 
+            # Enqueue pagination link (same depth) and depth-bounded follow links (FR05)
+            if next_url and same_origin(next_url, source.base_url):
+                try:
+                    canon_next = canonicalize_url(next_url, source.base_url)
+                    if canon_next not in visited and canon_next not in queued_urls:
+                        queued_urls.add(canon_next)
+                        url_queue.appendleft((canon_next, current_depth))
+                except ValueError:
+                    pass
+
+            follow_added = 0
+            if current_depth < max_depth:
+                discovered = extract_follow_links(
+                    rendered_html,
+                    rendered_url,
+                    source.base_url,
+                    link_selector=link_selector,
+                    allow_fixture=source.is_fixture,
+                )
+                for link in discovered:
+                    if link not in visited and link not in queued_urls:
+                        queued_urls.add(link)
+                        url_queue.append((link, current_depth + 1))
+                        follow_added += 1
+
             job.pages_fetched += 1
-            job.next_url = next_url
+            job.next_url = url_queue[0][0] if url_queue else None
             job.lease_expires_at = utcnow() + timedelta(minutes=5)
             db.add(
                 ExecutionEvent(
@@ -751,7 +1460,8 @@ def execute_collection_job(
                     message=(
                         f"Page {job.pages_fetched} captured ({len(content_bytes):,} bytes, "
                         f"accepted={page_accepted}, quarantined={page_quarantined}, "
-                        f"route={used_proxy or 'direct'}, mode={render_mode})"
+                        f"depth={current_depth}/{max_depth}, route={used_proxy or 'direct'}, "
+                        f"mode={render_mode})"
                     ),
                     details={
                         "url": rendered_url,
@@ -759,6 +1469,9 @@ def execute_collection_job(
                         "quarantined": page_quarantined,
                         "proxy": used_proxy or "direct",
                         "render_mode": render_mode,
+                        "depth": current_depth,
+                        "max_depth": max_depth,
+                        "links_queued": follow_added,
                         "rate_limit_wait_ms": rate_wait_ms,
                         "sha256": content_hash[:16],
                     },
@@ -766,7 +1479,6 @@ def execute_collection_job(
                 )
             )
             db.commit()
-            current_url = next_url
 
         if not _is_attempt_still_owner(db, job.id, attempt):
             return db.get(CollectionJob, job.id) or job

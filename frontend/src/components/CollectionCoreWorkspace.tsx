@@ -14,17 +14,22 @@ import {
 } from "recharts";
 import {
   Activity,
+  ArrowUpDown,
   BarChart3,
   CalendarClock,
+  Check,
   CheckCircle2,
   Clock,
   Code2,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
   Eye,
   FileCode2,
+  GitCompareArrows,
   Globe,
+  LayoutGrid,
   Loader2,
   Network,
   Pause,
@@ -32,29 +37,40 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
+  ShieldAlert,
   Sliders,
   Sparkles,
   Square,
+  Table2,
   Trash2,
+  Wand2,
   X,
   Zap,
 } from "lucide-react";
 import {
   api,
   ApiError,
+  type AIInsightItem,
   type AIStatusResponse,
   type CoreOverview,
   type CoreTelemetryOverview,
   type EvidenceDetailItem,
   type JobInspectResponse,
   type JobItem,
-  type PreviewResponse,
   type ProxyFailoverDemoResponse,
   type ProxyItem,
   type ScheduledJobItem,
   type SourceItem,
   type WorkerControlStatus,
 } from "../lib/api";
+import {
+  coreV6Api,
+  type AutoDetectRecipe,
+  type AutoDetectResponse,
+  type CorePreviewV6Response,
+  type JobDiffResponse,
+} from "../lib/coreV6Api";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "./ToastProvider";
 import { Button, Input } from "./ui";
@@ -66,7 +82,109 @@ interface Props {
 
 type CoreTab = "studio" | "inspector" | "schedules" | "telemetry";
 type LauncherMode = "live" | "custom";
-type InspectorTab = "records" | "quarantined" | "events" | "evidences";
+type InspectorTab = "records" | "diff" | "quarantined" | "events" | "evidences" | "ai";
+
+interface StarterRecipe {
+  id: string;
+  titleEn: string;
+  titleZh: string;
+  badge: string;
+  url: string;
+  itemSelector: string;
+  titleSelector: string;
+  urlSelector: string;
+  creatorSelector: string;
+  extraFields: string;
+  requiredFields: string;
+  nextSelector: string;
+  maxPages: string;
+  renderMode: "http" | "js";
+  maxDepth: string;
+  linkSelector: string;
+}
+
+const DOMAIN_STARTER_RECIPES: StarterRecipe[] = [
+  {
+    id: "tech-news",
+    titleEn: "Tech News",
+    titleZh: "科技新聞清單",
+    badge: "HTTP",
+    url: "https://news.ycombinator.com/",
+    itemSelector: "tr.athing",
+    titleSelector: "span.titleline > a",
+    urlSelector: "span.titleline > a::attr(href)",
+    creatorSelector: "",
+    extraFields: "site=span.sitestr",
+    requiredFields: "title,url",
+    nextSelector: "a.morelink",
+    maxPages: "1",
+    renderMode: "http",
+    maxDepth: "1",
+    linkSelector: "",
+  },
+  {
+    id: "ecommerce-books",
+    titleEn: "E-Commerce Price Monitor",
+    titleZh: "電商商品價格監控",
+    badge: "HTTP",
+    url: "https://books.toscrape.com/",
+    itemSelector: "article.product_pod",
+    titleSelector: "h3 > a::attr(title)",
+    urlSelector: "h3 > a::attr(href)",
+    creatorSelector: "",
+    extraFields: "price=p.price_color,availability=p.instock",
+    requiredFields: "title,url",
+    nextSelector: "li.next > a",
+    maxPages: "1",
+    renderMode: "http",
+    maxDepth: "1",
+    linkSelector: "",
+  },
+  {
+    id: "quotes-directory",
+    titleEn: "Public Quotes / Directory",
+    titleZh: "公開名言目錄",
+    badge: "HTTP",
+    url: "https://quotes.toscrape.com/",
+    itemSelector: "div.quote",
+    titleSelector: "span.text",
+    urlSelector: "span > a::attr(href)",
+    creatorSelector: "small.author",
+    extraFields: "tags=div.tags",
+    requiredFields: "title,creator",
+    nextSelector: "li.next > a",
+    maxPages: "1",
+    renderMode: "http",
+    maxDepth: "1",
+    linkSelector: "",
+  },
+  {
+    id: "dynamic-js",
+    titleEn: "Dynamic JS Demo",
+    titleZh: "動態 JS 渲染示範",
+    badge: "JS Browser",
+    url: "https://quotes.toscrape.com/js/",
+    itemSelector: "div.quote",
+    titleSelector: "span.text",
+    urlSelector: "",
+    creatorSelector: "small.author",
+    extraFields: "tags=div.tags",
+    requiredFields: "title,creator",
+    nextSelector: "li.next > a",
+    maxPages: "1",
+    renderMode: "js",
+    maxDepth: "1",
+    linkSelector: "",
+  },
+];
+
+const PIPELINE_STAGES = [
+  { key: "fetch", en: "1. Fetch & Robots", zh: "1. 抓取與 Robots" },
+  { key: "capture", en: "2. SHA-256 Capture", zh: "2. SHA-256 存證" },
+  { key: "validate", en: "3. Schema Validate", zh: "3. 結構驗證" },
+  { key: "dedup", en: "4. Dedup & Diff", zh: "4. 去重與比對" },
+  { key: "done", en: "5. Ready / Export", zh: "5. 完成與匯出" },
+] as const;
 
 function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "—";
@@ -168,29 +286,52 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [customDomainPrompt, setCustomDomainPrompt] = useState("");
   const [customNextSelector, setCustomNextSelector] = useState("a.morelink");
   const [customMaxPages, setCustomMaxPages] = useState("1");
+  const [customMaxDepth, setCustomMaxDepth] = useState("1");
+  const [customLinkSelector, setCustomLinkSelector] = useState("");
   const [customProxyMode, setCustomProxyMode] = useState("direct");
   const [customRenderMode, setCustomRenderMode] = useState<"http" | "js">("http");
+  const [autoDetecting, setAutoDetecting] = useState(false);
+  const [autoDetectResult, setAutoDetectResult] = useState<AutoDetectResponse | null>(null);
   const [previewing, setPreviewing] = useState(false);
-  const [previewResult, setPreviewResult] = useState<PreviewResponse | null>(null);
+  const [previewResult, setPreviewResult] = useState<CorePreviewV6Response | null>(null);
   const [runningCustom, setRunningCustom] = useState(false);
 
-  // Clickable Job Inspector
+  // Clickable Job Inspector & Structured Workbench
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [inspected, setInspected] = useState<JobInspectResponse | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("records");
   const [evidenceModal, setEvidenceModal] = useState<EvidenceDetailItem | null>(null);
+  const [jobDiff, setJobDiff] = useState<JobDiffResponse | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [recordsViewMode, setRecordsViewMode] = useState<"table" | "cards">("table");
+  const [recordSearch, setRecordSearch] = useState("");
+  const [recordSortKey, setRecordSortKey] = useState<"captured_at" | "title" | "creator">("captured_at");
+  const [recordSortDir, setRecordSortDir] = useState<"asc" | "desc">("desc");
+  const [showApiDrawer, setShowApiDrawer] = useState(false);
+  const [apiSnippetLang, setApiSnippetLang] = useState<"curl" | "python">("curl");
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [reclaimingLeases, setReclaimingLeases] = useState(false);
+  const [aiInsights, setAiInsights] = useState<AIInsightItem[]>([]);
 
   const loadJobInspection = useCallback(
     async (jobId: string) => {
       setInspectLoading(true);
+      setDiffLoading(true);
       try {
-        const data = await api.inspectJob(jobId);
+        const [data, diffData, insights] = await Promise.all([
+          api.inspectJob(jobId),
+          coreV6Api.getJobDiff(jobId).catch(() => null),
+          api.listAiInsights().catch(() => [] as AIInsightItem[]),
+        ]);
         setInspected(data);
+        setJobDiff(diffData);
+        setAiInsights(insights.filter((it) => it.job_id === jobId));
       } catch (err) {
         onError(err instanceof ApiError ? err.message : pick("Failed to load job details", "無法載入任務詳情"));
       } finally {
         setInspectLoading(false);
+        setDiffLoading(false);
       }
     },
     [onError, pick]
@@ -269,8 +410,17 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         max_pages: Math.max(1, Math.min(5, Number(liveMaxPages) || 2)),
         proxy_mode: liveProxyMode,
       });
+      let aiMsg = "";
       if (liveAutoAi && res.job.id) {
-        void api.triggerAiAnalyze(res.job.id).catch(() => {});
+        try {
+          const aiRes = await api.triggerAiAnalyze(res.job.id);
+          aiMsg = ` · AI ${aiRes.completed}/${aiRes.total}`;
+        } catch (aiErr) {
+          toast.info(
+            pick("Scrape saved; AI enrichment skipped", "爬蟲完成，AI 分析暫時略過"),
+            aiErr instanceof ApiError ? aiErr.message : undefined
+          );
+        }
       }
       await refreshAll();
       setSelectedJobId(res.job.id);
@@ -278,7 +428,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       await loadJobInspection(res.job.id);
       toast.success(
         pick("Live scrape finished", "即時爬蟲完成"),
-        `${res.accepted_count} ${pick("records captured", "筆已收錄")}`
+        `${res.accepted_count} ${pick("records captured", "筆已收錄")}${aiMsg}`
       );
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : pick("Live scrape failed", "即時爬蟲失敗");
@@ -286,6 +436,87 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       toast.error(msg);
     } finally {
       setRunningLive(false);
+    }
+  };
+
+  const applyStarterRecipe = (recipe: StarterRecipe) => {
+    setLauncherMode("custom");
+    setCustomUrl(recipe.url);
+    setCustomItemSelector(recipe.itemSelector);
+    setCustomTitleSelector(recipe.titleSelector);
+    setCustomUrlSelector(recipe.urlSelector);
+    setCustomCreatorSelector(recipe.creatorSelector);
+    setCustomExtraFields(recipe.extraFields);
+    setCustomRequiredFields(recipe.requiredFields);
+    setCustomNextSelector(recipe.nextSelector);
+    setCustomMaxPages(recipe.maxPages);
+    setCustomRenderMode(recipe.renderMode);
+    setCustomMaxDepth(recipe.maxDepth);
+    setCustomLinkSelector(recipe.linkSelector);
+    setPreviewResult(null);
+    setAutoDetectResult(null);
+    toast.info(
+      pick(`Loaded "${recipe.titleEn}" recipe`, `已載入「${recipe.titleZh}」範本`),
+      recipe.url
+    );
+  };
+
+  const applyDetectedRecipe = (recipe: AutoDetectRecipe) => {
+    const entries = Object.entries(recipe.fields || {});
+    const titleSpec = recipe.fields.title || "";
+    const urlSpec = recipe.fields.url || "";
+    const creatorSpec = recipe.fields.creator || "";
+    const extraPairs = entries
+      .filter(([k]) => k !== "title" && k !== "url" && k !== "creator")
+      .map(([k, v]) => `${k}=${v}`);
+
+    setCustomItemSelector(recipe.item_selector);
+    setCustomTitleSelector(titleSpec);
+    setCustomUrlSelector(urlSpec);
+    setCustomCreatorSelector(creatorSpec);
+    setCustomExtraFields(extraPairs.join(","));
+    setCustomRequiredFields(
+      recipe.required_fields && recipe.required_fields.length > 0
+        ? recipe.required_fields.join(",")
+        : titleSpec
+          ? "title"
+          : ""
+    );
+    if (recipe.next_page_selector !== undefined) {
+      setCustomNextSelector(recipe.next_page_selector);
+    }
+    setPreviewResult(null);
+    toast.success(
+      pick(`Applied "${recipe.label}"`, `已套用「${recipe.label}」`),
+      `${recipe.sample_count} ${pick("items matched", "筆元素匹配")}`
+    );
+  };
+
+  const handleAutoDetect = async () => {
+    if (!customUrl.trim()) return;
+    onError(null);
+    setAutoDetecting(true);
+    setAutoDetectResult(null);
+    try {
+      const res = await coreV6Api.autoDetectSelectors({
+        start_url: customUrl.trim(),
+        render_mode: customRenderMode,
+        proxy_mode: customProxyMode,
+      });
+      setAutoDetectResult(res);
+      if (res.recipes.length > 0) {
+        toast.success(
+          pick(`Detected ${res.recipes.length} selector recipe(s)`, `自動偵測到 ${res.recipes.length} 組結構範本`)
+        );
+      } else {
+        toast.info(pick("No repeating DOM groups found on page", "此頁面未偵測到重複結構群組"));
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : pick("Auto-detect failed", "自動偵測失敗");
+      onError(msg);
+      toast.error(msg);
+    } finally {
+      setAutoDetecting(false);
     }
   };
 
@@ -318,13 +549,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     setPreviewResult(null);
     try {
       const reqFields = parseRequiredFields();
-      const res = await api.customScrapePreview({
+      const res = await coreV6Api.customScrapePreview({
         start_url: customUrl.trim(),
         item_selector: customItemSelector.trim(),
         fields: buildCustomFields(),
         required_fields: reqFields.length > 0 ? reqFields : undefined,
         next_page_selector: customNextSelector.trim(),
         max_pages: Math.max(1, Math.min(10, Number(customMaxPages) || 1)),
+        max_depth: Math.max(1, Math.min(3, Number(customMaxDepth) || 1)),
+        link_selector: customLinkSelector.trim(),
         proxy_mode: customProxyMode,
         render_mode: customRenderMode,
       });
@@ -348,14 +581,16 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     setRunningCustom(true);
     try {
       const reqFields = parseRequiredFields();
-      const job = await api.customScrapeRun({
+      const job = await coreV6Api.customScrapeRun({
         start_url: customUrl.trim(),
         item_selector: customItemSelector.trim(),
         fields: buildCustomFields(),
         required_fields: reqFields.length > 0 ? reqFields : undefined,
-        domain_prompt: customDomainPrompt.trim() || undefined,
+        domain_prompt: customDomainPrompt.trim(),
         next_page_selector: customNextSelector.trim(),
         max_pages: Math.max(1, Math.min(10, Number(customMaxPages) || 1)),
+        max_depth: Math.max(1, Math.min(3, Number(customMaxDepth) || 1)),
+        link_selector: customLinkSelector.trim(),
         proxy_mode: customProxyMode,
         render_mode: customRenderMode,
         run_inline: true,
@@ -381,10 +616,16 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     try {
       const res = await api.setWorkerConcurrency(nextVal);
       await refreshAll();
-      toast.success(
-        pick(`Worker pool set to ${nextVal}x`, `Worker 併發已調整為 ${nextVal}x`),
-        res.message
-      );
+      if (!res.ok) {
+        toast.error(pick("Worker scaling failed", "調整 Worker 失敗"), res.message);
+      } else if (res.adjusted.length === 0) {
+        toast.info(pick("No online Celery workers responded", "目前無線上 Celery Worker 回應"), res.message);
+      } else {
+        toast.success(
+          pick(`Worker pool set to ${nextVal}x`, `Worker 併發已調整為 ${nextVal}x`),
+          res.message
+        );
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : pick("Worker scaling failed", "調整 Worker 失敗");
       onError(msg);
@@ -401,10 +642,16 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       const res = await api.proxyFailoverDemo();
       setFailoverDemo(res);
       await refreshAll();
-      toast.success(
-        pick("Failover completed (A → B)", "Proxy 自動容錯演練完成 (A → B)"),
-        `${pick("Active route:", "目前路由：")} ${res.active_route}`
-      );
+      if (res.ok) {
+        toast.success(
+          pick(`Failover verified → ${res.active_route}`, `容錯切換驗證完成 → ${res.active_route}`),
+          res.failover_triggered
+            ? pick("Primary probe tripped failover cleanly", "已驗證故障節點自動轉移")
+            : pick("Active healthy route confirmed", "目前健康路由運行正常")
+        );
+      } else {
+        toast.error(pick("Failover probe did not find a healthy route", "容錯演練未找到可用路由"));
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : pick("Failover demo failed", "容錯演練失敗");
       toast.error(msg);
@@ -418,6 +665,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     try {
       const res = await api.triggerAiAnalyze(selectedJobId ?? undefined);
       await refreshAll();
+      if (selectedJobId) {
+        await loadJobInspection(selectedJobId);
+      }
       toast.success(
         pick("AI batch enrichment finished", "AI 批次富化完成"),
         `${res.completed} / ${res.total} ${pick("completed", "成功")}`
@@ -426,6 +676,37 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       toast.error(err instanceof ApiError ? err.message : pick("AI batch failed", "AI 批次分析失敗"));
     } finally {
       setRunningAiBatch(false);
+    }
+  };
+
+  const handleReclaimStaleLeases = async () => {
+    setReclaimingLeases(true);
+    try {
+      const res = await coreV6Api.reclaimStaleLeases();
+      await refreshAll();
+      if (res.reclaimed_count > 0) {
+        toast.success(
+          pick(`Reclaimed ${res.reclaimed_count} stale lease(s)`, `已回收 ${res.reclaimed_count} 個逾時租約`),
+          res.reclaimed_job_ids.map((id) => id.slice(0, 8)).join(", ")
+        );
+      } else {
+        toast.info(pick("No stale worker leases found", "目前無逾時失效的 Worker 租約"));
+      }
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Lease reclaim failed", "租約回收失敗"));
+    } finally {
+      setReclaimingLeases(false);
+    }
+  };
+
+  const handleCopyApiSnippet = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSnippet(true);
+      toast.success(pick("Copied API snippet", "已複製 API 程式碼"));
+      window.setTimeout(() => setCopiedSnippet(false), 1800);
+    } catch {
+      toast.error(pick("Clipboard unavailable", "無法存取剪貼簿"));
     }
   };
 
@@ -438,9 +719,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         name: schedName.trim(),
         source_id: schedSourceId,
         interval_minutes: Math.max(1, Number(schedInterval) || 60),
-        keyword_override: schedKeyword.trim() || undefined,
+        keyword_override: isLiveSchedSource ? schedKeyword.trim() || undefined : undefined,
         proxy_mode: schedProxyMode,
-        max_items: Math.max(5, Math.min(80, Number(schedMaxItems) || 30)),
+        max_items: isLiveSchedSource ? Math.max(5, Math.min(80, Number(schedMaxItems) || 30)) : 30,
       });
       await refreshAll();
       toast.success(
@@ -580,6 +861,126 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     ],
     [totalAccepted, totalQuarantined, pick]
   );
+
+  const selectedSchedSource = useMemo(
+    () => sources.find((s) => s.id === schedSourceId) ?? null,
+    [sources, schedSourceId]
+  );
+  const isLiveSchedSource = selectedSchedSource?.name.includes("Live HK KOL") ?? false;
+
+  const filteredSortedRecords = useMemo(() => {
+    const base = inspected?.records ?? [];
+    const q = recordSearch.trim().toLowerCase();
+    const filtered = q
+      ? base.filter((r) => {
+          const hay = `${r.url} ${JSON.stringify(r.payload || {})}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : base;
+    const sorted = [...filtered].sort((a, b) => {
+      let av = "";
+      let bv = "";
+      if (recordSortKey === "title") {
+        av = String(a.payload?.title ?? a.url ?? "").toLowerCase();
+        bv = String(b.payload?.title ?? b.url ?? "").toLowerCase();
+      } else if (recordSortKey === "creator") {
+        av = String(a.payload?.creator ?? "").toLowerCase();
+        bv = String(b.payload?.creator ?? "").toLowerCase();
+      } else {
+        av = a.captured_at;
+        bv = b.captured_at;
+      }
+      const cmp = av.localeCompare(bv);
+      return recordSortDir === "asc" ? cmp : -cmp;
+    });
+    return sorted;
+  }, [inspected?.records, recordSearch, recordSortKey, recordSortDir]);
+
+  const tablePayloadColumns = useMemo(() => {
+    const priority = ["title", "creator", "price", "availability", "views", "site", "tags", "published_at", "summary"];
+    const found = new Set<string>();
+    for (const rec of filteredSortedRecords) {
+      for (const [k, v] of Object.entries(rec.payload || {})) {
+        if (k !== "url" && v !== null && v !== undefined && String(v).trim() !== "") {
+          found.add(k);
+        }
+      }
+    }
+    const ordered = priority.filter((k) => found.has(k));
+    for (const k of Array.from(found).sort()) {
+      if (!ordered.includes(k)) ordered.push(k);
+    }
+    return ordered.length > 0 ? ordered : ["title", "creator"];
+  }, [filteredSortedRecords]);
+
+  const inspectedPipelineStates = useMemo(() => {
+    if (!inspected) return ["idle", "idle", "idle", "idle", "idle"] as const;
+    const st = inspected.job.status;
+    const hasFetch = inspected.events.length > 0 || inspected.job.pages_fetched > 0;
+    const hasCapture = inspected.evidences.length > 0;
+    const hasValidation = inspected.records.length > 0 || inspected.quarantined.length > 0;
+    const hasDedup =
+      inspected.job.accepted_count > 0 ||
+      inspected.job.duplicate_count > 0 ||
+      (jobDiff?.has_previous ?? false);
+    const isWall = inspected.events.some(
+      (e) => e.stage === "login_walled" || e.stage === "captcha_blocked" || e.stage === "circuit_breaker"
+    );
+
+    const s1 = isWall && !hasCapture ? "warn" : hasFetch ? "done" : st === "running" ? "active" : "idle";
+    const s2 = hasCapture ? "done" : hasFetch && st === "running" ? "active" : "idle";
+    const s3 =
+      inspected.quarantined.length > 0
+        ? "warn"
+        : hasValidation
+          ? "done"
+          : hasCapture && st === "running"
+            ? "active"
+            : "idle";
+    const s4 = hasDedup ? "done" : hasValidation ? "active" : "idle";
+    const s5 =
+      st === "completed"
+        ? "done"
+        : st === "partial"
+          ? "warn"
+          : st === "failed" || st === "cancelled"
+            ? "error"
+            : st === "running"
+              ? "active"
+              : "idle";
+    return [s1, s2, s3, s4, s5] as const;
+  }, [inspected, jobDiff]);
+
+  const apiSnippets = useMemo(() => {
+    if (!inspected) return { curl: "", python: "" };
+    const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8000";
+    const jId = inspected.job.id;
+    const sId = inspected.job.source_id;
+    const curl = [
+      `# 1. Fetch validated records (with SHA-256 provenance)`,
+      `curl -s "${origin}/api/core/records?job_id=${jId}" -H "Authorization: Bearer <TOKEN>"`,
+      ``,
+      `# 2. Fetch run-to-run change detection diff`,
+      `curl -s "${origin}/api/core/jobs/${jId}/diff" -H "Authorization: Bearer <TOKEN>"`,
+      ``,
+      `# 3. Trigger re-run for this source`,
+      `curl -s -X POST "${origin}/api/core/jobs" -H "Authorization: Bearer <TOKEN>" \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -d '{"source_id":"${sId}","run_inline":true}'`,
+    ].join("\n");
+    const python = [
+      `import httpx`,
+      ``,
+      `BASE = "${origin}"`,
+      `HEADERS = {"Authorization": "Bearer <TOKEN>"}`,
+      ``,
+      `with httpx.Client(base_url=BASE, headers=HEADERS, timeout=20.0) as client:`,
+      `    records = client.get("/api/core/records", params={"job_id": "${jId}"}).json()`,
+      `    diff = client.get("/api/core/jobs/${jId}/diff").json()`,
+      `    print(f"Captured {len(records)} rows | Added={len(diff['added'])} Changed={len(diff['changed'])}")`,
+    ].join("\n");
+    return { curl, python };
+  }, [inspected]);
 
   return (
     <div className="space-y-6 pb-12">
@@ -761,18 +1162,22 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     </select>
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-[#52525B]">
+                    <label className="text-xs font-medium text-[#52525B]" htmlFor="live-proxy-select">
                       {pick("Proxy Route", "Proxy 路由")}
                     </label>
                     <select
+                      id="live-proxy-select"
                       value={liveProxyMode}
                       onChange={(e) => setLiveProxyMode(e.target.value)}
                       className="h-10 w-full rounded-xl border border-[#E4E4E7] bg-white px-3 text-xs text-[#1D1D1F]"
                     >
                       <option value="auto">{pick("Auto Failover", "自動故障轉移")}</option>
                       <option value="direct">{pick("Direct", "直連")}</option>
-                      <option value="proxy_a">Proxy Node A</option>
-                      <option value="proxy_b">Proxy Node B</option>
+                      {proxies.map((p) => (
+                        <option key={p.id} value={p.name} disabled={!p.is_enabled}>
+                          {p.name}{!p.is_enabled ? ` (${pick("Disabled", "停用")})` : ""}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -808,6 +1213,24 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   </div>
                 </div>
 
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.06] bg-black/[0.02] px-3.5 py-2.5">
+                  <span className="text-[11px] font-medium text-[#52525B]">
+                    {pick("Or try 1-click universal site recipes:", "或一鍵載入跨領域通用網頁範本：")}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {DOMAIN_STARTER_RECIPES.map((rec) => (
+                      <button
+                        key={rec.id}
+                        type="button"
+                        onClick={() => applyStarterRecipe(rec)}
+                        className="rounded-full border border-black/10 bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#1D1D1F] hover:border-[#0071E3] hover:text-[#0071E3] cursor-pointer"
+                      >
+                        {pick(rec.titleEn, rec.titleZh)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   {jobs[0] ? (
                     <button
@@ -836,20 +1259,82 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                 </div>
               </form>
             ) : (
-              <form onSubmit={handleCustomRun} className="space-y-3">
+              <form onSubmit={handleCustomRun} className="space-y-3.5">
+                {/* 4 Domain-Agnostic 1-Click Starter Recipes */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-[#6E6E73]">
+                      {pick("1-Click Starter Recipes (Domain-Agnostic)", "一鍵跨領域通用範本")}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {DOMAIN_STARTER_RECIPES.map((rec) => {
+                      const active = customUrl.trim() === rec.url && customRenderMode === rec.renderMode;
+                      return (
+                        <button
+                          key={rec.id}
+                          type="button"
+                          onClick={() => applyStarterRecipe(rec)}
+                          className={`rounded-2xl border p-2.5 text-left transition cursor-pointer ${
+                            active
+                              ? "border-[#111113] bg-black/[0.04] shadow-xs"
+                              : "border-black/[0.08] bg-white hover:border-black/25"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate text-[11px] font-semibold text-[#1D1D1F]">
+                              {pick(rec.titleEn, rec.titleZh)}
+                            </span>
+                            <span className="shrink-0 rounded-full bg-black/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-[#52525B]">
+                              {rec.badge}
+                            </span>
+                          </div>
+                          <div className="mt-1 truncate font-mono text-[10px] text-[#6E6E73]">
+                            {rec.url.replace("https://", "")}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-[#52525B]">{pick("Target URL", "公開網址")}</label>
-                    <Input
-                      value={customUrl}
-                      onChange={(e) => setCustomUrl(e.target.value)}
-                      className="h-9 rounded-xl bg-white font-mono text-xs"
-                      required
-                    />
+                    <label className="text-xs font-medium text-[#52525B]" htmlFor="custom-url-input">
+                      {pick("Target URL", "公開網址")}
+                    </label>
+                    <div className="flex gap-1.5">
+                      <Input
+                        id="custom-url-input"
+                        value={customUrl}
+                        onChange={(e) => setCustomUrl(e.target.value)}
+                        className="h-9 flex-1 rounded-xl bg-white font-mono text-xs"
+                        required
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={autoDetecting || !customUrl.trim()}
+                        onClick={() => void handleAutoDetect()}
+                        className="h-9 shrink-0 rounded-xl px-3 text-[11px]"
+                        title={pick("No-Code DOM Auto-Detect (FR02)", "免程式碼自動偵測選擇器")}
+                      >
+                        {autoDetecting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="h-3.5 w-3.5 text-[#0071E3]" />
+                        )}
+                        <span>{autoDetecting ? pick("Scanning…", "偵測中…") : pick("Auto-Detect Selectors", "自動偵測選擇器")}</span>
+                      </Button>
+                    </div>
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-[#52525B]">{pick("Item CSS Selector", "列表項目選擇器")}</label>
+                    <label className="text-xs font-medium text-[#52525B]" htmlFor="custom-item-sel">
+                      {pick("Item CSS Selector", "列表項目選擇器")}
+                    </label>
                     <Input
+                      id="custom-item-sel"
                       value={customItemSelector}
                       onChange={(e) => setCustomItemSelector(e.target.value)}
                       className="h-9 rounded-xl bg-white font-mono text-xs"
@@ -858,87 +1343,244 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   </div>
                 </div>
 
+                {autoDetectResult && (
+                  <div className="rounded-2xl border border-sky-200 bg-sky-50/50 p-3 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#1D1D1F]">
+                        {pick(
+                          `Auto-Detected ${autoDetectResult.recipes.length} Candidate Recipe(s)`,
+                          `自動偵測到 ${autoDetectResult.recipes.length} 組候選結構`
+                        )}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#6E6E73]">
+                        HTTP {autoDetectResult.http_status} · {autoDetectResult.content_hash.slice(0, 12)}
+                      </span>
+                    </div>
+                    {autoDetectResult.recipes.length === 0 ? (
+                      <div className="text-[11px] text-[#6E6E73]">
+                        {pick("No repeating DOM container groups found. Try JS Render mode or enter a CSS selector manually.", "未發現重複容器群組，請嘗試切換 JS 瀏覽器渲染或手動輸入選擇器。")}
+                      </div>
+                    ) : (
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        {autoDetectResult.recipes.map((rec, idx) => (
+                          <div
+                            key={`${rec.item_selector}-${idx}`}
+                            className="flex flex-col justify-between rounded-xl border border-black/[0.08] bg-white p-2.5 text-[11px] space-y-1.5"
+                          >
+                            <div>
+                              <div className="font-semibold text-[#1D1D1F]">{rec.label}</div>
+                              <div className="mt-0.5 truncate font-mono text-[10px] text-[#0071E3]">
+                                {rec.item_selector}
+                              </div>
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {Object.keys(rec.fields).map((fk) => (
+                                  <span
+                                    key={fk}
+                                    className="rounded-full bg-black/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-[#52525B]"
+                                  >
+                                    {fk}
+                                  </span>
+                                ))}
+                              </div>
+                              {rec.sample_rows[0] && (
+                                <div className="mt-1.5 line-clamp-2 text-[10px] text-[#6E6E73]">
+                                  {String(
+                                    rec.sample_rows[0].title ||
+                                      Object.values(rec.sample_rows[0])[0] ||
+                                      ""
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => applyDetectedRecipe(rec)}
+                              className="w-full rounded-full bg-[#111113] py-1 text-[10px] font-semibold text-white hover:bg-[#272729] cursor-pointer"
+                            >
+                              {pick("Apply Recipe", "一鍵套用")} ({rec.sample_count})
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid gap-3 sm:grid-cols-3">
-                  <Input
-                    value={customTitleSelector}
-                    onChange={(e) => setCustomTitleSelector(e.target.value)}
-                    placeholder="Title CSS"
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
-                  <Input
-                    value={customUrlSelector}
-                    onChange={(e) => setCustomUrlSelector(e.target.value)}
-                    placeholder="URL CSS (a::attr(href))"
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
-                  <Input
-                    value={customCreatorSelector}
-                    onChange={(e) => setCustomCreatorSelector(e.target.value)}
-                    placeholder={pick("Author CSS (optional)", "作者選擇器 (選填)")}
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-title-sel">
+                      {pick("Title CSS", "標題選擇器")}
+                    </label>
+                    <Input
+                      id="custom-title-sel"
+                      value={customTitleSelector}
+                      onChange={(e) => setCustomTitleSelector(e.target.value)}
+                      placeholder="Title CSS"
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-url-sel">
+                      {pick("Link URL CSS", "連結選擇器")}
+                    </label>
+                    <Input
+                      id="custom-url-sel"
+                      value={customUrlSelector}
+                      onChange={(e) => setCustomUrlSelector(e.target.value)}
+                      placeholder="URL CSS (a::attr(href))"
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-creator-sel">
+                      {pick("Author CSS (optional)", "作者選擇器 (選填)")}
+                    </label>
+                    <Input
+                      id="custom-creator-sel"
+                      value={customCreatorSelector}
+                      onChange={(e) => setCustomCreatorSelector(e.target.value)}
+                      placeholder={pick("Author CSS (optional)", "作者選擇器 (選填)")}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <Input
-                    value={customExtraFields}
-                    onChange={(e) => setCustomExtraFields(e.target.value)}
-                    placeholder={pick("Extra fields: price=.price,rating=.stars", "額外欄位：price=.price,rating=.stars")}
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
-                  <Input
-                    value={customRequiredFields}
-                    onChange={(e) => setCustomRequiredFields(e.target.value)}
-                    placeholder={pick("Required: title,url", "必填欄位：title,url")}
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-extra-fields">
+                      {pick("Extra Fields (key=css,...)", "額外欄位 (key=css,...)")}
+                    </label>
+                    <Input
+                      id="custom-extra-fields"
+                      value={customExtraFields}
+                      onChange={(e) => setCustomExtraFields(e.target.value)}
+                      placeholder={pick("price=.price_color,availability=.instock", "例如：price=.price_color,tags=.tags")}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-req-fields">
+                      {pick("Required Fields", "必填欄位")}
+                    </label>
+                    <Input
+                      id="custom-req-fields"
+                      value={customRequiredFields}
+                      onChange={(e) => setCustomRequiredFields(e.target.value)}
+                      placeholder={pick("Required: title,url", "必填欄位：title,url")}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
                 </div>
 
-                <div className="grid gap-3 sm:grid-cols-4">
-                  <Input
-                    value={customNextSelector}
-                    onChange={(e) => setCustomNextSelector(e.target.value)}
-                    placeholder={pick("Next page CSS", "下一頁選擇器")}
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
-                  <select
-                    value={customProxyMode}
-                    onChange={(e) => setCustomProxyMode(e.target.value)}
-                    className="h-9 rounded-xl border border-[#E4E4E7] bg-white px-3 text-xs"
-                  >
-                    <option value="direct">{pick("Direct", "直連")}</option>
-                    <option value="auto">{pick("Auto Proxy", "自動 Proxy")}</option>
-                    <option value="proxy_a">Proxy A</option>
-                    <option value="proxy_b">Proxy B</option>
-                  </select>
-                  <select
-                    aria-label={pick("Render Mode", "渲染模式")}
-                    value={customRenderMode}
-                    onChange={(e) => setCustomRenderMode(e.target.value as "http" | "js")}
-                    className="h-9 rounded-xl border border-[#E4E4E7] bg-white px-3 text-xs"
-                  >
-                    <option value="http">{pick("Static HTTP", "靜態 HTTP")}</option>
-                    <option value="js">{pick("JS Render (Browser)", "JS 瀏覽器渲染")}</option>
-                  </select>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={customMaxPages}
-                    onChange={(e) => setCustomMaxPages(e.target.value)}
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
+                <div className="grid gap-2.5 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-next-sel">
+                      {pick("Next Page CSS", "下一頁選擇器")}
+                    </label>
+                    <Input
+                      id="custom-next-sel"
+                      value={customNextSelector}
+                      onChange={(e) => setCustomNextSelector(e.target.value)}
+                      placeholder={pick("Next page CSS", "下一頁選擇器")}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-link-sel">
+                      {pick("Follow Link CSS (FR05)", "深層連結選擇器 (選填)")}
+                    </label>
+                    <Input
+                      id="custom-link-sel"
+                      value={customLinkSelector}
+                      onChange={(e) => setCustomLinkSelector(e.target.value)}
+                      placeholder={pick("e.g. a.detail-link (same-origin)", "例如：a.detail-link (限同源)")}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-depth-sel">
+                      {pick("Link Depth (FR05)", "連結跟隨深度")}
+                    </label>
+                    <select
+                      id="custom-depth-sel"
+                      value={customMaxDepth}
+                      onChange={(e) => setCustomMaxDepth(e.target.value)}
+                      className="h-9 w-full rounded-xl border border-[#E4E4E7] bg-white px-2.5 text-xs"
+                    >
+                      <option value="1">{pick("Depth 1 (Page only)", "深度 1 (僅目前層)")}</option>
+                      <option value="2">{pick("Depth 2 (Follow 1 hop)", "深度 2 (跟隨子頁)")}</option>
+                      <option value="3">{pick("Depth 3 (Follow 2 hops)", "深度 3 (兩層追蹤)")}</option>
+                    </select>
+                  </div>
                 </div>
 
-                <Input
-                  value={customDomainPrompt}
-                  onChange={(e) => setCustomDomainPrompt(e.target.value)}
-                  placeholder={pick(
-                    "Custom AI analysis instruction (optional, e.g. Extract property district & price)",
-                    "自訂 AI 解析指令 (選填，例如：提取樓盤地區與售價)"
-                  )}
-                  className="h-9 rounded-xl bg-white text-xs"
-                />
+                <div className="grid gap-2.5 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-proxy-sel">
+                      {pick("Proxy Route", "Proxy 路由")}
+                    </label>
+                    <select
+                      id="custom-proxy-sel"
+                      value={customProxyMode}
+                      onChange={(e) => setCustomProxyMode(e.target.value)}
+                      className="h-9 w-full rounded-xl border border-[#E4E4E7] bg-white px-3 text-xs"
+                    >
+                      <option value="direct">{pick("Direct", "直連")}</option>
+                      <option value="auto">{pick("Auto Proxy", "自動 Proxy")}</option>
+                      {proxies.map((p) => (
+                        <option key={p.id} value={p.name} disabled={!p.is_enabled}>
+                          {p.name}{!p.is_enabled ? ` (${pick("Disabled", "停用")})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-render-sel">
+                      {pick("Render Mode", "渲染模式")}
+                    </label>
+                    <select
+                      id="custom-render-sel"
+                      aria-label={pick("Render Mode", "渲染模式")}
+                      value={customRenderMode}
+                      onChange={(e) => setCustomRenderMode(e.target.value as "http" | "js")}
+                      className="h-9 w-full rounded-xl border border-[#E4E4E7] bg-white px-3 text-xs"
+                    >
+                      <option value="http">{pick("Static HTTP", "靜態 HTTP")}</option>
+                      <option value="js">{pick("JS Render (Browser)", "JS 瀏覽器渲染")}</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-max-pages">
+                      {pick("Max Pages (1–10)", "最多抓取頁數")}
+                    </label>
+                    <Input
+                      id="custom-max-pages"
+                      type="number"
+                      min={1}
+                      max={10}
+                      placeholder="1–10"
+                      value={customMaxPages}
+                      onChange={(e) => setCustomMaxPages(e.target.value)}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[#52525B]" htmlFor="custom-ai-prompt">
+                    {pick("Custom AI Prompt (optional)", "自訂 AI 解析指令 (選填)")}
+                  </label>
+                  <Input
+                    id="custom-ai-prompt"
+                    value={customDomainPrompt}
+                    onChange={(e) => setCustomDomainPrompt(e.target.value)}
+                    placeholder={pick(
+                      "Custom AI analysis instruction (optional, e.g. Summarize pricing & stock status)",
+                      "自訂 AI 解析指令 (選填，例如：摘要商品價格與庫存狀態)"
+                    )}
+                    className="h-9 rounded-xl bg-white text-xs"
+                  />
+                </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                   <Button
@@ -1054,7 +1696,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     className="inline-flex items-center gap-1 rounded-full bg-[#111113] px-3 py-1.5 text-[11px] font-medium text-white transition hover:bg-[#272729] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
                   >
                     {runningFailover ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
-                    {pick("Failover A→B", "演練 A→B")}
+                    {pick("Test Failover", "容錯演練")}
                   </button>
                 </div>
               </div>
@@ -1154,10 +1796,36 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               </div>
             </div>
 
+            {/* 5-Stage Collection Pipeline Overview */}
+            <div className="apple-bento px-5 py-3.5 lg:col-span-12">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[#6E6E73]">
+                  {pick("5-Stage Observable Pipeline", "五階段可觀測採集管線")}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PIPELINE_STAGES.map((st, idx) => (
+                    <div
+                      key={st.key}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F]"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      <span>{pick(st.en, st.zh)}</span>
+                      {idx < PIPELINE_STAGES.length - 1 && (
+                        <span className="text-[#AEAEB2]">→</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
               {sources.map((src) => {
                 const isEditing = editingSourceId === src.id;
-                const reqPerMin = Math.max(1, Math.round(60000 / Math.max(100, src.rate_limit_ms || 1000)));
+                const reqPerMin =
+                  src.rate_limit_ms <= 0
+                    ? 0
+                    : Math.max(1, Math.round(60000 / Math.max(100, src.rate_limit_ms)));
                 return (
                   <div
                     key={src.id}
@@ -1175,7 +1843,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                             setEditingSourceId(null);
                           } else {
                             setEditingSourceId(src.id);
-                            setEditReqPerMin(String(reqPerMin));
+                            setEditReqPerMin(String(reqPerMin || 60));
                             setEditDomainPrompt(src.domain_prompt ?? "");
                           }
                         }}
@@ -1218,7 +1886,10 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                       </div>
                     ) : (
                       <div className="text-[11px] text-[#6E6E73]">
-                        <span className="font-mono text-[#1D1D1F]">{reqPerMin} req/min</span> ·{" "}
+                        <span className="font-mono text-[#1D1D1F]">
+                          {reqPerMin === 0 ? pick("Unlimited (0ms)", "不限速 (0ms)") : `${reqPerMin} req/min`}
+                        </span>{" "}
+                        ·{" "}
                         {src.domain_prompt
                           ? src.domain_prompt.slice(0, 60)
                           : pick("Default creator intelligence prompt", "使用預設分析指令")}
@@ -1237,10 +1908,24 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         <div className="grid gap-5 lg:grid-cols-12">
           {/* Job Queue List (Left 5 cols) */}
           <div className="apple-bento p-5 lg:col-span-5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-[#1D1D1F]">
                 {pick("Crawl Jobs", "爬蟲任務記錄")} ({jobs.length})
               </h3>
+              <button
+                type="button"
+                disabled={reclaimingLeases}
+                onClick={() => void handleReclaimStaleLeases()}
+                className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F] hover:bg-black/[0.04] disabled:opacity-60 cursor-pointer"
+                title={pick("Reclaim stale worker leases (FR13)", "回收逾時 Worker 租約 (FR13)")}
+              >
+                {reclaimingLeases ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <ShieldAlert className="h-3 w-3 text-amber-600" />
+                )}
+                {pick("Reclaim Stale Leases", "回收逾時租約")}
+              </button>
             </div>
             <div className="max-h-[600px] space-y-2 overflow-y-auto pr-1">
               {jobs.map((j) => {
@@ -1280,18 +1965,22 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                         {j.status}
                       </span>
                     </div>
-                    {(j.status === "running" || j.status === "queued" || j.status === "paused") && (
+                    {(j.status === "running" ||
+                      j.status === "queued" ||
+                      j.status === "paused" ||
+                      j.status === "partial") && (
                       <div
                         className="mt-2 flex items-center gap-1.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {j.status === "paused" ? (
+                        {j.status === "paused" || j.status === "partial" ? (
                           <button
                             type="button"
                             onClick={() => void handleControlJob(j.id, "resume")}
-                            className="rounded-full border border-black/10 px-2.5 py-0.5 text-[10px] hover:bg-black/5 cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-full border border-black/10 px-2.5 py-0.5 text-[10px] hover:bg-black/5 cursor-pointer"
                           >
-                            {pick("Resume", "繼續")}
+                            <Play className="h-2.5 w-2.5" />
+                            {pick("Resume", "續傳")}
                           </button>
                         ) : (
                           <button
@@ -1303,14 +1992,16 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                             {pick("Pause", "暫停")}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void handleControlJob(j.id, "cancel")}
-                          className="inline-flex items-center gap-1 rounded-full border border-rose-200 px-2.5 py-0.5 text-[10px] text-rose-600 hover:bg-rose-50 cursor-pointer"
-                        >
-                          <Square className="h-2.5 w-2.5" />
-                          {pick("Cancel", "取消")}
-                        </button>
+                        {j.status !== "partial" && (
+                          <button
+                            type="button"
+                            onClick={() => void handleControlJob(j.id, "cancel")}
+                            className="inline-flex items-center gap-1 rounded-full border border-rose-200 px-2.5 py-0.5 text-[10px] text-rose-600 hover:bg-rose-50 cursor-pointer"
+                          >
+                            <Square className="h-2.5 w-2.5" />
+                            {pick("Cancel", "取消")}
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1339,9 +2030,10 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     </h3>
                     <div className="mt-0.5 font-mono text-[11px] text-[#6E6E73]">
                       {inspected.job.id.slice(0, 12)} · {inspected.job.config_hash.slice(0, 12)}
+                      {inspected.job.error_message ? ` · ${inspected.job.error_message}` : ""}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <a
                       href={`/api/core/records/export?format=csv&job_id=${inspected.job.id}`}
                       className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-white px-3 py-1 text-[11px] font-medium hover:bg-black/[0.03]"
@@ -1355,16 +2047,109 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     >
                       JSON
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => setShowApiDrawer((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-medium transition cursor-pointer ${
+                        showApiDrawer
+                          ? "border-[#111113] bg-[#111113] text-white"
+                          : "border-black/10 bg-white text-[#1D1D1F] hover:bg-black/[0.03]"
+                      }`}
+                    >
+                      <Code2 className="h-3 w-3" />
+                      {pick("Copy API", "API 程式碼")}
+                    </button>
                   </div>
                 </div>
 
-                <div className="inline-flex rounded-full bg-black/[0.04] p-0.5 text-xs">
+                {/* 5-Stage Live Pipeline Indicator */}
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+                  {PIPELINE_STAGES.map((stage, idx) => {
+                    const state = inspectedPipelineStates[idx];
+                    const badgeClass =
+                      state === "done"
+                        ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
+                        : state === "active"
+                          ? "border-sky-200 bg-sky-50 text-sky-800"
+                          : state === "warn"
+                            ? "border-amber-200 bg-amber-50 text-amber-800"
+                            : state === "error"
+                              ? "border-rose-200 bg-rose-50 text-rose-800"
+                              : "border-black/[0.06] bg-black/[0.02] text-[#8E8E93]";
+                    const dotClass =
+                      state === "done"
+                        ? "bg-emerald-500"
+                        : state === "active"
+                          ? "bg-sky-500 animate-pulse"
+                          : state === "warn"
+                            ? "bg-amber-500"
+                            : state === "error"
+                              ? "bg-rose-500"
+                              : "bg-slate-300";
+                    return (
+                      <div
+                        key={stage.key}
+                        className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[10px] font-medium ${badgeClass}`}
+                      >
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                        <span className="truncate">{pick(stage.en, stage.zh)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 1-Click Copy API (curl & Python) Drawer */}
+                {showApiDrawer && (
+                  <div className="rounded-2xl border border-black/10 bg-[#111113] p-3.5 text-white space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex rounded-full bg-white/10 p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setApiSnippetLang("curl")}
+                          className={`rounded-full px-3 py-0.5 font-mono transition cursor-pointer ${
+                            apiSnippetLang === "curl" ? "bg-white text-[#111113]" : "text-white/75"
+                          }`}
+                        >
+                          curl
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setApiSnippetLang("python")}
+                          className={`rounded-full px-3 py-0.5 font-mono transition cursor-pointer ${
+                            apiSnippetLang === "python" ? "bg-white text-[#111113]" : "text-white/75"
+                          }`}
+                        >
+                          Python
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyApiSnippet(apiSnippets[apiSnippetLang])}
+                        className="inline-flex items-center gap-1 rounded-full bg-white/15 px-3 py-1 text-[11px] font-medium text-white hover:bg-white/25 cursor-pointer"
+                      >
+                        {copiedSnippet ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        {copiedSnippet ? pick("Copied", "已複製") : pick("Copy Snippet", "複製指令")}
+                      </button>
+                    </div>
+                    <pre className="max-h-44 overflow-auto font-mono text-[11px] text-emerald-300">
+                      {apiSnippets[apiSnippetLang]}
+                    </pre>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1 rounded-2xl bg-black/[0.04] p-1 text-xs">
                   {(
                     [
                       { id: "records", en: `Records (${inspected.records.length})`, zh: `有效記錄 (${inspected.records.length})` },
+                      {
+                        id: "diff",
+                        en: `Changes (${(jobDiff?.summary.added_count ?? 0) + (jobDiff?.summary.changed_count ?? 0) + (jobDiff?.summary.removed_count ?? 0)})`,
+                        zh: `異動比對 (${(jobDiff?.summary.added_count ?? 0) + (jobDiff?.summary.changed_count ?? 0) + (jobDiff?.summary.removed_count ?? 0)})`,
+                      },
                       { id: "quarantined", en: `Quarantined (${inspected.quarantined.length})`, zh: `異常隔離 (${inspected.quarantined.length})` },
                       { id: "events", en: `Logs (${inspected.events.length})`, zh: `執行日誌 (${inspected.events.length})` },
-                      { id: "evidences", en: `SHA-256 Proofs (${inspected.evidences.length})`, zh: `SHA-256 存證 (${inspected.evidences.length})` },
+                      { id: "evidences", en: `SHA-256 (${inspected.evidences.length})`, zh: `SHA-256 (${inspected.evidences.length})` },
+                      { id: "ai", en: `AI (${aiInsights.length})`, zh: `AI 解析 (${aiInsights.length})` },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1380,27 +2165,273 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   ))}
                 </div>
 
-                <div className="max-h-[480px] space-y-2 overflow-y-auto pr-1">
+                {inspectorTab === "records" && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="relative flex-1 min-w-[180px]">
+                      <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#8E8E93]" />
+                      <Input
+                        value={recordSearch}
+                        onChange={(e) => setRecordSearch(e.target.value)}
+                        placeholder={pick("Filter records by keyword or field…", "搜尋標題、作者、價格或網址…")}
+                        className="h-8 rounded-full bg-white pl-8 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label={pick("Sort records", "排序記錄")}
+                        value={recordSortKey}
+                        onChange={(e) =>
+                          setRecordSortKey(e.target.value as "captured_at" | "title" | "creator")
+                        }
+                        className="h-8 rounded-full border border-[#E4E4E7] bg-white px-2.5 text-[11px]"
+                      >
+                        <option value="captured_at">{pick("Captured At", "抓取時間")}</option>
+                        <option value="title">{pick("Title", "標題")}</option>
+                        <option value="creator">{pick("Creator / Author", "作者")}</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setRecordSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                        className="inline-flex h-8 items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 text-[11px] hover:bg-black/[0.04] cursor-pointer"
+                        title={pick("Toggle sort order", "切換升冪/降冪")}
+                      >
+                        <ArrowUpDown className="h-3 w-3" />
+                        {recordSortDir.toUpperCase()}
+                      </button>
+                      <div className="inline-flex rounded-full border border-black/10 bg-white p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setRecordsViewMode("table")}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] cursor-pointer ${
+                            recordsViewMode === "table" ? "bg-[#111113] text-white" : "text-[#6E6E73]"
+                          }`}
+                        >
+                          <Table2 className="h-3 w-3" />
+                          {pick("Table", "表格")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRecordsViewMode("cards")}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] cursor-pointer ${
+                            recordsViewMode === "cards" ? "bg-[#111113] text-white" : "text-[#6E6E73]"
+                          }`}
+                        >
+                          <LayoutGrid className="h-3 w-3" />
+                          {pick("Cards", "卡片")}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="max-h-[460px] space-y-2 overflow-y-auto pr-1">
                   {inspectorTab === "records" &&
-                    inspected.records.map((r) => (
-                      <div key={r.id} className="rounded-2xl border border-black/[0.06] bg-white p-3 text-xs space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-[#1D1D1F]">
-                            {String(r.payload.title || r.payload.creator || r.url)}
-                          </span>
-                          <a
-                            href={r.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="shrink-0 text-[#0071E3] hover:underline"
+                    (filteredSortedRecords.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-[#6E6E73]">
+                        {pick("No matching accepted records.", "無符合條件的有效記錄。")}
+                      </div>
+                    ) : recordsViewMode === "table" ? (
+                      <div className="overflow-x-auto rounded-2xl border border-black/[0.07] bg-white">
+                        <table className="w-full border-collapse text-left text-[11px]">
+                          <thead className="sticky top-0 bg-[#FAF9F5] text-[10px] uppercase text-[#6E6E73] border-b border-black/[0.06]">
+                            <tr>
+                              {tablePayloadColumns.map((col) => (
+                                <th key={col} className="px-3 py-2 font-semibold whitespace-nowrap">
+                                  {col}
+                                </th>
+                              ))}
+                              <th className="px-3 py-2 font-semibold whitespace-nowrap">url</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-black/[0.05]">
+                            {filteredSortedRecords.map((r) => (
+                              <tr key={r.id} className="hover:bg-black/[0.02]">
+                                {tablePayloadColumns.map((col) => {
+                                  const rawVal = (r.payload as Record<string, unknown>)[col];
+                                  return (
+                                    <td
+                                      key={col}
+                                      className="max-w-[220px] truncate px-3 py-2 text-[#1D1D1F]"
+                                      title={rawVal !== null && rawVal !== undefined ? String(rawVal) : ""}
+                                    >
+                                      {rawVal === null || rawVal === undefined || String(rawVal) === ""
+                                        ? "—"
+                                        : col === "views" && typeof rawVal === "number"
+                                          ? rawVal.toLocaleString()
+                                          : String(rawVal)}
+                                    </td>
+                                  );
+                                })}
+                                <td className="px-3 py-2 whitespace-nowrap">
+                                  <a
+                                    href={r.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 font-mono text-[#0071E3] hover:underline"
+                                  >
+                                    {pick("Open", "開啟")}
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      filteredSortedRecords.map((r) => {
+                        const extraEntries = Object.entries(r.payload || {}).filter(
+                          ([k, v]) =>
+                            k !== "title" &&
+                            k !== "url" &&
+                            v !== null &&
+                            v !== undefined &&
+                            String(v).trim() !== ""
+                        );
+                        return (
+                          <div
+                            key={r.id}
+                            className="rounded-2xl border border-black/[0.06] bg-white p-3 text-xs space-y-1.5"
                           >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </a>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#1D1D1F]">
+                                {String(r.payload.title || r.payload.creator || r.url)}
+                              </span>
+                              <a
+                                href={r.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="shrink-0 text-[#0071E3] hover:underline"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                            </div>
+                            {extraEntries.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {extraEntries.map(([k, v]) => (
+                                  <span
+                                    key={k}
+                                    className="rounded-full bg-black/[0.04] px-2 py-0.5 font-mono text-[10px] text-[#52525B]"
+                                  >
+                                    {k}: {k === "views" && typeof v === "number" ? v.toLocaleString() : String(v)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="font-mono text-[10px] text-[#6E6E73] break-all">{r.url}</div>
+                          </div>
+                        );
+                      })
+                    ))}
+
+                  {inspectorTab === "diff" &&
+                    (diffLoading ? (
+                      <div className="flex items-center justify-center py-10 text-xs text-[#6E6E73]">
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        {pick("Comparing against previous run…", "比對前次執行結果…")}
+                      </div>
+                    ) : !jobDiff || !jobDiff.has_previous ? (
+                      <div className="rounded-2xl border border-black/[0.06] bg-white p-6 text-center text-xs text-[#6E6E73] space-y-1">
+                        <GitCompareArrows className="mx-auto h-5 w-5 text-[#8E8E93]" />
+                        <div className="font-medium text-[#1D1D1F]">
+                          {pick("No previous completed run for this source yet.", "此資料來源尚無前次完成任務可供比對。")}
                         </div>
-                        <div className="font-mono text-[10px] text-[#6E6E73] break-all">
-                          {r.payload.creator ? `${String(r.payload.creator)} · ` : ""}
-                          {r.payload.views ? `${Number(r.payload.views).toLocaleString()} views` : r.url}
+                        <div>
+                          {pick("Run this source again to automatically detect NEW, CHANGED, and REMOVED rows.", "再次執行此來源後，系統將自動標記新增、異動及下架項目。")}
                         </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.06] bg-white px-3.5 py-2.5 text-[11px]">
+                          <span className="font-mono text-[#6E6E73]">
+                            {pick("Baseline:", "基準任務：")} {jobDiff.previous_job_id?.slice(0, 12)}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                            <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                              NEW {jobDiff.summary.added_count}
+                            </span>
+                            <span className="rounded-full bg-amber-50 px-2 py-0.5 text-amber-700">
+                              CHANGED {jobDiff.summary.changed_count}
+                            </span>
+                            <span className="rounded-full bg-rose-50 px-2 py-0.5 text-rose-700">
+                              REMOVED {jobDiff.summary.removed_count}
+                            </span>
+                            <span className="rounded-full bg-black/[0.05] px-2 py-0.5 text-[#52525B]">
+                              UNCHANGED {jobDiff.unchanged_count}
+                            </span>
+                          </div>
+                        </div>
+
+                        {jobDiff.added.map((it) => (
+                          <div key={`add-${it.record_id}`} className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-3 text-xs space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 font-mono text-[9px] font-bold text-white">
+                                  NEW
+                                </span>
+                                <span className="truncate font-semibold text-[#1D1D1F]">
+                                  {String(it.title || it.url)}
+                                </span>
+                              </div>
+                              <a href={it.url} target="_blank" rel="noreferrer" className="text-[#0071E3]">
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                            </div>
+                          </div>
+                        ))}
+
+                        {jobDiff.changed.map((it) => (
+                          <div key={`chg-${it.record_id}`} className="rounded-2xl border border-amber-200 bg-amber-50/50 p-3 text-xs space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="shrink-0 rounded-full bg-amber-500 px-2 py-0.5 font-mono text-[9px] font-bold text-white">
+                                  CHANGED
+                                </span>
+                                <span className="truncate font-semibold text-[#1D1D1F]">
+                                  {String(it.title || it.url)}
+                                </span>
+                              </div>
+                              <a href={it.url} target="_blank" rel="noreferrer" className="text-[#0071E3]">
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                            </div>
+                            <div className="space-y-1 font-mono text-[10px]">
+                              {Object.entries(it.changes).map(([field, delta]) => (
+                                <div key={field} className="flex flex-wrap items-center gap-1.5 text-[#52525B]">
+                                  <span className="font-semibold text-[#1D1D1F]">{field}:</span>
+                                  <span className="rounded bg-rose-100 px-1.5 py-0.5 text-rose-700 line-through">
+                                    {String(delta.old ?? "—")}
+                                  </span>
+                                  <span>→</span>
+                                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-emerald-800">
+                                    {String(delta.new ?? "—")}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+
+                        {jobDiff.removed.map((it) => (
+                          <div key={`rem-${it.record_id}`} className="rounded-2xl border border-rose-200 bg-rose-50/40 p-3 text-xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="shrink-0 rounded-full bg-rose-600 px-2 py-0.5 font-mono text-[9px] font-bold text-white">
+                                REMOVED
+                              </span>
+                              <span className="truncate font-medium text-[#1D1D1F]">
+                                {String(it.title || it.url)}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+
+                        {jobDiff.added.length === 0 &&
+                          jobDiff.changed.length === 0 &&
+                          jobDiff.removed.length === 0 && (
+                            <div className="py-6 text-center text-xs text-[#6E6E73]">
+                              {pick("Zero changes detected since baseline run.", "與基準任務相比無任何異動。")}
+                            </div>
+                          )}
                       </div>
                     ))}
 
@@ -1411,46 +2442,98 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                       </div>
                     ) : (
                       inspected.quarantined.map((q) => (
-                        <div key={q.id} className="rounded-2xl border border-amber-200 bg-amber-50/50 p-3 text-xs">
-                          <div className="font-mono text-[11px] text-amber-800">
+                        <div key={q.id} className="rounded-2xl border border-amber-200 bg-amber-50/50 p-3 text-xs space-y-1.5">
+                          <div className="font-mono text-[11px] font-medium text-amber-800">
                             {q.problems.map((p) => `${p.field}: ${p.reason}`).join(" · ")}
                           </div>
+                          <pre className="max-h-24 overflow-auto rounded-xl bg-white/80 p-2 font-mono text-[10px] text-[#52525B]">
+                            {JSON.stringify(q.raw_payload, null, 2)}
+                          </pre>
                         </div>
                       ))
                     ))}
 
                   {inspectorTab === "events" &&
-                    inspected.events.map((ev) => (
-                      <div key={ev.id} className="rounded-2xl border border-black/[0.06] bg-white px-3 py-2 text-xs">
-                        <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
-                          <span className="font-mono uppercase">{ev.stage}</span>
-                          <span>{new Date(ev.occurred_at).toLocaleTimeString()}</span>
-                        </div>
-                        <div className="mt-0.5 text-[#1D1D1F]">{ev.message}</div>
+                    (inspected.events.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-[#6E6E73]">
+                        {pick("No execution logs yet.", "尚無執行日誌。")}
                       </div>
+                    ) : (
+                      inspected.events.map((ev) => (
+                        <div key={ev.id} className="rounded-2xl border border-black/[0.06] bg-white px-3 py-2 text-xs">
+                          <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                            <span className="font-mono uppercase">{ev.stage}</span>
+                            <span>{new Date(ev.occurred_at).toLocaleTimeString()}</span>
+                          </div>
+                          <div className="mt-0.5 text-[#1D1D1F]">{ev.message}</div>
+                        </div>
+                      ))
                     ))}
 
                   {inspectorTab === "evidences" &&
-                    inspected.evidences.map((ev) => (
-                      <div
-                        key={ev.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.06] bg-white p-3 text-xs"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="break-all font-mono text-[11px] text-[#1D1D1F]">{ev.url}</div>
-                          <div className="break-all font-mono text-[10px] text-emerald-700">
-                            SHA-256: {ev.content_hash}
+                    (inspected.evidences.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-[#6E6E73]">
+                        {pick("No raw HTML captures recorded.", "尚無原始 HTML 存證。")}
+                      </div>
+                    ) : (
+                      inspected.evidences.map((ev) => (
+                        <div
+                          key={ev.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.06] bg-white p-3 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="break-all font-mono text-[11px] text-[#1D1D1F]">{ev.url}</div>
+                            <div className="break-all font-mono text-[10px] text-emerald-700">
+                              SHA-256: {ev.content_hash}
+                            </div>
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectEvidence(ev.id)}
+                            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-black/10 px-3 py-1 text-[11px] font-medium hover:bg-black/[0.04] cursor-pointer"
+                          >
+                            <FileCode2 className="h-3 w-3" />
+                            {pick("Raw HTML", "檢視原文")}
+                          </button>
                         </div>
+                      ))
+                    ))}
+
+                  {inspectorTab === "ai" &&
+                    (aiInsights.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-[#6E6E73] space-y-2">
+                        <div>{pick("No AI insights generated for this job yet.", "此任務尚未產生 AI 語義分析結果。")}</div>
                         <button
                           type="button"
-                          onClick={() => void handleInspectEvidence(ev.id)}
-                          className="shrink-0 inline-flex items-center gap-1 rounded-full border border-black/10 px-3 py-1 text-[11px] font-medium hover:bg-black/[0.04] cursor-pointer"
+                          disabled={runningAiBatch}
+                          onClick={() => void handleRunAiBatch()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-4 py-1.5 text-xs font-medium text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
                         >
-                          <FileCode2 className="h-3 w-3" />
-                          {pick("Raw HTML", "檢視原文")}
+                          {runningAiBatch ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                          {pick("Analyze This Job", "立即 AI 解析此任務")}
                         </button>
                       </div>
+                    ) : (
+                      aiInsights.map((ins) => (
+                        <div key={ins.id} className="rounded-2xl border border-black/[0.06] bg-white p-3 text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#1D1D1F]">{ins.record_title}</span>
+                            <span className="rounded-full bg-black/[0.05] px-2 py-0.5 font-mono text-[10px] text-[#52525B]">
+                              {ins.status} · {ins.model}
+                            </span>
+                          </div>
+                          {ins.summary && <p className="text-[#52525B]">{ins.summary}</p>}
+                          {ins.topics.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {ins.topics.map((tp) => (
+                                <span key={tp} className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] text-sky-700">
+                                  {tp}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))
                     ))}
                 </div>
               </>
@@ -1503,22 +2586,35 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                 </select>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-[#52525B]">
-                  {pick("Search Keyword Override", "自訂搜尋關鍵字")}
-                </label>
-                <Input
-                  value={schedKeyword}
-                  onChange={(e) => setSchedKeyword(e.target.value)}
-                  placeholder={pick("e.g. 香港咖啡店, HK EV News", "例如：香港咖啡店、美妝新品")}
-                  className="h-9 rounded-xl bg-white text-xs"
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
+              {isLiveSchedSource ? (
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-[#52525B]">{pick("Interval", "執行頻率")}</label>
+                  <label className="text-xs font-medium text-[#52525B]" htmlFor="sched-kw-input">
+                    {pick("Search Keyword Override", "自訂搜尋關鍵字")}
+                  </label>
+                  <Input
+                    id="sched-kw-input"
+                    value={schedKeyword}
+                    onChange={(e) => setSchedKeyword(e.target.value)}
+                    placeholder={pick("e.g. 香港咖啡店, HK EV News", "例如：香港咖啡店、美妝新品")}
+                    className="h-9 rounded-xl bg-white text-xs"
+                  />
+                </div>
+              ) : (
+                <div className="rounded-xl bg-black/[0.03] px-3 py-2 text-[11px] text-[#6E6E73]">
+                  {pick(
+                    "Uses this source's pinned CSS selector profile with the selected Proxy route.",
+                    "將使用此來源已鎖定的 CSS 選擇器設定檔與下方指定的 Proxy 路由執行排程。"
+                  )}
+                </div>
+              )}
+
+              <div className={`grid gap-2.5 ${isLiveSchedSource ? "grid-cols-3" : "grid-cols-2"}`}>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[#52525B]" htmlFor="sched-interval-sel">
+                    {pick("Interval", "執行頻率")}
+                  </label>
                   <select
+                    id="sched-interval-sel"
                     value={schedInterval}
                     onChange={(e) => setSchedInterval(e.target.value)}
                     className="h-9 w-full rounded-xl border border-[#E4E4E7] bg-white px-2.5 text-xs"
@@ -1531,29 +2627,40 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-[#52525B]">{pick("Proxy", "Proxy 路由")}</label>
+                  <label className="text-[11px] font-medium text-[#52525B]" htmlFor="sched-proxy-sel">
+                    {pick("Proxy", "Proxy 路由")}
+                  </label>
                   <select
+                    id="sched-proxy-sel"
                     value={schedProxyMode}
                     onChange={(e) => setSchedProxyMode(e.target.value)}
                     className="h-9 w-full rounded-xl border border-[#E4E4E7] bg-white px-2.5 text-xs"
                   >
                     <option value="auto">Auto</option>
                     <option value="direct">Direct</option>
-                    <option value="proxy_a">Node A</option>
-                    <option value="proxy_b">Node B</option>
+                    {proxies.map((p) => (
+                      <option key={p.id} value={p.name} disabled={!p.is_enabled}>
+                        {p.name}{!p.is_enabled ? ` (${pick("Disabled", "停用")})` : ""}
+                      </option>
+                    ))}
                   </select>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-[#52525B]">{pick("Max Items", "抓取上限")}</label>
-                  <Input
-                    type="number"
-                    min={5}
-                    max={80}
-                    value={schedMaxItems}
-                    onChange={(e) => setSchedMaxItems(e.target.value)}
-                    className="h-9 rounded-xl bg-white font-mono text-xs"
-                  />
-                </div>
+                {isLiveSchedSource && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[#52525B]" htmlFor="sched-max-items">
+                      {pick("Max Items", "抓取上限")}
+                    </label>
+                    <Input
+                      id="sched-max-items"
+                      type="number"
+                      min={5}
+                      max={80}
+                      value={schedMaxItems}
+                      onChange={(e) => setSchedMaxItems(e.target.value)}
+                      className="h-9 rounded-xl bg-white font-mono text-xs"
+                    />
+                  </div>
+                )}
               </div>
             </div>
 
