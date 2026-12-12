@@ -86,6 +86,66 @@ export interface CustomScrapeV6RunPayload extends CustomScrapeV6PreviewPayload {
   run_inline?: boolean;
 }
 
+export interface MarkdownScrapeResponse {
+  url: string;
+  title: string;
+  markdown: string;
+  raw_html_bytes: number;
+  markdown_bytes: number;
+  estimated_raw_tokens: number;
+  estimated_md_tokens: number;
+  token_savings_pct: number;
+  content_hash: string;
+  render_mode: "http" | "js";
+  http_status: number;
+}
+
+export interface SiteMapUrlItem {
+  url: string;
+  source: "sitemap" | "page" | string;
+  path: string;
+}
+
+export interface SiteMapResponse {
+  origin: string;
+  start_url: string;
+  sitemap_found: boolean;
+  total_urls: number;
+  urls: SiteMapUrlItem[];
+}
+
+export interface WebhookEndpointItem {
+  id: string;
+  name: string;
+  target_url: string;
+  source_id: string | null;
+  source_name: string | null;
+  events: string[];
+  is_enabled: boolean;
+  last_status_code: number | null;
+  last_triggered_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface WebhookCreatePayload {
+  name: string;
+  target_url: string;
+  source_id?: string | null;
+  events?: string[];
+  is_enabled?: boolean;
+}
+
+export interface WebhookTestResponse {
+  ok: boolean;
+  webhook_id: string;
+  event: string;
+  status_code: number | null;
+  signature: string;
+  error: string | null;
+  webhook: WebhookEndpointItem;
+}
+
 async function v6Request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -128,15 +188,56 @@ export const coreV6Api = {
       body: JSON.stringify(payload),
     }),
 
-  getJobDiff: (jobId: string, previousJobId?: string) =>
-    v6Request<JobDiffResponse>(
-      previousJobId
-        ? `/api/core/jobs/${jobId}/diff?previous_job_id=${encodeURIComponent(previousJobId)}`
-        : `/api/core/jobs/${jobId}/diff`
-    ),
+  getJobDiff: (jobId: string, previousJobId?: string, notifyWebhooks = false) => {
+    const params = new URLSearchParams();
+    if (previousJobId) params.set("previous_job_id", previousJobId);
+    if (notifyWebhooks) params.set("notify_webhooks", "true");
+    const qs = params.toString();
+    return v6Request<JobDiffResponse>(
+      qs ? `/api/core/jobs/${jobId}/diff?${qs}` : `/api/core/jobs/${jobId}/diff`
+    );
+  },
 
   reclaimStaleLeases: () =>
     v6Request<ReclaimStaleResponse>("/api/core/jobs/reclaim-stale", {
+      method: "POST",
+    }),
+
+  scrapeMarkdown: (payload: {
+    start_url: string;
+    render_mode?: "http" | "js";
+    proxy_mode?: string;
+  }) =>
+    v6Request<MarkdownScrapeResponse>("/api/core/scrape/markdown", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  mapSite: (payload: {
+    start_url: string;
+    max_urls?: number;
+    proxy_mode?: string;
+  }) =>
+    v6Request<SiteMapResponse>("/api/core/scrape/map", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listWebhooks: () => v6Request<WebhookEndpointItem[]>("/api/core/webhooks"),
+
+  createWebhook: (payload: WebhookCreatePayload) =>
+    v6Request<WebhookEndpointItem>("/api/core/webhooks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteWebhook: (webhookId: string) =>
+    v6Request<void>(`/api/core/webhooks/${webhookId}`, {
+      method: "DELETE",
+    }),
+
+  testWebhook: (webhookId: string) =>
+    v6Request<WebhookTestResponse>(`/api/core/webhooks/${webhookId}/test`, {
       method: "POST",
     }),
 };

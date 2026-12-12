@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import ipaddress
 import json
 import re
@@ -7,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -28,6 +30,7 @@ from app.models import (
     QuarantinedRecord,
     RawEvidence,
     Source,
+    WebhookEndpoint,
     utcnow,
 )
 
@@ -56,7 +59,12 @@ def validate_target_url(url: str, *, allow_fixture: bool = False) -> None:
         raise ValueError("URL host is required")
     if allow_fixture and host in ALLOWED_FIXTURE_HOSTS:
         return
-    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+    if (
+        host in {"localhost", "127.0.0.1", "::1"}
+        or host in ALLOWED_FIXTURE_HOSTS
+        or host.endswith(".local")
+        or ("." not in host and ":" not in host)
+    ):
         raise ValueError(f"Blocked internal/loopback host: '{host}'")
     try:
         ip = ipaddress.ip_address(host)
@@ -443,10 +451,10 @@ def extract_follow_links(
             continue
         try:
             canonical = canonicalize_url(trimmed, page_url)
+            if not same_origin(canonical, base_url):
+                continue
             validate_target_url(canonical, allow_fixture=allow_fixture)
         except ValueError:
-            continue
-        if not same_origin(canonical, base_url):
             continue
         parsed_path = urlparse(canonical).path.lower()
         if any(parsed_path.endswith(ext) for ext in SKIP_LINK_EXTENSIONS):
@@ -1014,6 +1022,528 @@ def preview_profile(
         "discovered_links_count": len(follow_links),
         "sample_discovered_links": follow_links[:10],
     }
+
+
+MARKDOWN_STRIP_TAGS = {"script", "style", "nav", "footer", "aside", "noscript", "svg"}
+_PRE_STRIP_RE = re.compile(
+    r"<(script|style|noscript|svg)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_SITEMAP_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
+DEFAULT_WEBHOOK_SIGNING_SECRET = "harbourline-core-v7-webhook-secret"
+
+
+class _LLMMarkdownParser(HTMLParser):
+    """Deterministic HTML-to-Markdown converter stripping chrome and boilerplate."""
+
+    def __init__(self, page_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.page_url = page_url
+        self.title_parts: list[str] = []
+        self._in_title = False
+        self._in_head = False
+        self._strip_depth = 0
+        self._chunks: list[str] = []
+        self._list_stack: list[tuple[str, int]] = []
+        self._link_stack: list[tuple[str | None, list[str]]] = []
+        self._in_pre = False
+        self._in_code = False
+        self._in_table = False
+        self._table_rows: list[list[str]] = []
+        self._current_row: list[str] | None = None
+        self._current_cell: list[str] | None = None
+        self._heading_level = 0
+        self._heading_buf: list[str] | None = None
+        self._first_h1 = ""
+
+    def _emit(self, text: str) -> None:
+        if self._current_cell is not None:
+            self._current_cell.append(text)
+        elif self._link_stack:
+            self._link_stack[-1][1].append(text)
+        elif self._heading_buf is not None:
+            self._heading_buf.append(text)
+        else:
+            self._chunks.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "head":
+            self._in_head = True
+            return
+        if t == "title" and self._strip_depth == 0:
+            self._in_title = True
+            return
+        if t in MARKDOWN_STRIP_TAGS:
+            self._strip_depth += 1
+            return
+        if self._strip_depth > 0 or self._in_head:
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._heading_level = int(t[1])
+            self._heading_buf = []
+        elif t == "p":
+            self._emit("\n\n")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._emit("\n\n---\n\n")
+        elif t == "blockquote":
+            self._emit("\n\n> ")
+        elif t == "pre":
+            self._in_pre = True
+            self._emit("\n\n```\n")
+        elif t == "code" and not self._in_pre:
+            self._in_code = True
+            self._emit("`")
+        elif t == "ul":
+            self._list_stack.append(("ul", 0))
+            self._emit("\n")
+        elif t == "ol":
+            self._list_stack.append(("ol", 0))
+            self._emit("\n")
+        elif t == "li":
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            if self._list_stack:
+                kind, idx = self._list_stack[-1]
+                idx += 1
+                self._list_stack[-1] = (kind, idx)
+                marker = f"{idx}. " if kind == "ol" else "- "
+            else:
+                marker = "- "
+            self._emit(f"\n{indent}{marker}")
+        elif t == "a":
+            raw_href = attr_map.get("href", "").strip()
+            resolved: str | None = None
+            if raw_href and not raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                try:
+                    resolved = canonicalize_url(raw_href, self.page_url)
+                except ValueError:
+                    resolved = None
+            self._link_stack.append((resolved, []))
+        elif t == "table":
+            self._in_table = True
+            self._table_rows = []
+        elif t == "tr" and self._in_table:
+            self._current_row = []
+        elif t in {"th", "td"} and self._current_row is not None:
+            self._current_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "head":
+            self._in_head = False
+            return
+        if t == "title":
+            self._in_title = False
+            return
+        if t in MARKDOWN_STRIP_TAGS:
+            self._strip_depth = max(0, self._strip_depth - 1)
+            return
+        if self._strip_depth > 0 or self._in_head:
+            return
+
+        if t in {"h1", "h2", "h3", "h4", "h5", "h6"} and self._heading_buf is not None:
+            heading_text = " ".join("".join(self._heading_buf).split())
+            level = self._heading_level or 1
+            self._heading_buf = None
+            self._heading_level = 0
+            if heading_text:
+                if level == 1 and not self._first_h1:
+                    self._first_h1 = heading_text
+                self._emit(f"\n\n{'#' * level} {heading_text}\n\n")
+        elif t in {"p", "blockquote"}:
+            self._emit("\n\n")
+        elif t == "pre":
+            self._in_pre = False
+            self._emit("\n```\n\n")
+        elif t == "code" and self._in_code:
+            self._in_code = False
+            self._emit("`")
+        elif t in {"ul", "ol"}:
+            if self._list_stack:
+                self._list_stack.pop()
+            self._emit("\n")
+        elif t == "a" and self._link_stack:
+            resolved, buf = self._link_stack.pop()
+            label = " ".join("".join(buf).split())
+            if label and resolved:
+                self._emit(f"[{label}]({resolved})")
+            elif label:
+                self._emit(label)
+        elif t in {"th", "td"} and self._current_cell is not None:
+            cell_text = " ".join("".join(self._current_cell).split()).replace("|", "\\|")
+            self._current_cell = None
+            if self._current_row is not None:
+                self._current_row.append(cell_text)
+        elif t == "tr" and self._current_row is not None:
+            if any(c.strip() for c in self._current_row):
+                self._table_rows.append(self._current_row)
+            self._current_row = None
+        elif t == "table" and self._in_table:
+            self._in_table = False
+            if self._table_rows:
+                col_count = max(len(r) for r in self._table_rows)
+                padded = [r + [""] * (col_count - len(r)) for r in self._table_rows]
+                header = "| " + " | ".join(padded[0]) + " |"
+                sep = "| " + " | ".join(["---"] * col_count) + " |"
+                body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
+                table_md = "\n".join([header, sep, *body])
+                self._chunks.append(f"\n\n{table_md}\n\n")
+            self._table_rows = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        if self._strip_depth > 0 or self._in_head:
+            return
+        if self._in_pre:
+            self._emit(data)
+            return
+        cleaned = re.sub(r"[ \t\r\f\v]+", " ", data)
+        if cleaned.strip():
+            self._emit(cleaned)
+        elif " " in cleaned and self._chunks and not self._chunks[-1].endswith((" ", "\n")):
+            self._emit(" ")
+
+    def get_result(self) -> tuple[str, str]:
+        title = " ".join("".join(self.title_parts).split()) or self._first_h1
+        raw_md = "".join(self._chunks)
+        lines = [line.rstrip() for line in raw_md.splitlines()]
+        collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        return title, collapsed
+
+
+def html_to_llm_markdown(html: str, page_url: str) -> tuple[str, str]:
+    """Strip boilerplate chrome/scripts/styles and convert HTML into clean LLM Markdown."""
+    cleaned_html = _PRE_STRIP_RE.sub("", html or "")
+    parser = _LLMMarkdownParser(page_url)
+    parser.feed(cleaned_html)
+    parser.close()
+    return parser.get_result()
+
+
+def scrape_url_to_markdown(
+    start_url: str,
+    *,
+    render_mode: str = "http",
+    allow_fixture: bool = False,
+    http_client: httpx.Client | None = None,
+    proxy_url: str | None = None,
+    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
+) -> dict[str, Any]:
+    """Fetch an approved public URL and return LLM-ready Markdown + token metrics."""
+    clean_url = start_url.strip()
+    mode = (render_mode or "http").strip().lower()
+    validate_target_url(clean_url, allow_fixture=allow_fixture)
+    parsed = urlparse(clean_url)
+    base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    owns_client = http_client is None
+    client_kwargs: dict[str, Any] = {
+        "headers": DEFAULT_SCRAPER_HEADERS,
+        "follow_redirects": False,
+        "timeout": 15.0,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    client = http_client or httpx.Client(**client_kwargs)
+    try:
+        rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
+        if rp is not None and not rp.can_fetch("*", clean_url):
+            raise ValueError(f"Blocked by robots.txt: {clean_url}")
+        if mode == "js":
+            html, final_url, status_code, content_bytes = render_js_page(
+                clean_url,
+                base_url=base_url,
+                allow_fixture=allow_fixture,
+                proxy_url=proxy_url,
+                js_renderer=js_renderer,
+            )
+            if status_code >= 400:
+                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+        else:
+            response = fetch_with_validated_redirects(
+                client, clean_url, base_url, allow_fixture=allow_fixture
+            )
+            response.raise_for_status()
+            html = response.text
+            final_url = str(response.url)
+            content_bytes = response.content
+            status_code = response.status_code
+    finally:
+        if owns_client:
+            client.close()
+
+    wall = _detect_access_wall(html, final_url, status_code)
+    if wall is not None:
+        raise ValueError(
+            f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
+        )
+
+    title, markdown = html_to_llm_markdown(html, final_url)
+    raw_html_bytes = len(content_bytes)
+    markdown_bytes = len(markdown.encode("utf-8"))
+    estimated_raw_tokens = max(1, (raw_html_bytes + 3) // 4) if raw_html_bytes > 0 else 0
+    estimated_md_tokens = (markdown_bytes + 3) // 4 if markdown_bytes > 0 else 0
+    if estimated_raw_tokens > 0:
+        raw_savings = (1.0 - (estimated_md_tokens / estimated_raw_tokens)) * 100.0
+        token_savings_pct = round(max(0.0, min(100.0, raw_savings)), 1)
+    else:
+        token_savings_pct = 0.0
+
+    return {
+        "url": final_url,
+        "title": title,
+        "markdown": markdown,
+        "raw_html_bytes": raw_html_bytes,
+        "markdown_bytes": markdown_bytes,
+        "estimated_raw_tokens": estimated_raw_tokens,
+        "estimated_md_tokens": estimated_md_tokens,
+        "token_savings_pct": token_savings_pct,
+        "content_hash": hashlib.sha256(content_bytes).hexdigest(),
+        "render_mode": mode,
+        "http_status": status_code,
+    }
+
+
+def map_site_urls(
+    start_url: str,
+    *,
+    max_urls: int = 100,
+    allow_fixture: bool = False,
+    http_client: httpx.Client | None = None,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Discover same-origin site URLs from sitemap.xml and start page <a href> links."""
+    clean_url = start_url.strip()
+    validate_target_url(clean_url, allow_fixture=allow_fixture)
+    capped_max = max(1, min(int(max_urls), 100))
+    parsed = urlparse(clean_url)
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    owns_client = http_client is None
+    client_kwargs: dict[str, Any] = {
+        "headers": DEFAULT_SCRAPER_HEADERS,
+        "follow_redirects": False,
+        "timeout": 15.0,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    client = http_client or httpx.Client(**client_kwargs)
+
+    sitemap_found = False
+    seen: set[str] = set()
+    urls: list[dict[str, str]] = []
+
+    def _add_url(raw_candidate: str, source_label: str, base_for_join: str) -> None:
+        if len(urls) >= capped_max:
+            return
+        try:
+            canonical = canonicalize_url(raw_candidate, base_for_join)
+            if not same_origin(canonical, origin):
+                return
+            validate_target_url(canonical, allow_fixture=allow_fixture)
+        except ValueError:
+            return
+        parsed_c = urlparse(canonical)
+        if any(parsed_c.path.lower().endswith(ext) for ext in SKIP_LINK_EXTENSIONS):
+            return
+        if canonical in seen:
+            return
+        seen.add(canonical)
+        urls.append(
+            {
+                "url": canonical,
+                "source": source_label,
+                "path": parsed_c.path or "/",
+            }
+        )
+
+    final_url = clean_url
+    try:
+        rp = load_robots_parser(client, origin, allow_fixture=allow_fixture)
+        if rp is not None and not rp.can_fetch("*", clean_url):
+            raise ValueError(f"Blocked by robots.txt: {clean_url}")
+
+        # 1. Inspect /sitemap.xml if present
+        sitemap_url = f"{origin}/sitemap.xml"
+        try:
+            sm_res = fetch_with_validated_redirects(
+                client, sitemap_url, origin, allow_fixture=allow_fixture
+            )
+            if sm_res.status_code == 200 and "<loc>" in sm_res.text.lower():
+                sitemap_found = True
+                for loc in _SITEMAP_LOC_RE.findall(sm_res.text):
+                    _add_url(loc.strip(), "sitemap", origin)
+                    if len(urls) >= capped_max:
+                        break
+        except Exception:
+            pass
+
+        # 2. Fetch start_url and extract same-origin <a href> links
+        response = fetch_with_validated_redirects(
+            client, clean_url, origin, allow_fixture=allow_fixture
+        )
+        response.raise_for_status()
+        html = response.text
+        final_url = str(response.url)
+        wall = _detect_access_wall(html, final_url, response.status_code)
+        if wall is not None:
+            raise ValueError(
+                f"Target URL stopped cleanly at {wall}; "
+                "login walls and CAPTCHAs are never bypassed."
+            )
+
+        _add_url(final_url, "page", origin)
+        for link in extract_follow_links(
+            html, final_url, origin, allow_fixture=allow_fixture
+        ):
+            _add_url(link, "page", final_url)
+            if len(urls) >= capped_max:
+                break
+    finally:
+        if owns_client:
+            client.close()
+
+    return {
+        "origin": origin,
+        "start_url": final_url,
+        "sitemap_found": sitemap_found,
+        "total_urls": len(urls),
+        "urls": urls,
+    }
+
+
+def sign_webhook_payload(
+    body_bytes: bytes, secret: str = DEFAULT_WEBHOOK_SIGNING_SECRET
+) -> str:
+    digest = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def dispatch_webhook_event(
+    db: Session,
+    webhook: WebhookEndpoint,
+    event: str,
+    data: dict[str, Any],
+    *,
+    http_client: httpx.Client | None = None,
+    signing_secret: str | None = None,
+) -> dict[str, Any]:
+    """Deliver a signed JSON webhook event with strict SSRF validation and bounded timeout."""
+    validate_target_url(webhook.target_url, allow_fixture=False)
+    payload = {
+        "event": event,
+        "timestamp": utcnow().isoformat(),
+        "webhook_id": webhook.id,
+        "data": data,
+    }
+    body_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = sign_webhook_payload(
+        body_bytes, signing_secret or DEFAULT_WEBHOOK_SIGNING_SECRET
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "X-Platform-Signature": signature,
+        "X-Platform-Event": event,
+    }
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=5.0, follow_redirects=False)
+    status_code: int | None = None
+    error_msg: str | None = None
+    ok = False
+    try:
+        resp = client.post(
+            webhook.target_url,
+            content=body_bytes,
+            headers=headers,
+            follow_redirects=False,
+        )
+        status_code = resp.status_code
+        ok = 200 <= resp.status_code < 300
+        if not ok:
+            error_msg = f"HTTP {resp.status_code}"
+    except Exception as exc:
+        error_msg = str(exc)[:500]
+    finally:
+        if owns_client:
+            client.close()
+
+    webhook.last_status_code = status_code
+    webhook.last_triggered_at = utcnow()
+    webhook.last_error = error_msg
+    db.commit()
+    db.refresh(webhook)
+    return {
+        "ok": ok,
+        "webhook_id": webhook.id,
+        "event": event,
+        "status_code": status_code,
+        "signature": signature,
+        "error": error_msg,
+    }
+
+
+def dispatch_diff_change_webhooks(
+    db: Session,
+    source_id: str,
+    job_id: str,
+    diff_summary: dict[str, Any],
+    *,
+    added: list[dict[str, Any]] | None = None,
+    changed: list[dict[str, Any]] | None = None,
+    http_client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Notify enabled webhooks subscribed to change alerts when added/changed records exist."""
+    if (diff_summary.get("added_count", 0) <= 0) and (diff_summary.get("changed_count", 0) <= 0):
+        return []
+
+    hooks = list(
+        db.scalars(
+            select(WebhookEndpoint).where(
+                WebhookEndpoint.is_enabled.is_(True),
+            )
+        ).all()
+    )
+    results: list[dict[str, Any]] = []
+    for hook in hooks:
+        if hook.source_id is not None and hook.source_id != source_id:
+            continue
+        subscribed = hook.events or []
+        if subscribed and "job.diff.changed" not in subscribed and "*" not in subscribed:
+            continue
+        try:
+            res = dispatch_webhook_event(
+                db,
+                hook,
+                "job.diff.changed",
+                {
+                    "job_id": job_id,
+                    "source_id": source_id,
+                    "summary": diff_summary,
+                    "added_sample": (added or [])[:5],
+                    "changed_sample": (changed or [])[:5],
+                },
+                http_client=http_client,
+            )
+            results.append(res)
+        except Exception as exc:
+            results.append(
+                {
+                    "ok": False,
+                    "webhook_id": hook.id,
+                    "event": "job.diff.changed",
+                    "status_code": None,
+                    "error": str(exc),
+                }
+            )
+    return results
 
 
 def save_capture_bytes(job_id: str, evidence_id: str, content: bytes) -> str:

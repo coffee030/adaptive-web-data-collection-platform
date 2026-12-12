@@ -18,9 +18,13 @@ from app.core.proxies import ordered_enabled_proxies
 from app.core.scraper import (
     auto_detect_recipes,
     compute_config_hash,
+    dispatch_diff_change_webhooks,
+    dispatch_webhook_event,
     execute_collection_job,
+    map_site_urls,
     preview_profile,
     same_origin,
+    scrape_url_to_markdown,
     validate_target_url,
 )
 from app.db import get_db
@@ -37,6 +41,7 @@ from app.models import (
     ScheduledJob,
     Source,
     User,
+    WebhookEndpoint,
     utcnow,
 )
 
@@ -170,6 +175,40 @@ class AutoDetectRequest(BaseModel):
     start_url: str = Field(min_length=8, max_length=1024)
     render_mode: Literal["http", "js"] = "http"
     proxy_mode: str = Field(default="auto", max_length=64)
+
+
+class MarkdownScrapeRequest(BaseModel):
+    start_url: str = Field(min_length=8, max_length=1024)
+    render_mode: Literal["http", "js"] = "http"
+    proxy_mode: str = Field(default="auto", max_length=64)
+
+
+class SiteMapRequest(BaseModel):
+    start_url: str = Field(min_length=8, max_length=1024)
+    max_urls: int = Field(default=100, ge=1, le=100)
+    proxy_mode: str = Field(default="auto", max_length=64)
+
+
+class WebhookCreateRequest(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
+    target_url: str = Field(min_length=8, max_length=512)
+    source_id: str | None = Field(default=None, max_length=36)
+    events: list[str] = Field(default_factory=lambda: ["job.diff.changed", "job.completed"])
+    is_enabled: bool = True
+
+
+class WebhookEndpointItem(BaseModel):
+    id: str
+    name: str
+    target_url: str
+    source_id: str | None
+    source_name: str | None = None
+    events: list[str]
+    is_enabled: bool
+    last_status_code: int | None
+    last_triggered_at: datetime | None
+    last_error: str | None
+    created_at: datetime
 
 
 class CustomScrapePreviewRequest(BaseModel):
@@ -677,6 +716,44 @@ def build_core_router(require_core_user) -> APIRouter:
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    @router.post("/scrape/markdown")
+    def scrape_markdown(
+        payload: MarkdownScrapeRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        start_url = payload.start_url.strip()
+        try:
+            validate_target_url(start_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        try:
+            return scrape_url_to_markdown(
+                start_url,
+                render_mode=payload.render_mode,
+                allow_fixture=False,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.post("/scrape/map")
+    def scrape_site_map(payload: SiteMapRequest, _: CoreUser, db: DbSession) -> dict[str, Any]:
+        start_url = payload.start_url.strip()
+        try:
+            validate_target_url(start_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        try:
+            return map_site_urls(
+                start_url,
+                max_urls=payload.max_urls,
+                allow_fixture=False,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     @router.post("/scrape/custom-preview")
     def custom_url_preview(
         payload: CustomScrapePreviewRequest, _: CoreUser, db: DbSession
@@ -866,6 +943,7 @@ def build_core_router(require_core_user) -> APIRouter:
         _: CoreUser,
         db: DbSession,
         previous_job_id: str | None = Query(default=None),
+        notify_webhooks: bool = Query(default=False),
     ) -> dict[str, Any]:
         job = db.get(CollectionJob, job_id)
         if job is None:
@@ -996,22 +1074,35 @@ def build_core_router(require_core_user) -> APIRouter:
                     }
                 )
 
+        summary_dict = {
+            "added_count": len(added),
+            "changed_count": len(changed),
+            "removed_count": len(removed),
+            "unchanged_count": unchanged_count,
+        }
+        webhook_deliveries: list[dict[str, Any]] = []
+        if notify_webhooks and (added or changed):
+            webhook_deliveries = dispatch_diff_change_webhooks(
+                db,
+                job.source_id,
+                job.id,
+                summary_dict,
+                added=added,
+                changed=changed,
+            )
+
         return {
             "job_id": job.id,
             "source_id": job.source_id,
             "previous_job_id": prev_job.id,
             "previous_created_at": prev_job.created_at.isoformat(),
             "has_previous": True,
-            "summary": {
-                "added_count": len(added),
-                "changed_count": len(changed),
-                "removed_count": len(removed),
-                "unchanged_count": unchanged_count,
-            },
+            "summary": summary_dict,
             "added": added,
             "changed": changed,
             "removed": removed,
             "unchanged_count": unchanged_count,
+            "webhook_deliveries": webhook_deliveries,
         }
 
     @router.post("/jobs/reclaim-stale")
@@ -1740,5 +1831,114 @@ def build_core_router(require_core_user) -> APIRouter:
         db.delete(sched)
         db.commit()
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    def _serialize_webhook(
+        hook: WebhookEndpoint, source_name: str | None = None
+    ) -> WebhookEndpointItem:
+        return WebhookEndpointItem(
+            id=hook.id,
+            name=hook.name,
+            target_url=hook.target_url,
+            source_id=hook.source_id,
+            source_name=source_name,
+            events=list(hook.events or []),
+            is_enabled=hook.is_enabled,
+            last_status_code=hook.last_status_code,
+            last_triggered_at=hook.last_triggered_at,
+            last_error=hook.last_error,
+            created_at=hook.created_at,
+        )
+
+    @router.get("/webhooks", response_model=list[WebhookEndpointItem])
+    def list_webhooks(_: CoreUser, db: DbSession) -> list[WebhookEndpointItem]:
+        hooks = list(
+            db.scalars(select(WebhookEndpoint).order_by(WebhookEndpoint.created_at.desc())).all()
+        )
+        source_ids = list({h.source_id for h in hooks if h.source_id})
+        sources = (
+            {
+                s.id: s.name
+                for s in db.scalars(select(Source).where(Source.id.in_(source_ids))).all()
+            }
+            if source_ids
+            else {}
+        )
+        return [
+            _serialize_webhook(h, sources.get(h.source_id) if h.source_id else None)
+            for h in hooks
+        ]
+
+    @router.post(
+        "/webhooks",
+        response_model=WebhookEndpointItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_webhook(
+        payload: WebhookCreateRequest, _: CoreUser, db: DbSession
+    ) -> WebhookEndpointItem:
+        target_url = payload.target_url.strip()
+        try:
+            validate_target_url(target_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        source_name: str | None = None
+        source_id = (payload.source_id or "").strip() or None
+        if source_id is not None:
+            src = db.get(Source, source_id)
+            if src is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Source not found"
+                )
+            source_name = src.name
+
+        clean_events = [e.strip() for e in (payload.events or []) if e and e.strip()]
+        if not clean_events:
+            clean_events = ["job.diff.changed", "job.completed"]
+
+        hook = WebhookEndpoint(
+            name=payload.name,
+            target_url=target_url,
+            source_id=source_id,
+            events=clean_events,
+            is_enabled=payload.is_enabled,
+        )
+        db.add(hook)
+        db.commit()
+        db.refresh(hook)
+        return _serialize_webhook(hook, source_name)
+
+    @router.delete("/webhooks/{webhook_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_webhook(webhook_id: str, _: CoreUser, db: DbSession) -> Response:
+        hook = db.get(WebhookEndpoint, webhook_id)
+        if hook is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook not found")
+        db.delete(hook)
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.post("/webhooks/{webhook_id}/test")
+    def test_webhook(webhook_id: str, _: CoreUser, db: DbSession) -> dict[str, Any]:
+        hook = db.get(WebhookEndpoint, webhook_id)
+        if hook is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook not found")
+        try:
+            result = dispatch_webhook_event(
+                db,
+                hook,
+                "webhook.test",
+                {
+                    "message": "Collection Core v7 signed webhook test ping",
+                    "webhook_name": hook.name,
+                    "source_id": hook.source_id,
+                },
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        src = db.get(Source, hook.source_id) if hook.source_id else None
+        return {
+            **result,
+            "webhook": _serialize_webhook(hook, src.name if src else None).model_dump(mode="json"),
+        }
 
     return router
