@@ -223,28 +223,79 @@ def parse_view_count(text: str) -> int | None:
 
 
 def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
+    if not html or not html.strip():
+        return None
     selector = Selector(html)
+    decoder = json.JSONDecoder()
+
+    def _try_decode_at(text: str, pos: int) -> dict[str, Any] | None:
+        n = len(text)
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            return None
+        if text[pos] == "{":
+            try:
+                obj, _ = decoder.raw_decode(text, pos)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                return None
+        if text.startswith("JSON.parse(", pos):
+            inner_pos = pos + len("JSON.parse(")
+            while inner_pos < n and text[inner_pos].isspace():
+                inner_pos += 1
+            if inner_pos < n and text[inner_pos] in ('"', "'"):
+                quote_char = text[inner_pos]
+                if quote_char == '"':
+                    try:
+                        decoded_str, _ = decoder.raw_decode(text, inner_pos)
+                        if isinstance(decoded_str, str):
+                            obj = json.loads(decoded_str)
+                            if isinstance(obj, dict):
+                                return obj
+                    except json.JSONDecodeError:
+                        return None
+                else:
+                    # Single-quoted JS string literal e.g. JSON.parse('\x7b...\x7d')
+                    end_idx = inner_pos + 1
+                    while end_idx < n:
+                        ch = text[end_idx]
+                        if ch == "\\" and end_idx + 1 < n:
+                            end_idx += 2
+                            continue
+                        if ch == "'":
+                            break
+                        end_idx += 1
+                    raw_escaped = text[inner_pos + 1 : end_idx]
+                    try:
+                        unescaped = bytes(raw_escaped, "utf-8").decode("unicode_escape")
+                        obj = json.loads(unescaped)
+                        if isinstance(obj, dict):
+                            return obj
+                    except Exception:
+                        return None
+        return None
+
+    for el in selector.css("script#yt-initial-data"):
+        raw = (el.text or "").strip()
+        parsed = _try_decode_at(raw, 0)
+        if parsed is not None:
+            return parsed
+
+    assign_re = re.compile(r"(?:var\s+|window\[['\"])?ytInitialData(?:['\"]\])?\s*=\s*")
     for script in selector.css("script"):
         text = script.text or ""
-        marker = "var ytInitialData = "
-        if marker in text:
-            start = text.index(marker) + len(marker)
-            raw = text[start:].strip()
-            end = raw.find(";</script>")
-            if end != -1:
-                raw = raw[:end]
-            elif raw.endswith(";"):
-                raw = raw[:-1]
-            try:
-                return json.loads(raw)
-            except json.JSONDecodeError:
-                pass
-        match = re.search(r"ytInitialData\s*=\s*(\{.*?\});", text, re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group(1))
-            except json.JSONDecodeError:
-                continue
+        if not text:
+            continue
+        if script.attrib.get("id") == "yt-initial-data":
+            parsed = _try_decode_at(text, 0)
+            if parsed is not None:
+                return parsed
+        for match in assign_re.finditer(text):
+            parsed = _try_decode_at(text, match.end())
+            if parsed is not None:
+                return parsed
     return None
 
 

@@ -531,3 +531,57 @@ def test_optional_youtube_api_key_and_seamless_fallback(
     assert job2.accepted_count == 1
     assert recs2[0].payload["creator"] == "FallbackHK"
     assert recs2[0].payload["title"] == "Fallback Scraper Video"
+
+
+def test_extract_yt_initial_data_variants() -> None:
+    payload = {
+        "contents": {
+            "twoColumnSearchResultsRenderer": {
+                "primaryContents": {
+                    "sectionListRenderer": {
+                        "contents": [
+                            {
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        _make_video_renderer(
+                                            "var01",
+                                            "Variant Video",
+                                            "HK Tester",
+                                            "2 days ago",
+                                        )
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    raw_json = json.dumps(payload)
+
+    # 1. <script id="yt-initial-data" type="application/json">{...}</script>
+    html_script_id = (
+        f'<html><body><script id="yt-initial-data" type="application/json">'
+        f"{raw_json}</script></body></html>"
+    )
+    items1 = parse_youtube_search_html(html_script_id)
+    assert len(items1) == 1
+    assert items1[0]["title"] == "Variant Video"
+
+    # 2. window['ytInitialData'] = {...}; var trailing = 1; (with }; inside JSON)
+    html_window_bracket = (
+        f"<html><body><script>window['ytInitialData'] = {raw_json}; "
+        "var trailing = {a: 1};</script></body></html>"
+    )
+    items2 = parse_youtube_search_html(html_window_bracket)
+    assert len(items2) == 1
+
+    # 3. window["ytInitialData"] = JSON.parse("...");
+    escaped_json = json.dumps(raw_json)
+    html_json_parse = (
+        f'<html><body><script>window["ytInitialData"] = JSON.parse({escaped_json});'
+        "</script></body></html>"
+    )
+    items3 = parse_youtube_search_html(html_json_parse)
+    assert len(items3) == 1
