@@ -1779,7 +1779,7 @@ def parse_natural_language_brief(
     ]
     for fpat in filler_pats:
         residual = re.sub(fpat, " ", residual, flags=re.IGNORECASE)
-    residual = re.sub(r"[,，。．.!！?？:：;；/\\|()（）\[\]{}]+", " ", residual)
+    residual = re.sub(r"[,，、。．.!！?？:：;；/\\|()（）\[\]{}·•+&~]+", " ", residual)
     keyword = re.sub(r"\s+", " ", residual).strip()
     if len(keyword) < 2:
         sub_list = bench.get("subcategories") or []

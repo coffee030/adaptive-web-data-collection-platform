@@ -168,6 +168,26 @@ def test_parse_brief_cantonese_and_english_deterministic_offline(
             "creator_tier",
         }
 
+        res_multi_plat = client.post(
+            "/api/harbourline/parse-brief",
+            json={
+                "brief_text": (
+                    "預算2萬賣$180深水埗點心，一定要香港YouTube、IG、Threads同X，最好近1年微網紅"
+                ),
+            },
+        )
+        assert res_multi_plat.status_code == 200
+        data_mp = res_multi_plat.json()
+        assert data_mp["keyword"] == "深水埗點心"
+        assert data_mp["mandatory_constraints"]["platforms"] == [
+            "YouTube",
+            "Instagram",
+            "Threads",
+            "X",
+        ]
+        assert data_mp["preferences"]["recency_window"] == "12m"
+        assert data_mp["preferences"]["creator_tier"] == "micro"
+
 
 def test_discovery_excludes_fixtures_deduplicates_and_computes_freshness(
     v5_env: sessionmaker[Session],
