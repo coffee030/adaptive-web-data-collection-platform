@@ -1,6 +1,6 @@
 # Adaptive Scalable and Observable Web Data Collection Platform
 
-> **FYP Platform (`v4.0`)** — **Collection Core** + **AI Analysis Layer** + **Harbourline Creator ROI Studio** + **Scoped MCP AI Agent**
+> **FYP Platform (`v5.0`)** — **Collection Core** + **AI Analysis Layer** + **Harbourline Creator ROI Studio** + **Scoped MCP AI Agent**
 
 An adaptive, observable web data collection and commercial decision-making platform built for Hong Kong brands and data engineering teams. It combines a horizontal Celery/`Scrapling` scraping engine (with SHA-256 capture provenance and proxy failover) with **Harbourline**, an editorial bento studio that turns public creator signals and verified commercial quotes into deterministic ROI & budget allocation plans.
 

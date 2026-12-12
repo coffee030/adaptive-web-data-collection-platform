@@ -1,6 +1,6 @@
-# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v4.0` Handover Blueprint)
+# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v5.0` Handover Blueprint)
 
-> Living system specification and teammate handover guide synced to `v4.0` on `main`. See [`FEATURE_MAP.md`](./FEATURE_MAP.md) for how to test every flow and [`AGENTS.md`](./AGENTS.md) for invariants.
+> Living system specification and teammate handover guide synced to `v5.0` on `main`. See [`FEATURE_MAP.md`](./FEATURE_MAP.md) for how to test every flow and [`AGENTS.md`](./AGENTS.md) for invariants.
 
 ## 1. System Architecture (`8-Container Docker Compose`)
 
@@ -34,12 +34,13 @@ flowchart LR
 
 ### A. Harbourline (Brand Advertiser Workspace — Editorial Studio + Bento Craft)
 - **Top Floating Pill Navigation:** `Discover & Build`, `Saved Plans & Actuals`, `Executive Report`, plus bilingual `EN / 繁中` toggle and `AI Agent` drawer (`⌘K` / `Ctrl+K`). Zero machine jargon or operator controls exposed (`403` on `/api/core/*`).
-- **Brief Composer:** 2-level HK industry taxonomy (26+ Google Trends categories + custom industry), topic keyword, campaign budget (`HK$`), **Product Price / AOV (`HK$`)**, **Marketing Objective** (presets or custom goal), target audience, preferred content format, creator tier (`Nano / Micro / Mid / Macro`), and platforms (`YouTube`, `Instagram`, `Threads`, `X`, `HK Media`).
-- **Money-First Discovery & Comparison:** YouTube HK + HK News RSS capture with bounded public social/OpenGraph enrichment (stops cleanly at login/CAPTCHA gates). Shows Est. Spend vs Est. Revenue / Net Profit, AI rationale, dedicated `CreatorProfileView`, and 3-creator side-by-side **PK Compare**.
+- **Dual-Mode Brief Composer (`MKT-02`):** Starts with a 1-sentence Natural-Language Brief box (`POST /api/harbourline/parse-brief`, deterministic Cantonese/English parser + optional LLM polish) separating `mandatory_constraints` vs `preferences` for user confirmation, with 1-click switch to the structured studio form (`26+` Google Trends categories + custom industry, budget, product price/AOV, flexible goal, audience, format, tier, `recency_window`).
+- **Fresh Multi-Platform Discovery & Profiles (`MKT-03`):** YouTube HK search (`sp=` recency filter + post-parse age filtering, zero multi-year leaks by default), bounded parallel official YouTube Channel RSS (`5–15` recent videos + median views per creator), expanded YouTube About social link extraction (top 25 channels / 10 OG probes) + DuckDuckGo public index fallback (strictly stopping at `login_walled`), optional `YOUTUBE_API_KEY`, canonical creator deduplication on `GET /api/harbourline/discovery` (excluding fixtures), `Fresh (<24h) / Aging (1–7d) / Stale (>7d)` badges + `POST /api/harbourline/refresh-stale`, clickable IG/Threads/X links, `CreatorProfileView` multi-video chart, and 3-creator **PK Compare**.
 - **Deterministic Optimization & Tracking (`MKT-08`–`MKT-10`):** Pure Python 0/1 knapsack DP (`optimize_budget_dp`), Track A vs Track B qualification (`qualify_commercial_evidence`), **Enter Actual Quote** upgrade, 30-day cumulative payback curve, saved `campaign_plans` + post-campaign actuals vs predicted ROAS, and printable HTML/CSV exports.
 
 ### B. Collection Core (Operator / Admin Workspace — Apple Light Ceramic Bento)
-- **Active Scrape Launcher:** Toggle between **Keyword Discovery** and **Custom URL CSS Scraper** (extra fields, required fields, depth, proxy mode, `Static HTTP` / `JS Render` fetch mode `FR06`, optional auto-AI).
+- **Active Scrape Launcher:** Toggle between **Keyword Discovery** and **Custom URL CSS Scraper** (extra fields, required fields, depth, proxy mode, `Static HTTP` / `JS Render (Browser)` backed by Playwright Chromium `FR06`, optional auto-AI).
+- **NFR Evaluation Harnesses:** `scripts/benchmark_scaling.py` (`NFR01`), `scripts/benchmark_nfr02_quality.py` (`NFR02`/`NFR03`), and `scripts/benchmark_nfr06_observability.py` (`NFR06`).
 - **Shared Rate Limiting & Crash Recovery (`FR07`, `FR13`, `NFR04`):** Concurrent Celery workers coordinate per-origin spacing via atomic Redis rate slots (`backend/app/core/rate_limit.py`), enforce `lease_expires_at` stale-claim fencing, and run automatic `60s` Beat stale-lease reclamation (`reclaim_stale_jobs` + `POST /api/core/jobs/reclaim-stale`).
 - **Live Controls & Schedules:** Scale Celery concurrency (`1x–8x`), tune per-source rate limits (`req/min`), edit domain AI prompts, toggle/failover `proxy_a` ↔ `proxy_b`, inspect SHA-256 evidence & quarantine reasons, export CSV/JSON, and manage Celery Beat schedules (`0008_v40_schedule_config` + `Inspect Last Job`).
 - **Fixture Policy:** Synthetic benchmark targets (`benchmark_site:8090`) are isolated via `include_fixtures=false` in primary views.
