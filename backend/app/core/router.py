@@ -1596,11 +1596,6 @@ def build_core_router(require_core_user) -> APIRouter:
         source = db.get(Source, payload.source_id)
         if source is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
-        raw_proxy_mode = (payload.proxy_mode or "direct").strip() or "direct"
-        if raw_proxy_mode not in {"auto", "direct"}:
-            resolved_ep = _resolve_proxy_endpoint(db, raw_proxy_mode)
-            if resolved_ep is not None:
-                raw_proxy_mode = resolved_ep.name
         now = utcnow()
         sched = ScheduledJob(
             name=payload.name,
@@ -1608,7 +1603,7 @@ def build_core_router(require_core_user) -> APIRouter:
             interval_minutes=payload.interval_minutes,
             cron_expr=(payload.cron_expr or "").strip() or None,
             keyword_override=(payload.keyword_override or "").strip() or None,
-            proxy_mode=raw_proxy_mode,
+            proxy_mode=(payload.proxy_mode or "direct").strip() or "direct",
             max_items=payload.max_items,
             is_enabled=True,
             next_run_at=now + timedelta(minutes=payload.interval_minutes),

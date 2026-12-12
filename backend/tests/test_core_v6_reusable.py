@@ -616,7 +616,7 @@ def test_proxy_alias_resolution_and_schedule_proxy_honor(
         },
     )
     assert sched_res.status_code == 201
-    assert sched_res.json()["proxy_mode"] == "Proxy B (Failover)"
+    assert sched_res.json()["proxy_mode"] == "proxy_b"
 
     monkeypatch.setattr(
         "app.core.router.execute_collection_job",
