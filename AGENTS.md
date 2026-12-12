@@ -2,11 +2,11 @@
 
 ## Project Identity
 **Adaptive Scalable and Observable Web Data Collection Platform** (`Collection Core` + `Harbourline` + `Scoped MCP`).
-Current production trunk: **`v4.0` on `main`** (legacy `v1` is archived on `archive/v1-legacy`—never port legacy code).
+Current production trunk: **`v7.0` on `main`** (legacy `v1` is archived on `archive/v1-legacy`—never port legacy code).
 
 ## Stack Overview
 - **Frontend (`:3000`):** React 19, TypeScript, Tailwind CSS v4, Framer Motion, Recharts, bilingual i18n (`EN` default + `繁中`), `DESIGN.md`.
-- **Backend (`:8000`):** Python 3.13, FastAPI, Pydantic v2, SQLAlchemy 2.x, Alembic (`0001`–`0008`), Celery + embedded Beat (`-B`), `Scrapling`, OpenRouter/Gemini AI layer, HTTP-only MCP (`backend/mcp_server/`).
+- **Backend (`:8000`):** Python 3.13, FastAPI, Pydantic v2, SQLAlchemy 2.x, Alembic (`0001`–`0009`), Celery + embedded Beat (`-B`), `Scrapling`, Playwright Chromium (`FR06`), OpenRouter/Gemini AI layer, HTTP-only MCP (`backend/mcp_server/`).
 - **Infra:** 8-container Docker Compose (Windows 11 / WSL 2, 8 GB RAM target): `web`, `api`, `redis`, `worker`, `postgres`, `proxy_a`, `proxy_b`, `benchmark_site`.
 
 ## Non-Negotiable FYP Invariants

@@ -1,13 +1,13 @@
-# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v6.0` Handover Blueprint)
+# SPEC.md — Adaptive Scalable and Observable Web Data Collection Platform (`v7.0` Handover Blueprint)
 
-> Living system specification and teammate handover guide synced to `v6.0` on `main`. See [`FEATURE_MAP.md`](./FEATURE_MAP.md) for how to test every flow and [`AGENTS.md`](./AGENTS.md) for invariants.
+> Living system specification and teammate handover guide synced to `v7.0` on `main`. See [`FEATURE_MAP.md`](./FEATURE_MAP.md) for how to test every flow and [`AGENTS.md`](./AGENTS.md) for invariants.
 
 ## 1. System Architecture (`8-Container Docker Compose`)
 
 ```mermaid
 flowchart LR
   User["Browser UI (:3000)<br/>React 19 + Nginx"] --> API["FastAPI (:8000)<br/>RBAC + company_id"]
-  API --> PG[("PostgreSQL 16 (:5432)<br/>Alembic 0001–0008")]
+  API --> PG[("PostgreSQL 16 (:5432)<br/>Alembic 0001–0009")]
   API --> Redis[("Redis 7 (:6379)<br/>Broker & State")]
   Redis --> Worker["Celery + Beat (-B) + Scrapling<br/>Dynamic 1x–8x Prefork Pool"]
   Worker --> PG
@@ -30,18 +30,15 @@ flowchart LR
 
 ---
 
-## 2. Two Workspaces + Scoped AI Agent (`v6.0`)
+## 2. Two Workspaces + Scoped AI Agent (`v7.0`)
 
-### A. Harbourline (Brand Advertiser Workspace — Editorial Studio + Bento Craft)
-- **Top Floating Pill Navigation:** `Discover & Build`, `Saved Plans & Actuals`, `Executive Report`, plus bilingual `EN / 繁中` toggle and `AI Agent` drawer (`⌘K` / `Ctrl+K`). Zero machine jargon or operator controls exposed (`403` on `/api/core/*`).
-- **Dual-Mode Brief Composer (`MKT-02`):** Starts with a 1-sentence Natural-Language Brief box (`POST /api/harbourline/parse-brief`, deterministic Cantonese/English parser + guarded LLM polish) separating `mandatory_constraints` vs `preferences` for confirmation, with 1-click switch to the structured studio form (`26+` Google Trends categories + custom industry, budget, product price/AOV, flexible goal, audience, format, tier, `recency_window`).
-- **Smart Default Ranking, Diagnostics & Sensitivity Lab:** Default-sorts by **Best Fit & Budget** (prioritizing matching tier & under-budget ROI), displays a **Unit-Economics Diagnostic Callout** when first-order Net Profit is negative with concrete break-even levers, and includes an interactive **Sensitivity Lab** (AOV, LTV multiplier `1.0x–4.0x`, Margin %, CTR %, CVR %) computed purely in deterministic Python via `/simulate-plan`.
-- **Fresh Multi-Platform Discovery & Execution Kit (`MKT-03`):** YouTube HK search (`sp=` recency + post-parse filter), bounded parallel official YouTube Channel RSS (`5–15` recent videos), expanded YouTube About links + DuckDuckGo public fallback (stopping cleanly at `login_walled`), optional `YOUTUBE_API_KEY`, canonical creator dedup on `/discovery` (`is_fixture=false`), `Fresh / Aging / Stale` badges + `POST /api/harbourline/refresh-stale`, **1-Click Copy Outreach DM/Email** (Cantonese/English), **Track B Bulk Quote CSV Import** (`POST /api/harbourline/evidence/import-csv`), `CreatorProfileView` chart, and 3-creator **PK Compare**.
-- **Deterministic Optimization & Tracking (`MKT-08`–`MKT-10`):** Pure Python 0/1 knapsack DP (`optimize_budget_dp`), Track A vs Track B qualification (`qualify_commercial_evidence`), **Enter Actual Quote**, 30-day payback curve, saved `campaign_plans` + post-campaign actuals vs predicted ROAS, and HTML/CSV exports.
+### A. Harbourline (Brand Advertiser Workspace — Refero Editorial × Linear 5-Tab Studio)
+- **5-Tab Floating Pill Shell:** `Discover`, `CRM Pipeline`, `ROI & Budget Lab`, `Saved Plans`, `Executive Deck`, plus bilingual `EN / 繁中` toggle and `AI Agent` drawer (`⌘K` / `Ctrl+K`). Zero machine jargon (`403` on `/api/core/*`).
+- **Bulletproof Brief Composer (`MKT-02`):** Handles 1-sentence OR pasted multi-paragraph Markdown AI plans (`brief_text` up to 8,000 chars -> `POST /api/harbourline/parse-brief`), extracting concise 2–5 word YouTube search keywords (`<= 45` chars) and clamping all fields so `/analyze` never 422s.
+- **Authenticity (AQS), Lookalike, Public Emails & CRM (`MKT-03`–`MKT-10`):** Deterministic **AQS (`0–100`, `A–D`)** computed from real RSS video consistency/recency/verifiability, inline card sparklines, **Lookalike Finder** (`POST /api/harbourline/lookalike`), public business `contact_emails` pills, persisted company-scoped **5-column CRM Kanban** (`/api/harbourline/pipeline`, `0009_v70_crm`) with auto-generated UTM links & promo codes (`HL-...`), **Split-Screen ROI & Budget Lab** (5 live sensitivity sliders + Track B CSV import + sticky DP optimizer & 30-day payback chart), `Saved Plans` variance, and printable **Executive Deck**.
 
-### B. Collection Core (Standalone Reusable Operations — Apple Light Ceramic Bento)
-- **No-Code Reusable Scraping (`FR02`, `FR05`, `FR06`):** Independent of Harbourline. Supports **Keyword Discovery**, **4 Domain-Agnostic 1-Click Starter Recipes** (*Tech News*, *E-Commerce Price Monitor*, *Public Quotes*, *Dynamic JS Demo*), **No-Code Auto-Detect Selector** (`POST /api/core/scrape/auto-detect`), **Depth-Bounded Link Following** (`max_depth: 1..3` + `link_selector`, strictly same-origin & `max_pages` bounded), and `Static HTTP` / `JS Render (Browser)` backed by Playwright Chromium.
-- **Structured Workbench, Run-to-Run Diff & API Snippets (`FR14`–`FR15`):** Job Inspector features a 5-stage visual pipeline indicator, **Structured Sortable/Searchable Data Table** (rendering custom `extra_fields` + dynamic CSV export columns), **Run-to-Run Change Detection** (`GET /api/core/jobs/{job_id}/diff`: `NEW` / `CHANGED` / `REMOVED`), **1-Click Copy API (`curl` & Python)** drawer, AI insights tab, and Quarantine raw payload inspection.
+### B. Collection Core (Standalone Reusable Platform — Refero Apple Ceramic × Firecrawl Playground)
+- **3-Tab Command Shell:** `Playground` (Split-Screen: left 4-mode toggle **`Auto-Detect / CSS`** | **`LLM Markdown`** | **`Site Map`** | **`JS Render`** + 4 domain-agnostic starter recipes; right sticky Output Preview **`Table` / `Markdown` / `JSON` / `SHA-256 Proof`** with token-savings % & 1-click Copy MD/API), `Monitors & Webhooks` (recurring schedules + HMAC-signed `WebhookEndpoint` manager `0009_v70_crm` with strict SSRF guard & diff change alerts), and `Jobs & Telemetry` (5-stage pipeline, Job Inspector + Run-to-Run Diff, `1x–8x` concurrency, Proxy A/B failover, `Reclaim Stale Leases`).
 - **NFR Evaluation Harnesses:** `scripts/benchmark_scaling.py` (`NFR01`), `scripts/benchmark_nfr02_quality.py` (`NFR02`/`NFR03`), and `scripts/benchmark_nfr06_observability.py` (`NFR06`).
 - **Shared Rate Limiting & Crash Recovery (`FR07`, `FR13`, `NFR04`):** Concurrent Celery workers coordinate per-origin spacing via atomic Redis rate slots (`backend/app/core/rate_limit.py`), enforce `lease_expires_at` stale-claim fencing, and run automatic `60s` Beat stale-lease reclamation (`reclaim_stale_jobs` + `POST /api/core/jobs/reclaim-stale`).
 - **Live Controls & Schedules:** Scale Celery concurrency (`1x–8x`), tune per-source rate limits (`req/min`), edit domain AI prompts, toggle/failover `proxy_a` ↔ `proxy_b`, inspect SHA-256 evidence & quarantine reasons, export CSV/JSON, and manage Celery Beat schedules (`0008_v40_schedule_config` + `Inspect Last Job`).
