@@ -1,5 +1,6 @@
 import socket
 from datetime import timedelta
+from typing import Any
 
 from celery import Celery
 from celery.signals import worker_ready
@@ -9,6 +10,7 @@ from app.config import settings
 from app.db import SessionLocal
 from app.models import (
     CollectionJob,
+    ExecutionEvent,
     JobStatus,
     ProfileVersion,
     ScheduledJob,
@@ -27,6 +29,10 @@ celery_app.conf.update(
     beat_schedule={
         "dispatch-due-scheduled-jobs": {
             "task": "platform.dispatch_due_scheduled_jobs",
+            "schedule": 60.0,
+        },
+        "reclaim-stale-collection-jobs": {
+            "task": "platform.reclaim_stale_jobs",
             "schedule": 60.0,
         },
     },
@@ -150,6 +156,59 @@ def dispatch_due_scheduled_jobs_task(self) -> dict[str, int]:
     try:
         count = dispatch_due_scheduled_jobs(db, enqueue_async=True)
         return {"dispatched": count}
+    finally:
+        db.close()
+
+
+def reclaim_stale_jobs(db, *, enqueue_async: bool = True) -> list[str]:
+    """Detect RUNNING jobs with expired leases, release their claim, and requeue."""
+    now = utcnow()
+    stale_rows = db.scalars(
+        select(CollectionJob).where(
+            CollectionJob.status == JobStatus.RUNNING.value,
+            CollectionJob.lease_expires_at.is_not(None),
+            CollectionJob.lease_expires_at <= now,
+        )
+    ).all()
+    reclaimed_ids: list[str] = []
+    for job in stale_rows:
+        prev_worker = job.worker_instance_id
+        prev_attempt = job.execution_attempt
+        job.status = JobStatus.QUEUED.value
+        job.lease_expires_at = None
+        job.error_message = "Worker lease expired; requeued for reassignment"
+        job.updated_at = now
+        db.add(
+            ExecutionEvent(
+                job_id=job.id,
+                stage="recovery",
+                level="warning",
+                message=(
+                    f"Reclaimed stale lease from worker '{prev_worker or 'unknown'}' "
+                    f"(attempt {prev_attempt}) and requeued job"
+                ),
+                details={
+                    "previous_worker": prev_worker,
+                    "previous_attempt": prev_attempt,
+                },
+                occurred_at=now,
+            )
+        )
+        reclaimed_ids.append(job.id)
+    if reclaimed_ids:
+        db.commit()
+        if enqueue_async:
+            for job_id in reclaimed_ids:
+                run_collection_job_task.delay(job_id)
+    return reclaimed_ids
+
+
+@celery_app.task(bind=True, name="platform.reclaim_stale_jobs")
+def reclaim_stale_jobs_task(self) -> dict[str, Any]:
+    db = SessionLocal()
+    try:
+        ids = reclaim_stale_jobs(db, enqueue_async=True)
+        return {"reclaimed_count": len(ids), "reclaimed_job_ids": ids}
     finally:
         db.close()
 

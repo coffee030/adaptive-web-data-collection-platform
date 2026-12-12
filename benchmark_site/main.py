@@ -84,7 +84,7 @@ def health() -> dict[str, str]:
 
 @app.get("/robots.txt", response_class=PlainTextResponse)
 def robots() -> str:
-    return "User-agent: *\nAllow: /creators\nDisallow: /private\n"
+    return "User-agent: *\nAllow: /creators\nAllow: /creators-js\nDisallow: /private\n"
 
 
 @app.get("/creators", response_class=HTMLResponse)
@@ -114,5 +114,35 @@ def creators_page(page: int = Query(default=1, ge=1, le=3)) -> str:
     <header><h1>HK Creator Benchmark Listings (Controlled Fixture) — Page {page}</h1></header>
     <main>{"".join(cards)}</main>
     <nav>{next_link}</nav>
+  </body>
+</html>"""
+
+
+@app.get("/creators-js", response_class=HTMLResponse)
+def creators_js_page() -> str:
+    import json
+
+    items_json = json.dumps(PAGES[1], ensure_ascii=False)
+    return f"""<!doctype html>
+<html lang="zh-HK">
+  <head><meta charset="utf-8"><title>Controlled JS Benchmark Publisher</title></head>
+  <body>
+    <header><h1>HK Creator JS-Hydrated Benchmark Fixture</h1></header>
+    <main id="js-root" data-rendered="pending"></main>
+    <script>
+      const items = {items_json};
+      const root = document.getElementById("js-root");
+      root.innerHTML = items.map(item => `
+        <article class="post-card">
+          <h2 class="title">${{item.title}}</h2>
+          <span class="creator">${{item.creator}}</span>
+          <span class="views">${{item.views}}</span>
+          <time class="published-at">${{item.published_at}}</time>
+          <a class="post-url" href="${{item.url}}">Read</a>
+          <p class="summary">${{item.summary}}</p>
+        </article>
+      `).join("");
+      root.dataset.rendered = "true";
+    </script>
   </body>
 </html>"""

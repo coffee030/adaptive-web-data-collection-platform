@@ -39,7 +39,8 @@ flowchart LR
 - **Deterministic Optimization & Tracking (`MKT-08`–`MKT-10`):** Pure Python 0/1 knapsack DP (`optimize_budget_dp`), Track A vs Track B qualification (`qualify_commercial_evidence`), **Enter Actual Quote** upgrade, 30-day cumulative payback curve, saved `campaign_plans` + post-campaign actuals vs predicted ROAS, and printable HTML/CSV exports.
 
 ### B. Collection Core (Operator / Admin Workspace — Apple Light Ceramic Bento)
-- **Active Scrape Launcher:** Toggle between **Keyword Discovery** and **Custom URL CSS Scraper** (extra fields, required fields, depth, proxy mode, optional auto-AI).
+- **Active Scrape Launcher:** Toggle between **Keyword Discovery** and **Custom URL CSS Scraper** (extra fields, required fields, depth, proxy mode, `Static HTTP` / `JS Render` fetch mode `FR06`, optional auto-AI).
+- **Shared Rate Limiting & Crash Recovery (`FR07`, `FR13`, `NFR04`):** Concurrent Celery workers coordinate per-origin spacing via atomic Redis rate slots (`backend/app/core/rate_limit.py`), enforce `lease_expires_at` stale-claim fencing, and run automatic `60s` Beat stale-lease reclamation (`reclaim_stale_jobs` + `POST /api/core/jobs/reclaim-stale`).
 - **Live Controls & Schedules:** Scale Celery concurrency (`1x–8x`), tune per-source rate limits (`req/min`), edit domain AI prompts, toggle/failover `proxy_a` ↔ `proxy_b`, inspect SHA-256 evidence & quarantine reasons, export CSV/JSON, and manage Celery Beat schedules (`0008_v40_schedule_config` + `Inspect Last Job`).
 - **Fixture Policy:** Synthetic benchmark targets (`benchmark_site:8090`) are isolated via `include_fixtures=false` in primary views.
 

@@ -811,6 +811,7 @@ export const api = {
     next_page_selector?: string;
     max_pages?: number;
     proxy_mode?: string;
+    render_mode?: "http" | "js";
   }) =>
     request<PreviewResponse>("/api/core/scrape/custom-preview", {
       method: "POST",
@@ -826,6 +827,7 @@ export const api = {
     next_page_selector?: string;
     max_pages?: number;
     proxy_mode?: string;
+    render_mode?: "http" | "js";
     run_inline?: boolean;
   }) =>
     request<JobItem>("/api/core/scrape/custom-run", {

@@ -4,7 +4,7 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.orm import Session
 
-from app.celery_app import celery_app, run_collection_job_task
+from app.celery_app import celery_app, reclaim_stale_jobs, run_collection_job_task
 from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
 from app.core.proxies import ordered_enabled_proxies
 from app.core.scraper import (
@@ -171,6 +171,7 @@ class CustomScrapePreviewRequest(BaseModel):
     next_page_selector: str = ""
     max_pages: int = Field(default=2, ge=1, le=10)
     proxy_mode: str = Field(default="auto", max_length=64)
+    render_mode: Literal["http", "js"] = "http"
 
 
 class CustomScrapeRunRequest(CustomScrapePreviewRequest):
@@ -651,6 +652,7 @@ def build_core_router(require_core_user) -> APIRouter:
             "next_page_selector": payload.next_page_selector,
             "max_pages": payload.max_pages,
             "proxy_mode": payload.proxy_mode,
+            "render_mode": payload.render_mode,
         }
         if payload.required_fields:
             cfg["required_fields"] = payload.required_fields
@@ -700,6 +702,7 @@ def build_core_router(require_core_user) -> APIRouter:
             "next_page_selector": payload.next_page_selector,
             "max_pages": payload.max_pages,
             "proxy_mode": payload.proxy_mode,
+            "render_mode": payload.render_mode,
         }
         if payload.required_fields:
             cfg["required_fields"] = payload.required_fields
@@ -805,6 +808,11 @@ def build_core_router(require_core_user) -> APIRouter:
                     detail="Task queue broker unavailable",
                 ) from exc
         return _enrich_jobs(db, [job])[0]
+
+    @router.post("/jobs/reclaim-stale")
+    def trigger_reclaim_stale_jobs(_: CoreUser, db: DbSession) -> dict[str, Any]:
+        ids = reclaim_stale_jobs(db, enqueue_async=True)
+        return {"reclaimed_count": len(ids), "reclaimed_job_ids": ids}
 
     @router.post("/jobs/{job_id}/{action}", response_model=JobItem)
     def control_job(job_id: str, action: str, _: CoreUser, db: DbSession) -> JobItem:

@@ -3,6 +3,7 @@ import ipaddress
 import json
 import socket
 import time
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.rate_limit import acquire_origin_rate_slot
 from app.models import (
     AcceptedRecord,
     CollectionJob,
@@ -269,6 +271,60 @@ def parse_html_items(
     return extracted, next_url
 
 
+def render_js_page(
+    target_url: str,
+    *,
+    base_url: str,
+    allow_fixture: bool = False,
+    proxy_url: str | None = None,
+    timeout_ms: int = 12_000,
+    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
+) -> tuple[str, str, int, bytes]:
+    """Render an approved same-origin JS-dependent URL with bounded resources."""
+    validate_target_url(base_url, allow_fixture=allow_fixture)
+    validate_target_url(target_url, allow_fixture=allow_fixture)
+    if not same_origin(target_url, base_url):
+        raise ValueError(f"Blocked cross-origin JS render target: {target_url}")
+
+    bounded_timeout = max(2_000, min(int(timeout_ms), 15_000))
+    if js_renderer is not None:
+        html, final_url, status_code = js_renderer(
+            target_url, proxy_url=proxy_url, timeout_ms=bounded_timeout
+        )
+    else:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise RuntimeError(
+                "JS rendering mode requires Playwright Chromium "
+                "(install optional extra '.[browser]' and run 'playwright install chromium')."
+            ) from exc
+
+        launch_kwargs: dict[str, Any] = {"headless": True}
+        if proxy_url:
+            launch_kwargs["proxy"] = {"server": proxy_url}
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(**launch_kwargs)
+            try:
+                context = browser.new_context(
+                    user_agent=DEFAULT_SCRAPER_HEADERS["User-Agent"],
+                    locale="zh-HK",
+                )
+                page = context.new_page()
+                page.set_default_timeout(bounded_timeout)
+                resp = page.goto(target_url, wait_until="networkidle", timeout=bounded_timeout)
+                status_code = resp.status if resp is not None else 200
+                final_url = page.url
+                html = page.content()
+            finally:
+                browser.close()
+
+    validate_target_url(final_url, allow_fixture=allow_fixture)
+    if not same_origin(final_url, base_url):
+        raise ValueError(f"Blocked cross-origin JS redirect to {final_url}")
+    return html, final_url, status_code, html.encode("utf-8")
+
+
 def preview_profile(
     base_url: str,
     configuration: dict[str, Any],
@@ -276,8 +332,10 @@ def preview_profile(
     allow_fixture: bool = False,
     http_client: httpx.Client | None = None,
     proxy_url: str | None = None,
+    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
 ) -> dict[str, Any]:
     start_url = str(configuration.get("start_url") or base_url).strip()
+    render_mode = str(configuration.get("render_mode") or "http").strip().lower()
     validate_target_url(base_url, allow_fixture=allow_fixture)
     validate_target_url(start_url, allow_fixture=allow_fixture)
     if not same_origin(start_url, base_url):
@@ -296,14 +354,25 @@ def preview_profile(
         rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
         if rp is not None and not rp.can_fetch("*", start_url):
             raise ValueError(f"Blocked by robots.txt: {start_url}")
-        response = fetch_with_validated_redirects(
-            client, start_url, base_url, allow_fixture=allow_fixture
-        )
-        response.raise_for_status()
-        html = response.text
-        final_url = str(response.url)
-        content_bytes = response.content
-        status_code = response.status_code
+        if render_mode == "js":
+            html, final_url, status_code, content_bytes = render_js_page(
+                start_url,
+                base_url=base_url,
+                allow_fixture=allow_fixture,
+                proxy_url=proxy_url,
+                js_renderer=js_renderer,
+            )
+            if status_code >= 400:
+                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+        else:
+            response = fetch_with_validated_redirects(
+                client, start_url, base_url, allow_fixture=allow_fixture
+            )
+            response.raise_for_status()
+            html = response.text
+            final_url = str(response.url)
+            content_bytes = response.content
+            status_code = response.status_code
     finally:
         if owns_client:
             client.close()
@@ -312,6 +381,7 @@ def preview_profile(
     valid_count = sum(1 for item in items if item["valid"])
     return {
         "url": final_url,
+        "render_mode": render_mode,
         "http_status": status_code,
         "byte_size": len(content_bytes),
         "content_hash": hashlib.sha256(content_bytes).hexdigest(),
@@ -398,6 +468,7 @@ def execute_collection_job(
     job_id: str,
     worker_id: str,
     http_client: httpx.Client | None = None,
+    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
 ) -> CollectionJob:
     claimed = _claim_job_atomically(db, job_id, worker_id)
     if claimed is None:
@@ -424,6 +495,7 @@ def execute_collection_job(
     config = profile.configuration
     max_pages = max(1, min(int(config.get("max_pages", 3)), 20))
     proxy_mode = str(config.get("proxy_mode") or "auto")
+    render_mode = str(config.get("render_mode") or "http").strip().lower()
     start_url = str(config.get("start_url") or source.base_url).strip()
     current_url: str | None = job.next_url or start_url
     visited: set[str] = set(
@@ -481,46 +553,51 @@ def execute_collection_job(
                 break
 
             visited.add(canonical_page)
-            if job.pages_fetched > 0 and source.rate_limit_ms > 0:
-                time.sleep(source.rate_limit_ms / 1000.0)
-
-            response, used_proxy = fetch_with_proxy_failover(
-                db,
-                canonical_page,
-                source.base_url,
-                allow_fixture=source.is_fixture,
-                http_client=http_client,
-                proxy_mode=proxy_mode,
-            )
-            backoff_retries = 0
-            while response.status_code in {429, 403} and backoff_retries < 2:
-                backoff_retries += 1
-                retry_after_hdr = response.headers.get("retry-after", "")
-                try:
-                    wait_sec = min(float(retry_after_hdr), 2.0)
-                except ValueError:
-                    wait_sec = 0.2 * (2 ** (backoff_retries - 1))
-                db.add(
-                    ExecutionEvent(
-                        job_id=job.id,
-                        stage="anti_flag",
-                        level="warning",
-                        message=(
-                            f"HTTP {response.status_code} anti-flag response at {canonical_page}; "
-                            f"adaptive backoff {wait_sec:.2f}s (retry {backoff_retries}/2)"
-                        ),
-                        details={
-                            "url": canonical_page,
-                            "status": response.status_code,
-                            "retry": backoff_retries,
-                            "backoff_sec": wait_sec,
-                        },
-                        occurred_at=utcnow(),
-                    )
+            origin_key = urlparse(source.base_url).netloc.lower()
+            rate_wait_ms = 0
+            if http_client is None and source.rate_limit_ms > 0:
+                rate_wait_ms = int(
+                    round(acquire_origin_rate_slot(origin_key, source.rate_limit_ms) * 1000)
                 )
-                db.commit()
-                if http_client is None:
-                    time.sleep(wait_sec)
+
+            if render_mode == "js":
+                proxy_url: str | None = None
+                if http_client is None and proxy_mode != "direct":
+                    from app.core.proxies import ordered_enabled_proxies
+
+                    proxies = ordered_enabled_proxies(db)
+                    if proxy_mode not in {"", "auto"}:
+                        proxies = [p for p in proxies if p.id == proxy_mode or p.name == proxy_mode]
+                    proxy_url = proxies[0].proxy_url if proxies else None
+
+                rendered_html, rendered_url, rendered_status, content_bytes = render_js_page(
+                    canonical_page,
+                    base_url=source.base_url,
+                    allow_fixture=source.is_fixture,
+                    proxy_url=proxy_url,
+                    js_renderer=js_renderer,
+                )
+                used_proxy = proxy_url
+                if rendered_status >= 400:
+                    had_page_error = True
+                    job.next_url = canonical_page
+                    job.error_message = f"HTTP {rendered_status} rendering {canonical_page}"
+                    db.add(
+                        ExecutionEvent(
+                            job_id=job.id,
+                            stage="fetching",
+                            level="error",
+                            message=job.error_message,
+                            details={
+                                "url": canonical_page,
+                                "status": rendered_status,
+                                "render_mode": "js",
+                            },
+                            occurred_at=utcnow(),
+                        )
+                    )
+                    break
+            else:
                 response, used_proxy = fetch_with_proxy_failover(
                     db,
                     canonical_page,
@@ -529,43 +606,85 @@ def execute_collection_job(
                     http_client=http_client,
                     proxy_mode=proxy_mode,
                 )
-
-            if response.status_code >= 400:
-                had_page_error = True
-                job.next_url = canonical_page
-                is_anti_flag = response.status_code in {429, 403}
-                job.error_message = (
-                    f"Circuit breaker tripped on HTTP {response.status_code} at {canonical_page} "
-                    f"(checkpoint saved for resume)"
-                    if is_anti_flag
-                    else f"HTTP {response.status_code} at {canonical_page}"
-                )
-                db.add(
-                    ExecutionEvent(
-                        job_id=job.id,
-                        stage="circuit_breaker" if is_anti_flag else "fetching",
-                        level="error",
-                        message=job.error_message,
-                        details={
-                            "url": canonical_page,
-                            "status": response.status_code,
-                            "checkpoint_next_url": canonical_page,
-                        },
-                        occurred_at=utcnow(),
+                backoff_retries = 0
+                while response.status_code in {429, 403} and backoff_retries < 2:
+                    backoff_retries += 1
+                    retry_after_hdr = response.headers.get("retry-after", "")
+                    try:
+                        wait_sec = min(float(retry_after_hdr), 2.0)
+                    except ValueError:
+                        wait_sec = 0.2 * (2 ** (backoff_retries - 1))
+                    db.add(
+                        ExecutionEvent(
+                            job_id=job.id,
+                            stage="anti_flag",
+                            level="warning",
+                            message=(
+                                f"HTTP {response.status_code} anti-flag response at "
+                                f"{canonical_page}; adaptive backoff {wait_sec:.2f}s "
+                                f"(retry {backoff_retries}/2)"
+                            ),
+                            details={
+                                "url": canonical_page,
+                                "status": response.status_code,
+                                "retry": backoff_retries,
+                                "backoff_sec": wait_sec,
+                            },
+                            occurred_at=utcnow(),
+                        )
                     )
-                )
-                break
+                    db.commit()
+                    if http_client is None:
+                        time.sleep(wait_sec)
+                    response, used_proxy = fetch_with_proxy_failover(
+                        db,
+                        canonical_page,
+                        source.base_url,
+                        allow_fixture=source.is_fixture,
+                        http_client=http_client,
+                        proxy_mode=proxy_mode,
+                    )
+
+                if response.status_code >= 400:
+                    had_page_error = True
+                    job.next_url = canonical_page
+                    is_anti_flag = response.status_code in {429, 403}
+                    job.error_message = (
+                        f"Circuit breaker tripped on HTTP {response.status_code} at "
+                        f"{canonical_page} (checkpoint saved for resume)"
+                        if is_anti_flag
+                        else f"HTTP {response.status_code} at {canonical_page}"
+                    )
+                    db.add(
+                        ExecutionEvent(
+                            job_id=job.id,
+                            stage="circuit_breaker" if is_anti_flag else "fetching",
+                            level="error",
+                            message=job.error_message,
+                            details={
+                                "url": canonical_page,
+                                "status": response.status_code,
+                                "checkpoint_next_url": canonical_page,
+                            },
+                            occurred_at=utcnow(),
+                        )
+                    )
+                    break
+
+                content_bytes = response.content
+                rendered_html = response.text
+                rendered_url = str(response.url)
+                rendered_status = response.status_code
 
             if not _is_attempt_still_owner(db, job.id, attempt):
                 db.rollback()
                 return db.get(CollectionJob, job.id) or job
 
-            content_bytes = response.content
             content_hash = hashlib.sha256(content_bytes).hexdigest()
             evidence = RawEvidence(
                 job_id=job.id,
-                url=str(response.url),
-                http_status=response.status_code,
+                url=rendered_url,
+                http_status=rendered_status,
                 content_hash=content_hash,
                 storage_path="",
                 byte_size=len(content_bytes),
@@ -575,7 +694,7 @@ def execute_collection_job(
             db.flush()
             evidence.storage_path = save_capture_bytes(job.id, evidence.id, content_bytes)
 
-            items, next_url = parse_html_items(response.text, str(response.url), config)
+            items, next_url = parse_html_items(rendered_html, rendered_url, config)
             page_accepted = 0
             page_quarantined = 0
             for item in items:
@@ -597,7 +716,7 @@ def execute_collection_job(
                 normalized = item["normalized"]
                 dedup_basis = (
                     normalized["url"]
-                    if normalized.get("url") and normalized["url"] != str(response.url)
+                    if normalized.get("url") and normalized["url"] != rendered_url
                     else json.dumps(normalized, sort_keys=True, ensure_ascii=False)
                 )
                 dedup_key = hashlib.sha256(dedup_basis.encode("utf-8")).hexdigest()
@@ -613,7 +732,7 @@ def execute_collection_job(
                         source_id=source.id,
                         config_hash=job.config_hash,
                         deduplication_key=dedup_key,
-                        url=str(normalized.get("url") or response.url),
+                        url=str(normalized.get("url") or rendered_url),
                         payload=normalized,
                         captured_at=utcnow(),
                     )
@@ -632,13 +751,15 @@ def execute_collection_job(
                     message=(
                         f"Page {job.pages_fetched} captured ({len(content_bytes):,} bytes, "
                         f"accepted={page_accepted}, quarantined={page_quarantined}, "
-                        f"route={used_proxy or 'direct'})"
+                        f"route={used_proxy or 'direct'}, mode={render_mode})"
                     ),
                     details={
-                        "url": str(response.url),
+                        "url": rendered_url,
                         "accepted": page_accepted,
                         "quarantined": page_quarantined,
                         "proxy": used_proxy or "direct",
+                        "render_mode": render_mode,
+                        "rate_limit_wait_ms": rate_wait_ms,
                         "sha256": content_hash[:16],
                     },
                     occurred_at=utcnow(),

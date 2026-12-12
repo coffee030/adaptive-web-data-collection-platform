@@ -169,6 +169,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [customNextSelector, setCustomNextSelector] = useState("a.morelink");
   const [customMaxPages, setCustomMaxPages] = useState("1");
   const [customProxyMode, setCustomProxyMode] = useState("direct");
+  const [customRenderMode, setCustomRenderMode] = useState<"http" | "js">("http");
   const [previewing, setPreviewing] = useState(false);
   const [previewResult, setPreviewResult] = useState<PreviewResponse | null>(null);
   const [runningCustom, setRunningCustom] = useState(false);
@@ -325,6 +326,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         next_page_selector: customNextSelector.trim(),
         max_pages: Math.max(1, Math.min(10, Number(customMaxPages) || 1)),
         proxy_mode: customProxyMode,
+        render_mode: customRenderMode,
       });
       setPreviewResult(res);
       toast.info(
@@ -355,6 +357,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         next_page_selector: customNextSelector.trim(),
         max_pages: Math.max(1, Math.min(10, Number(customMaxPages) || 1)),
         proxy_mode: customProxyMode,
+        render_mode: customRenderMode,
         run_inline: true,
       });
       await refreshAll();
@@ -891,7 +894,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   />
                 </div>
 
-                <div className="grid gap-3 sm:grid-cols-3">
+                <div className="grid gap-3 sm:grid-cols-4">
                   <Input
                     value={customNextSelector}
                     onChange={(e) => setCustomNextSelector(e.target.value)}
@@ -907,6 +910,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     <option value="auto">{pick("Auto Proxy", "自動 Proxy")}</option>
                     <option value="proxy_a">Proxy A</option>
                     <option value="proxy_b">Proxy B</option>
+                  </select>
+                  <select
+                    aria-label={pick("Render Mode", "渲染模式")}
+                    value={customRenderMode}
+                    onChange={(e) => setCustomRenderMode(e.target.value as "http" | "js")}
+                    className="h-9 rounded-xl border border-[#E4E4E7] bg-white px-3 text-xs"
+                  >
+                    <option value="http">{pick("Static HTTP", "靜態 HTTP")}</option>
+                    <option value="js">{pick("JS Render (Browser)", "JS 瀏覽器渲染")}</option>
                   </select>
                   <Input
                     type="number"
