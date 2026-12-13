@@ -2045,7 +2045,11 @@ _MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s*")
 _MD_LIST_RE = re.compile(r"(?m)^\s*(?:[-*•>]+|\d+[.)])\s+")
 _MD_EMPH_RE = re.compile(r"[*_`~]+")
 _CURRENCY_RE = re.compile(
-    r"(?:hk\$|hkd|\$)\s*[0-9,]+(?:\.[0-9]+)?\s*(?:萬|万|w|千|k)?",
+    r"(?:hk\$|hkd|\$)\s*([0-9,]+(?:\.[0-9]+)?)\s*(萬|万|w|千|k)?",
+    flags=re.IGNORECASE,
+)
+_BUDGET_PREFIX_RE = re.compile(
+    r"(?:預算|廣告費|投放|資金|上限|budget|spend|cap)\s*(?:約|大概|為|of|is|:)?\s*$",
     flags=re.IGNORECASE,
 )
 _NON_ALNUM_CJK_RE = re.compile(r"[^A-Za-z0-9\u4e00-\u9fff\s-]")
@@ -2226,7 +2230,7 @@ _FILLER_RES = (
         flags=re.IGNORECASE,
     ),
     re.compile(
-        r"(?:\b(?:in|on|at|to|of|a|an|is|are|be|we|our|my|this|that)\b|"
+        r"(?:\b(?:in|on|at|to|of|a|an|is|are|be|we|our|my|you|your|this|that)\b|"
         r"(?<![\u4e00-\u9fff])要(?![\u4e00-\u9fff]))",
         flags=re.IGNORECASE,
     ),
@@ -2371,6 +2375,24 @@ def parse_natural_language_brief(
                     spans_to_strip.append(m.span())
                     break
             if budget_hkd is not None:
+                break
+
+    if product_price_hkd is None:
+        for m in _CURRENCY_RE.finditer(text):
+            s_idx, e_idx = m.span()
+            if any(s_idx < pe and e_idx > ps for ps, pe in spans_to_strip):
+                continue
+            unit = (m.group(2) or "").strip()
+            if unit:
+                continue
+            prefix = text[max(0, s_idx - 24) : s_idx]
+            if _BUDGET_PREFIX_RE.search(prefix):
+                continue
+            num = _parse_number_token(m.group(1), "")
+            if num is not None and 1 <= num < 3000:
+                product_price_hkd = int(round(num))
+                field_sources["product_price_hkd"] = "parsed_mandatory"
+                spans_to_strip.append(m.span())
                 break
 
     # 3. Required platforms (ASCII boundaries handle CJK-adjacent tokens like "同IG")
