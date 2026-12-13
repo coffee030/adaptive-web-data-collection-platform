@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, RefreshCw, Sparkles, Webhook, Zap } from "lucide-react";
 import {
   api,
@@ -64,6 +64,9 @@ interface Props {
 export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const { locale, pick } = useI18n();
   const toast = useToast();
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+  const inspectSeqRef = useRef(0);
 
   const [tab, setTab] = useState<CoreTab>("playground");
   const [playgroundMode, setPlaygroundMode] = useState<PlaygroundMode>("extract");
@@ -200,6 +203,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
   const loadJobInspection = useCallback(
     async (jobId: string, preserveReplay = false) => {
+      const seq = ++inspectSeqRef.current;
       setInspectLoading(true);
       setInspectError(null);
       setDiffLoading(true);
@@ -214,25 +218,32 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           api.listAiInsights().catch(() => [] as AIInsightItem[]),
           coreV8Api.getJobDrift(jobId).catch(() => null),
         ]);
+        if (seq !== inspectSeqRef.current) return;
         setInspected(data);
         setJobDiff(diffData);
         setAiInsights(insights.filter((it) => it.job_id === jobId));
         setJobDrift(driftData);
       } catch (err) {
+        if (seq !== inspectSeqRef.current) return;
         setInspected(null);
         setJobDiff(null);
         setAiInsights([]);
         setJobDrift(null);
-        const msg = err instanceof ApiError ? err.message : pick("Failed to load job details", "無法載入任務詳情");
+        const msg =
+          err instanceof ApiError
+            ? err.message
+            : pickRef.current("Failed to load job details", "無法載入任務詳情");
         setInspectError(msg);
         onError(msg);
       } finally {
-        setInspectLoading(false);
-        setDiffLoading(false);
-        setDriftLoading(false);
+        if (seq === inspectSeqRef.current) {
+          setInspectLoading(false);
+          setDiffLoading(false);
+          setDriftLoading(false);
+        }
       }
     },
-    [onError, pick]
+    [onError]
   );
 
   const refreshAll = useCallback(async () => {
@@ -272,11 +283,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         setSelectedJobId((prev) => prev ?? visibleJobs[0].id);
       }
     } catch (err) {
-      onError(err instanceof ApiError ? err.message : pick("Failed to load Collection Core", "無法載入數據核心"));
+      onError(
+        err instanceof ApiError
+          ? err.message
+          : pickRef.current("Failed to load Collection Core", "無法載入數據核心")
+      );
     } finally {
       setLoading(false);
     }
-  }, [includeFixtures, onError, pick]);
+  }, [includeFixtures, onError]);
 
   useEffect(() => {
     void refreshAll();
@@ -316,7 +331,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
   const recordPlaygroundError = useCallback(
     (err: unknown, fallbackEn: string, fallbackZh: string, targetUrl?: string) => {
-      const msg = err instanceof ApiError ? err.message : pick(fallbackEn, fallbackZh);
+      const msg = err instanceof ApiError ? err.message : pickRef.current(fallbackEn, fallbackZh);
       const kind = classifyAccessWall(msg);
       setPlaygroundNotice({
         kind: kind === "login_walled" || kind === "captcha_blocked" ? kind : "error",
@@ -326,14 +341,17 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       onError(msg);
       toast.error(msg);
     },
-    [onError, pick, toast]
+    [onError, toast]
   );
 
   const jumpToJobInspector = (jobId: string) => {
-    setSelectedJobId(jobId);
     setTab("jobs");
     setInspectorTab("records");
-    void loadJobInspection(jobId);
+    if (selectedJobId === jobId) {
+      void loadJobInspection(jobId);
+    } else {
+      setSelectedJobId(jobId);
+    }
   };
 
   const copyText = async (key: string, text: string, labelEn: string, labelZh: string) => {
@@ -341,7 +359,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
       toast.success(pick(labelEn, labelZh));
-      window.setTimeout(() => setCopiedKey(null), 1800);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1800);
     } catch {
       toast.error(pick("Clipboard unavailable", "無法存取剪貼簿"));
     }
@@ -771,6 +791,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         events: whEvents.length > 0 ? whEvents : ["job.diff.changed"],
         is_enabled: true,
       });
+      setWhName("");
+      setWhUrl("");
+      setWhSourceId("");
       await refreshAll();
       toast.success(
         pick(`Webhook "${created.name}" registered`, `已新增 Webhook「${created.name}」`),
@@ -826,6 +849,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     try {
       const created = await coreV8Api.createApiKey(newApiKeyName.trim());
       setCreatedRawApiKey(created);
+      setNewApiKeyName("");
       await refreshAll();
       toast.success(
         pick(`API key "${created.name}" created`, `已建立 API 金鑰「${created.name}」`),
@@ -874,8 +898,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     proxyMode: string;
     webhookUrl?: string;
     webhookEvents: string[];
-  }) => {
+  }): Promise<boolean> => {
     setCreatingSched(true);
+    let scheduleCreated = false;
     try {
       const src = sources.find((s) => s.id === wizardPayload.sourceId);
       const isLive = src?.name.toLowerCase().includes("live") ?? false;
@@ -887,6 +912,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         proxy_mode: wizardPayload.proxyMode || "auto",
         max_items: isLive ? SCHED_MAX_ITEMS : 30,
       });
+      scheduleCreated = true;
       if (wizardPayload.webhookUrl && wizardPayload.webhookUrl.trim()) {
         await coreV6Api.createWebhook({
           name: `${wizardPayload.name.trim()} Alert`,
@@ -903,8 +929,13 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           ? pick("Schedule + Webhook saved", "排程與 Webhook 已同步建立")
           : pick(`Every ${createdSched.interval_minutes}m`, `每 ${createdSched.interval_minutes} 分鐘執行`)
       );
+      return true;
     } catch (err) {
+      if (scheduleCreated) {
+        await refreshAll().catch(() => {});
+      }
       toast.error(err instanceof ApiError ? err.message : pick("Monitor wizard failed", "監控精靈建立失敗"));
+      return false;
     } finally {
       setCreatingSched(false);
     }
@@ -1079,16 +1110,12 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
   // Active Playground payload & API snippet
   const activeJsonPayload = useMemo(() => {
-    if (playgroundMode === "extract" && extractResult) return extractResult;
-    if (playgroundMode === "markdown" && markdownResult) return markdownResult;
-    if (playgroundMode === "map" && batchMdResult) return batchMdResult;
-    if (playgroundMode === "map" && siteMapResult) return siteMapResult;
-    if (previewResult) return previewResult;
-    if (autoDetectResult) return autoDetectResult;
-    if (extractResult) return extractResult;
-    if (markdownResult) return markdownResult;
-    if (batchMdResult) return batchMdResult;
-    if (siteMapResult) return siteMapResult;
+    if (playgroundMode === "extract") return extractResult;
+    if (playgroundMode === "markdown") return markdownResult;
+    if (playgroundMode === "map") return batchMdResult ?? siteMapResult;
+    if (playgroundMode === "css" || playgroundMode === "js") {
+      return previewResult ?? autoDetectResult;
+    }
     return null;
   }, [
     playgroundMode,
@@ -1101,7 +1128,8 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   ]);
 
   const activeProof: ActiveProof | null = useMemo(() => {
-    if (playgroundMode === "extract" && extractResult) {
+    if (playgroundMode === "extract") {
+      if (!extractResult) return null;
       return {
         url: extractResult.url,
         hash: extractResult.content_hash,
@@ -1110,7 +1138,8 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         status: extractResult.http_status,
       };
     }
-    if (playgroundMode === "markdown" && markdownResult) {
+    if (playgroundMode === "markdown") {
+      if (!markdownResult) return null;
       return {
         url: markdownResult.url,
         hash: markdownResult.content_hash,
@@ -1119,42 +1148,47 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         status: markdownResult.http_status,
       };
     }
-    if (playgroundMode === "map" && batchMdResult && batchMdResult.pages.length > 0) {
-      const firstPage = batchMdResult.pages[0];
-      return {
-        url: firstPage.url,
-        hash: firstPage.content_hash,
-        renderMode: "http" as const,
-        bytes: null,
-        status: firstPage.http_status,
-      };
+    if (playgroundMode === "map") {
+      if (batchMdResult && batchMdResult.pages.length > 0) {
+        const firstPage = batchMdResult.pages[0];
+        return {
+          url: firstPage.url,
+          hash: firstPage.content_hash,
+          renderMode: "http" as const,
+          bytes: null,
+          status: firstPage.http_status,
+        };
+      }
+      if (siteMapResult) {
+        return {
+          url: siteMapResult.start_url,
+          hash: null,
+          renderMode: "http" as const,
+          bytes: null,
+          status: 200,
+        };
+      }
+      return null;
     }
-    if (previewResult) {
-      return {
-        url: previewResult.url,
-        hash: previewResult.content_hash,
-        renderMode: previewResult.render_mode || activeRenderMode,
-        bytes: previewResult.byte_size,
-        status: previewResult.http_status,
-      };
-    }
-    if (autoDetectResult) {
-      return {
-        url: autoDetectResult.url,
-        hash: autoDetectResult.content_hash,
-        renderMode: autoDetectResult.render_mode,
-        bytes: autoDetectResult.byte_size,
-        status: autoDetectResult.http_status,
-      };
-    }
-    if (siteMapResult) {
-      return {
-        url: siteMapResult.start_url,
-        hash: null,
-        renderMode: "http" as const,
-        bytes: null,
-        status: 200,
-      };
+    if (playgroundMode === "css" || playgroundMode === "js") {
+      if (previewResult) {
+        return {
+          url: previewResult.url,
+          hash: previewResult.content_hash,
+          renderMode: previewResult.render_mode || activeRenderMode,
+          bytes: previewResult.byte_size,
+          status: previewResult.http_status,
+        };
+      }
+      if (autoDetectResult) {
+        return {
+          url: autoDetectResult.url,
+          hash: autoDetectResult.content_hash,
+          renderMode: autoDetectResult.render_mode,
+          bytes: autoDetectResult.byte_size,
+          status: autoDetectResult.http_status,
+        };
+      }
     }
     return null;
   }, [
@@ -1216,6 +1250,19 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       }
       return `import httpx\n\nres = httpx.post(\n    "${origin}/api/core/scrape/map",\n    headers={"Authorization": "Bearer <TOKEN>"},\n    json=${JSON.stringify(body, null, 4)},\n)\nprint(res.json()["urls"])`;
     }
+    if (playgroundMode === "live") {
+      const body = {
+        keyword: liveKeyword.trim(),
+        sector: liveSector.trim() || "General",
+        language: liveLanguage,
+        max_pages: Math.max(1, Math.min(5, Number(liveMaxPages) || 2)),
+        proxy_mode: LIVE_PROXY_MODE,
+      };
+      if (apiSnippetLang === "curl") {
+        return `curl -X POST "${origin}/api/core/scrape/live" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <TOKEN>" \\\n  -d '${JSON.stringify(body, null, 2)}'`;
+      }
+      return `import httpx\n\nres = httpx.post(\n    "${origin}/api/core/scrape/live",\n    headers={"Authorization": "Bearer <TOKEN>"},\n    json=${JSON.stringify(body, null, 4)},\n)\nprint(res.json())`;
+    }
     const body = {
       start_url: customUrl.trim(),
       item_selector: customItemSelector.trim(),
@@ -1242,6 +1289,10 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     buildCustomFields,
     activeRenderMode,
     customMaxPages,
+    liveKeyword,
+    liveSector,
+    liveLanguage,
+    liveMaxPages,
   ]);
 
   const filteredSiteMapUrls = useMemo(() => {
@@ -1589,6 +1640,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           setRecordSearch={setRecordSearch}
           recordSortKey={recordSortKey}
           setRecordSortKey={setRecordSortKey}
+          recordSortDir={recordSortDir}
           setRecordSortDir={setRecordSortDir}
           recordsViewMode={recordsViewMode}
           setRecordsViewMode={setRecordsViewMode}

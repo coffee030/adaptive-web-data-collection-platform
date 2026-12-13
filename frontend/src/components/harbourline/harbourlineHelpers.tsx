@@ -2,6 +2,8 @@ import type { PipelineStage } from "../../lib/harbourlineV6Api";
 import type { KolRecommendationV8 } from "../../lib/harbourlineV8Api";
 import { Button } from "../ui";
 
+export { formatGoalLabel } from "../../lib/harbourlineV6Api";
+
 export const PROGRESS_STEPS_EN = [
   "Searching public HK creators & channels",
   "Extracting recent video velocity & public social links",
@@ -54,13 +56,6 @@ export const RECENCY_OPTIONS: { value: "30d" | "6m" | "12m" | "any"; en: string;
   { value: "12m", en: "12m", zh: "近1年" },
   { value: "any", en: "Any", zh: "不限" },
 ];
-
-export const CARD_SOCIAL_BADGE: Record<string, string> = {
-  youtube: "border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100",
-  instagram: "border-fuchsia-200 bg-fuchsia-50/70 text-fuchsia-700 hover:bg-fuchsia-100",
-  threads: "border-black/15 bg-black/[0.04] text-[#141413] hover:bg-black/[0.08]",
-  x: "border-sky-200 bg-sky-50/70 text-sky-700 hover:bg-sky-100",
-};
 
 export const PIPELINE_STAGES: { id: PipelineStage; en: string; zh: string; accent: string }[] = [
   { id: "shortlisted", en: "Shortlisted", zh: "已入圍", accent: "bg-slate-100 text-slate-700" },
@@ -163,27 +158,6 @@ export interface RecommendedMixResult {
   isBalanced: boolean;
 }
 
-/** Map raw objective slugs into plain advertiser labels. */
-export function formatGoalLabel(goal: string | null | undefined, pick: PickFn): string {
-  const key = (goal ?? "").trim().toLowerCase();
-  if (!key || key === "conversions" || key === "conversion") {
-    return pick("Sales / Conversions", "銷售轉化");
-  }
-  if (key === "awareness" || key === "brand_awareness") {
-    return pick("Brand Awareness", "品牌曝光");
-  }
-  if (key === "leads" || key === "lead_generation") {
-    return pick("Inquiries / Leads", "查詢 / 潛在客戶");
-  }
-  if (key === "traffic" || key === "store_visits" || key === "site_visits") {
-    return pick("Store / Site Visits", "門市 / 網站訪客");
-  }
-  if (key === "product_launch") {
-    return pick("Product Launch", "新品發佈");
-  }
-  return goal ?? pick("Sales / Conversions", "銷售轉化");
-}
-
 /** Format creator tier slug into clean label. */
 export function formatTierLabel(tier: string | null | undefined, pick: PickFn): string {
   const key = (tier ?? "").trim().toLowerCase();
@@ -208,7 +182,11 @@ export function formatCompactViews(views: number | null | undefined, pick: PickF
 }
 
 /** Format ISO or raw published_at date into short calm localized label. */
-export function formatVideoDate(raw: string | null | undefined, pick?: PickFn): string {
+export function formatVideoDate(
+  raw: string | null | undefined,
+  pick?: PickFn,
+  includeDatePrefix = false
+): string {
   if (!raw) return "—";
   const trimmed = raw.trim();
   const zhRelMatch = /^(\d+)\s*(年|個月|月|週|星期|日|天|小時|分鐘)前$/.exec(trimmed);
@@ -231,9 +209,23 @@ export function formatVideoDate(raw: string | null | undefined, pick?: PickFn): 
   }
   const parsed = Date.parse(trimmed);
   if (Number.isNaN(parsed)) {
+    if (includeDatePrefix) return trimmed;
     return trimmed.length > 14 ? trimmed.slice(0, 14) : trimmed;
   }
   const diffDays = Math.max(0, Math.floor((Date.now() - parsed) / 86_400_000));
+  if (includeDatePrefix) {
+    const dateStr = new Date(parsed).toLocaleDateString();
+    if (diffDays === 0) return `${dateStr} · ${pick ? pick("Today", "今日") : "Today"}`;
+    if (diffDays < 30) {
+      return `${dateStr} · ${pick ? pick(`${diffDays}d ago`, `${diffDays}日前`) : `${diffDays}d ago`}`;
+    }
+    const months = Math.floor(diffDays / 30);
+    if (months < 12) {
+      return `${dateStr} · ${pick ? pick(`${months}mo ago`, `${months}個月前`) : `${months}mo ago`}`;
+    }
+    const years = Math.floor(months / 12);
+    return `${dateStr} · ${pick ? pick(`${years}y ago`, `${years}年前`) : `${years}y ago`}`;
+  }
   if (diffDays === 0) return pick ? pick("Today", "今日") : "Today";
   if (diffDays === 1) return pick ? pick("1d ago", "1日前") : "1d ago";
   if (diffDays < 30) return pick ? pick(`${diffDays}d ago`, `${diffDays}日前`) : `${diffDays}d ago`;

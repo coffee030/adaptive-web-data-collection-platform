@@ -669,7 +669,7 @@ export function BudgetLabTab({
         </div>
 
         {/* Right Sticky Pane: KPIs + 30-Day Payback Area Chart + Scenario Sensitivity */}
-        <div className="space-y-5 lg:col-span-7 lg:sticky lg:top-6">
+        <div className="space-y-5 lg:col-span-7 lg:sticky lg:top-20">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             {[
               {
@@ -762,7 +762,8 @@ export function BudgetLabTab({
                       {formatSignedHkd(sc.net_profit_hkd)}
                     </div>
                     <div className="text-[10px] text-[#6E6E73]">
-                      {sc.expected_conversions.toFixed(1)} {pick("orders", "單")} · {sc.roas ?? "—"}× {pick("return", "回報")}
+                      {sc.expected_conversions.toFixed(1)} {pick("orders", "單")} ·{" "}
+                      {sc.roas != null ? `${sc.roas}×` : "—"} {pick("return", "回報")}
                     </div>
                   </div>
                 );
@@ -874,7 +875,7 @@ export function BudgetLabTab({
                   <td className="px-4 py-3 text-[#6E6E73]">{k.active_media.join(" · ")}</td>
                   <td className="px-4 py-3 text-right font-mono">{formatHkd(k.quote_hkd)}</td>
                   <td className="px-4 py-3 text-right font-mono">
-                    {formatNumber(k.expected_views)} · HK${k.cpm_hkd ?? "—"}
+                    {formatNumber(k.expected_views)} · {k.cpm_hkd != null ? `HK$${k.cpm_hkd}` : "—"}
                   </td>
                   <td className="px-4 py-3 text-right font-mono">{k.expected_orders.toFixed(1)}</td>
                   <td className="px-4 py-3 text-right font-mono text-blue-700">

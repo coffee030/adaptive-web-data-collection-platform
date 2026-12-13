@@ -44,55 +44,9 @@ import {
 } from "../lib/harbourlineV6Api";
 import type { KolRecommendationV8 } from "../lib/harbourlineV8Api";
 import { useI18n } from "../lib/i18n";
+import { formatVideoDate } from "./harbourline/harbourlineHelpers";
 import { useToast } from "./ToastProvider";
 import { Badge, Button, Card } from "./ui";
-
-export function AnimatedNumber({
-  value,
-  prefix = "",
-  suffix = "",
-  decimals = 0,
-}: {
-  value: number;
-  prefix?: string;
-  suffix?: string;
-  decimals?: number;
-}) {
-  const [display, setDisplay] = useState(value);
-
-  useEffect(() => {
-    const start = display;
-    const diff = value - start;
-    if (Math.abs(diff) < 0.01) {
-      setDisplay(value);
-      return;
-    }
-    const duration = 380;
-    const t0 = performance.now();
-    let raf = 0;
-    const step = (now: number) => {
-      const p = Math.min(1, (now - t0) / duration);
-      const eased = 1 - Math.pow(1 - p, 3);
-      setDisplay(start + diff * eased);
-      if (p < 1) raf = requestAnimationFrame(step);
-    };
-    raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-
-  const formatted =
-    decimals > 0
-      ? display.toFixed(decimals)
-      : Math.round(display).toLocaleString("en-US");
-  return (
-    <span className="tabular-nums">
-      {prefix}
-      {formatted}
-      {suffix}
-    </span>
-  );
-}
 
 const SOCIAL_META: Record<string, { label: string; color: string }> = {
   youtube: { label: "YouTube", color: "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100" },
@@ -157,13 +111,6 @@ export function getFreshnessInfo(
   return { status: resolved, tone, ageShort };
 }
 
-export function getAqsBadgeClass(score: number): string {
-  if (score >= 80) return "border-emerald-200 bg-emerald-50 text-emerald-700";
-  if (score >= 65) return "border-blue-200 bg-blue-50 text-blue-700";
-  if (score >= 50) return "border-amber-200 bg-amber-50 text-amber-700";
-  return "border-rose-200 bg-rose-50 text-rose-700";
-}
-
 export function classifyAccessWall(
   message: string | null | undefined
 ): "login_walled" | "captcha_blocked" | "llm_offline" | null {
@@ -179,42 +126,6 @@ export function classifyAccessWall(
     return "llm_offline";
   }
   return null;
-}
-
-function formatVideoDateLabel(
-  publishedAt: string | null | undefined,
-  pick: (en: string, zh: string) => string
-): string {
-  if (!publishedAt) return "—";
-  const trimmed = publishedAt.trim();
-  const zhRelMatch = /^(\d+)\s*(年|個月|月|週|星期|日|天|小時|分鐘)前$/.exec(trimmed);
-  if (zhRelMatch) {
-    const n = zhRelMatch[1];
-    const unit = zhRelMatch[2];
-    const enUnit =
-      unit === "年"
-        ? "y"
-        : unit === "個月" || unit === "月"
-          ? "mo"
-          : unit === "週" || unit === "星期"
-            ? "w"
-            : unit === "日" || unit === "天"
-              ? "d"
-              : unit === "小時"
-                ? "h"
-                : "m";
-    return pick(`${n}${enUnit} ago`, trimmed);
-  }
-  const parsed = Date.parse(trimmed);
-  if (Number.isNaN(parsed)) return trimmed;
-  const diffDays = Math.max(0, Math.floor((Date.now() - parsed) / 86_400_000));
-  const dateStr = new Date(parsed).toLocaleDateString();
-  if (diffDays === 0) return `${dateStr} · ${pick("Today", "今日")}`;
-  if (diffDays < 30) return `${dateStr} · ${pick(`${diffDays}d ago`, `${diffDays}日前`)}`;
-  const months = Math.floor(diffDays / 30);
-  if (months < 12) return `${dateStr} · ${pick(`${months}mo ago`, `${months}個月前`)}`;
-  const years = Math.floor(months / 12);
-  return `${dateStr} · ${pick(`${years}y ago`, `${years}年前`)}`;
 }
 
 interface CreatorProfileViewProps {
@@ -237,7 +148,7 @@ interface CreatorProfileViewProps {
   onToggleCompare: () => void;
   onAddToPipeline?: () => void;
   onFindSimilar?: () => void;
-  onUpgradeQuote: (creatorName: string, quoteHkd: number) => Promise<void>;
+  onUpgradeQuote: (creatorName: string, quoteHkd: number) => Promise<boolean>;
   onInsightUpdated: (creatorName: string, insight: KolRecommendationItem["ai_insight"]) => void;
 }
 
@@ -403,11 +314,13 @@ export function CreatorProfileView({
     if (!Number.isFinite(val) || val < 500) return;
     setSavingQuote(true);
     try {
-      await onUpgradeQuote(kol.creator_name, Math.round(val));
-      toast.success(
-        pick("Confirmed rate locked", "已鎖定確認報價"),
-        `${kol.creator_name} · HK$${Math.round(val).toLocaleString()}`
-      );
+      const ok = await onUpgradeQuote(kol.creator_name, Math.round(val));
+      if (ok) {
+        toast.success(
+          pick("Confirmed rate locked", "已鎖定確認報價"),
+          `${kol.creator_name} · HK$${Math.round(val).toLocaleString()}`
+        );
+      }
     } finally {
       setSavingQuote(false);
     }
@@ -526,6 +439,7 @@ export function CreatorProfileView({
             <Button
               variant="secondary"
               size="sm"
+              disabled={isInPipeline}
               onClick={onAddToPipeline}
               className={`rounded-full ${
                 isInPipeline ? "border-emerald-300 bg-emerald-50 text-emerald-700" : ""
@@ -653,7 +567,7 @@ export function CreatorProfileView({
                         <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
                       </a>
                       <div className="text-[11px] text-[#6E6E73]">
-                        {formatVideoDateLabel(v.published_at, pick)}
+                        {formatVideoDate(v.published_at, pick, true)}
                       </div>
                     </div>
                   </div>
@@ -1438,7 +1352,8 @@ export function KolCompareModal({
     .map((k) => k.observed_views)
     .filter((v): v is number => v != null && v > 0);
   const maxObservedViews = observedValues.length > 0 ? Math.max(...observedValues) : null;
-  const minCpm = Math.min(...computed.map((c) => c.cpm));
+  const validCpms = computed.map((c) => c.cpm).filter((v) => v < 99999);
+  const minCpm = validCpms.length > 0 ? Math.min(...validCpms) : null;
 
   return (
     <div
@@ -1562,23 +1477,26 @@ export function KolCompareModal({
                 <td className="py-3 pr-4 font-medium text-[#6E6E73]">
                   {pick("Cost / 1K Views", "每千次觀看成本")}
                 </td>
-                {computed.map(({ kol, cpm, intel }) => (
-                  <td key={kol.creator_name} className="px-3 py-3 font-mono">
-                    <span className={cpm === minCpm ? "font-bold text-emerald-600" : ""}>
-                      {cpm < 99999 ? `HK$${Math.round(cpm)}` : "—"}
-                    </span>
-                    {cpm === minCpm && (
-                      <span className="ml-1.5 rounded-full bg-emerald-50 px-2 py-0.5 font-sans text-[10px] text-emerald-700">
-                        {pick("Best Value", "最具性價比")}
+                {computed.map(({ kol, cpm, intel }) => {
+                  const isBestValue = minCpm !== null && cpm < 99999 && cpm === minCpm;
+                  return (
+                    <td key={kol.creator_name} className="px-3 py-3 font-mono">
+                      <span className={isBestValue ? "font-bold text-emerald-600" : ""}>
+                        {cpm < 99999 ? `HK$${Math.round(cpm)}` : "—"}
                       </span>
-                    )}
-                    {intel?.value_tier === "undervalued" && (
-                      <div className="font-sans text-[10px] text-emerald-700">
-                        {pick("Below market avg", "低於同類市價")}
-                      </div>
-                    )}
-                  </td>
-                ))}
+                      {isBestValue && (
+                        <span className="ml-1.5 rounded-full bg-emerald-50 px-2 py-0.5 font-sans text-[10px] text-emerald-700">
+                          {pick("Best Value", "最具性價比")}
+                        </span>
+                      )}
+                      {intel?.value_tier === "undervalued" && (
+                        <div className="font-sans text-[10px] text-emerald-700">
+                          {pick("Below market avg", "低於同類市價")}
+                        </div>
+                      )}
+                    </td>
+                  );
+                })}
               </tr>
               <tr>
                 <td className="py-3 pr-4 font-medium text-[#6E6E73] align-top">

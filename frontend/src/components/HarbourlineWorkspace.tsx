@@ -12,7 +12,6 @@ import {
 import {
   api,
   ApiError,
-  type CampaignItem,
   type CatalogCategory,
   type CatalogPlatform,
   type CommercialEvidenceItem,
@@ -70,8 +69,6 @@ import { SavedPlansTab } from "./harbourline/SavedPlansTab";
 
 interface Props {
   user: UserProfile;
-  campaigns: CampaignItem[];
-  onCampaignCreated: (item: CampaignItem) => void;
   onError: (msg: string | null) => void;
 }
 
@@ -79,6 +76,8 @@ interface Props {
 export function HarbourlineWorkspace({ user, onError }: Props) {
   const { locale, pick } = useI18n();
   const toast = useToast();
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
 
   const [nav, setNav] = useState<NavSection>("discover");
   const [composerMode, setComposerMode] = useState<"nl" | "studio">("nl");
@@ -138,6 +137,10 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [togglingWatchlist, setTogglingWatchlist] = useState(false);
 
   const [pickedNames, setPickedNames] = useState<string[]>([]);
+  const pickedNamesRef = useRef(pickedNames);
+  pickedNamesRef.current = pickedNames;
+  const analyzeSeqRef = useRef(0);
+  const lookalikeSeqRef = useRef(0);
   const [aovInput, setAovInput] = useState<string>("280");
   const [ltvMultiplierInput, setLtvMultiplierInput] = useState<string>("1.0");
   const [marginPctInput, setMarginPctInput] = useState<string>("55");
@@ -157,9 +160,9 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [activeKol, setActiveKol] = useState<KolRecommendationV8 | null>(null);
   const [showTrackBRateCard, setShowTrackBRateCard] = useState(false);
   const [undoEntries, setUndoEntries] = useState<UndoToastEntry[]>([]);
-  const pendingUndoRef = useRef<Map<string, { timer: number; onCommit: () => void | Promise<void> }>>(
-    new Map()
-  );
+  const pendingUndoRef = useRef<
+    Map<string, { timer: number; onCommit: () => void | Promise<void>; onUndo: () => void }>
+  >(new Map());
 
   const [savedPlans, setSavedPlans] = useState<SavedCampaignPlan[]>([]);
   const [planNameInput, setPlanNameInput] = useState("");
@@ -216,8 +219,12 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       setUndoEntries((prev) => prev.filter((u) => u.key !== entry.key));
       void entry.onCommit();
     }, 5000);
-    pendingUndoRef.current.set(entry.key, { timer, onCommit: entry.onCommit });
-    setUndoEntries((prev) => [...prev.filter((u) => u.key !== entry.key).slice(-1), entry]);
+    pendingUndoRef.current.set(entry.key, {
+      timer,
+      onCommit: entry.onCommit,
+      onUndo: entry.onUndo,
+    });
+    setUndoEntries((prev) => [...prev.filter((u) => u.key !== entry.key), entry]);
   }, []);
 
   const handleTriggerUndo = useCallback((key: string) => {
@@ -226,11 +233,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       window.clearTimeout(pending.timer);
       pendingUndoRef.current.delete(key);
     }
-    setUndoEntries((prev) => {
-      const target = prev.find((u) => u.key === key);
-      if (target) target.onUndo();
-      return prev.filter((u) => u.key !== key);
-    });
+    setUndoEntries((prev) => prev.filter((u) => u.key !== key));
+    pending?.onUndo();
   }, []);
 
   const handleDismissUndo = useCallback((key: string) => {
@@ -259,9 +263,13 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       setPipelineItems(pipeline);
       setWatchlists(wl);
     } catch (err) {
-      onError(err instanceof ApiError ? err.message : pick("Failed to load catalog", "無法載入平台資料"));
+      onError(
+        err instanceof ApiError
+          ? err.message
+          : pickRef.current("Failed to load catalog", "無法載入平台資料")
+      );
     }
-  }, [onError, pick]);
+  }, [onError]);
 
   useEffect(() => {
     void loadInitialData();
@@ -320,9 +328,13 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       } catch (err) {
         if (seq === simSeqRef.current) {
           if (rollbackNames) {
+            pickedNamesRef.current = rollbackNames;
             setPickedNames(rollbackNames);
           }
-          const msg = err instanceof ApiError ? err.message : pick("Simulation failed", "重新計算失敗");
+          const msg =
+            err instanceof ApiError
+              ? err.message
+              : pickRef.current("Simulation failed", "重新計算失敗");
           onError(msg);
           toast.error(msg);
         }
@@ -332,7 +344,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         }
       }
     },
-    [onError, pick, toast]
+    [onError, toast]
   );
 
   const currentMoneyOverrides = useCallback(() => {
@@ -371,6 +383,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const executeAnalyze = async (overrides?: AnalyzeOverrides, forceRefresh = false) => {
     const kw = (overrides?.keyword ?? keyword).trim();
     if (!kw) return;
+    const seq = ++analyzeSeqRef.current;
     onError(null);
     setAnalyzeError(null);
     setActiveKol(null);
@@ -410,6 +423,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         recency_window: effectiveRecency,
         force_refresh: forceRefresh,
       });
+      if (seq !== analyzeSeqRef.current) return;
       const v8Report = res.report as DecisionReportV8;
       setRunId(res.run_id);
       setReport(v8Report);
@@ -470,6 +484,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                   ? withinBudgetFallback
                   : v8Report.kol_recommendations.slice(0, 1).map((k) => k.creator_name);
 
+      pickedNamesRef.current = initialNames;
       setPickedNames(initialNames);
       setPlanNameInput(
         `${v8Report.query.keyword} · ${locale === "zh-HK" ? (v8Report.query.sector_label_zh ?? effectiveSector) : effectiveSector}`
@@ -481,19 +496,26 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         cvr: defaultCvrPct / 100,
         ltv: 1.0,
       });
+      if (seq !== analyzeSeqRef.current) return;
       toast.success(
-        pick(
+        pickRef.current(
           `Found ${res.report.kol_recommendations.length} creators`,
           `已完成搜尋：搵到 ${res.report.kol_recommendations.length} 位創作者`
         )
       );
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Discovery failed", "搜尋分析失敗");
+      if (seq !== analyzeSeqRef.current) return;
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : pickRef.current("Discovery failed", "搜尋分析失敗");
       setAnalyzeError(msg);
       onError(msg);
       toast.error(msg);
     } finally {
-      setAnalyzing(false);
+      if (seq === analyzeSeqRef.current) {
+        setAnalyzing(false);
+      }
     }
   };
 
@@ -566,6 +588,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const handleRefreshStale = async () => {
     if (!report) return;
+    const seq = ++analyzeSeqRef.current;
     setRefreshingStale(true);
     setAnalyzeError(null);
     try {
@@ -578,6 +601,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         recency_window: recencyWindow,
         stale_after_hours: 168,
       });
+      if (seq !== analyzeSeqRef.current) return;
       if (res.refreshed && res.report) {
         if (res.run_id) setRunId(res.run_id);
         const refreshedReport = res.report as DecisionReportV8;
@@ -585,7 +609,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         const validCreatorSet = new Set(
           refreshedReport.kol_recommendations.map((k) => k.creator_name)
         );
-        const keptNames = pickedNames.filter((n) => validCreatorSet.has(n));
+        const keptNames = pickedNamesRef.current.filter((n) => validCreatorSet.has(n));
         const optimalNames = refreshedReport.full_plan.selected.map((s) => s.creator_name);
         const nextNames =
           keptNames.length > 0
@@ -593,6 +617,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
             : optimalNames.length > 0
               ? optimalNames
               : refreshedReport.kol_recommendations.slice(0, 2).map((k) => k.creator_name);
+        pickedNamesRef.current = nextNames;
         setPickedNames(nextNames);
         await runSimulation(
           nextNames,
@@ -601,36 +626,44 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
           refreshedReport.query.platforms ?? selectedPlatforms,
           currentMoneyOverrides()
         );
+        if (seq !== analyzeSeqRef.current) return;
         toast.success(
-          pick(
+          pickRef.current(
             `Refreshed ${res.stale_count} creator(s) with ${res.refreshed_count} live records`,
             `已重新擷取 ${res.stale_count} 位創作者（更新 ${res.refreshed_count} 條最新記錄）`
           )
         );
       } else {
         toast.info(
-          pick(
+          pickRef.current(
             `All ${res.fresh_count + res.aging_count} creators are within 7 days (${res.fresh_count} updated today).`,
             `所有創作者數據均在 7 日內（${res.fresh_count} 位為 24 小時內最新），暫無過時記錄。`
           )
         );
       }
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Refresh failed", "更新較舊數據失敗");
+      if (seq !== analyzeSeqRef.current) return;
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : pickRef.current("Refresh failed", "更新較舊數據失敗");
       setAnalyzeError(msg);
       toast.error(msg);
     } finally {
-      setRefreshingStale(false);
+      if (seq === analyzeSeqRef.current) {
+        setRefreshingStale(false);
+      }
     }
   };
 
   const toggleKolSelection = (creatorName: string) => {
     if (!report) return;
-    const prevNames = pickedNames;
+    const prevNames = pickedNamesRef.current;
     const adding = !prevNames.includes(creatorName);
     const next = adding
       ? [...prevNames, creatorName]
       : prevNames.filter((n) => n !== creatorName);
+    pickedNamesRef.current = next;
     setPickedNames(next);
     const targetReport = report;
     const targetBudget = report.query.budget_hkd;
@@ -650,19 +683,19 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         key: `shortlist:${creatorName}`,
         label: pick(`Removed ${creatorName} from picks`, `已從名單移除 ${creatorName}`),
         onUndo: () => {
-          setPickedNames((curr) => {
-            const restored = curr.includes(creatorName) ? curr : [...curr, creatorName];
-            void runSimulation(
-              restored,
-              targetReport,
-              targetBudget,
-              targetPlatforms,
-              currentMoneyOverrides(),
-              curr
-            );
-            return restored;
-          });
-          toast.success(pick(`Restored ${creatorName}`, `已復原 ${creatorName}`));
+          const curr = pickedNamesRef.current;
+          const restored = curr.includes(creatorName) ? curr : [...curr, creatorName];
+          pickedNamesRef.current = restored;
+          setPickedNames(restored);
+          void runSimulation(
+            restored,
+            targetReport,
+            targetBudget,
+            targetPlatforms,
+            currentMoneyOverrides(),
+            curr
+          );
+          toast.success(pickRef.current(`Restored ${creatorName}`, `已復原 ${creatorName}`));
         },
         onCommit: () => {},
       });
@@ -866,11 +899,10 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     }
 
     const targetReport = report;
-    const targetNames = pickedNames;
     const targetPlatforms = targetReport.query.platforms ?? selectedPlatforms;
     adjusterTimerRef.current = window.setTimeout(() => {
       void runSimulation(
-        targetNames,
+        pickedNamesRef.current,
         targetReport,
         targetReport.query.budget_hkd,
         targetPlatforms,
@@ -912,7 +944,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         creatorQuoteHkd: kol.quote_hkd,
         brandName: user.company_name,
         productKeyword: report.query.keyword,
-        productPriceHkd: report.query.product_price_hkd ?? Number(aovInput) ?? null,
+        productPriceHkd:
+          report.query.product_price_hkd ?? (Number(aovInput) > 0 ? Number(aovInput) : null),
         campaignGoal: report.query.goal,
         campaignBudgetHkd: report.query.budget_hkd,
       },
@@ -1089,8 +1122,11 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     );
   };
 
-  const handleUpgradeQuoteForCreator = async (creatorName: string, val: number) => {
-    if (!runId || !val || val < 500) return;
+  const handleUpgradeQuoteForCreator = async (
+    creatorName: string,
+    val: number
+  ): Promise<boolean> => {
+    if (!runId || !val || val < 500) return false;
     try {
       const updated = await api.upgradeKolQuote(runId, creatorName, val);
       const updatedReport = updated.report as DecisionReportV8;
@@ -1101,14 +1137,18 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       const evidence = await api.listCommercialEvidence();
       setTrackBEvidence(evidence);
       await runSimulation(
-        pickedNames,
+        pickedNamesRef.current,
         updatedReport,
         updatedReport.query.budget_hkd,
         updatedReport.query.platforms ?? selectedPlatforms,
         currentMoneyOverrides()
       );
+      return true;
     } catch (err) {
-      onError(err instanceof ApiError ? err.message : pick("Quote update failed", "更新報價失敗"));
+      const msg = err instanceof ApiError ? err.message : pick("Quote update failed", "更新報價失敗");
+      onError(msg);
+      toast.error(msg);
+      return false;
     }
   };
 
@@ -1348,12 +1388,19 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   };
 
   const handleSavePipelineEdit = async (itemId: string) => {
+    if (itemId.startsWith("temp-")) return;
     setPipelineSavingId(itemId);
     try {
-      const agreedVal = editAgreedHkd.trim() ? Number(editAgreedHkd) : undefined;
+      const trimmedAgreed = editAgreedHkd.trim();
+      const agreedNum = trimmedAgreed ? Number(trimmedAgreed) : null;
+      const agreedPayload =
+        agreedNum !== null && Number.isFinite(agreedNum) && agreedNum >= 0
+          ? Math.round(agreedNum)
+          : null;
+      const notesPayload = editPipelineNotes.trim() || null;
       const updated = await harbourlineV6Api.updatePipelineItem(itemId, {
-        agreed_hkd: agreedVal !== undefined && Number.isFinite(agreedVal) && agreedVal >= 0 ? Math.round(agreedVal) : undefined,
-        notes: editPipelineNotes.trim() || undefined,
+        agreed_hkd: agreedPayload,
+        notes: notesPayload,
       });
       setPipelineItems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
       setEditingPipelineId(null);
@@ -1397,6 +1444,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   };
 
   const handleOpenLookalike = async (kol: KolRecommendationV8) => {
+    const seq = ++lookalikeSeqRef.current;
     setLookalikeSeed(kol.creator_name);
     setLookalikeResults([]);
     setLookalikeOpen(true);
@@ -1413,11 +1461,19 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         social_links: kol.social_links ?? {},
         limit: 5,
       });
+      if (seq !== lookalikeSeqRef.current) return;
       setLookalikeResults(res.lookalikes);
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : pick("Lookalike search failed", "相似創作者搜尋失敗"));
+      if (seq !== lookalikeSeqRef.current) return;
+      toast.error(
+        err instanceof ApiError
+          ? err.message
+          : pickRef.current("Lookalike search failed", "相似創作者搜尋失敗")
+      );
     } finally {
-      setLookalikeLoading(false);
+      if (seq === lookalikeSeqRef.current) {
+        setLookalikeLoading(false);
+      }
     }
   };
 
@@ -1859,7 +1915,6 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
               handleAnalyze={handleAnalyze}
               handleRefreshStale={handleRefreshStale}
               budgetCap={budgetCap}
-              activeAssumptions={activeAssumptions}
               recommendedMix={recommendedMix}
               onSelectRecommendedMix={handleSelectRecommendedMix}
               onCompareTopRecommended={handleCompareTopRecommended}

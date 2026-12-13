@@ -284,14 +284,15 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
     URL.revokeObjectURL(url);
   };
 
+  const escapeCsvCell = (val: unknown) => {
+    if (val === null || val === undefined) return "";
+    const s = String(val);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+
   const downloadExtractCsv = (res: NoCssExtractResponse) => {
-    const escapeCell = (val: string | null | undefined) => {
-      if (val === null || val === undefined) return "";
-      const s = String(val);
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const header = res.fields.map((f) => escapeCell(f)).join(",");
-    const body = res.rows.map((row) => res.fields.map((f) => escapeCell(row[f])).join(","));
+    const header = res.fields.map((f) => escapeCsvCell(f)).join(",");
+    const body = res.rows.map((row) => res.fields.map((f) => escapeCsvCell(row[f])).join(","));
     triggerFileDownload("extracted-table.csv", [header, ...body].join("\n"), "text/csv;charset=utf-8");
   };
 
@@ -299,13 +300,8 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
     const rows = res.sample_items.map((it) => (it.normalized || it.raw || {}) as Record<string, unknown>);
     if (rows.length === 0) return;
     const keys = Array.from(new Set(rows.flatMap((r) => Object.keys(r))));
-    const escapeCell = (val: unknown) => {
-      if (val === null || val === undefined) return "";
-      const s = String(val);
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const header = keys.map(escapeCell).join(",");
-    const body = rows.map((row) => keys.map((k) => escapeCell(row[k])).join(","));
+    const header = keys.map(escapeCsvCell).join(",");
+    const body = rows.map((row) => keys.map((k) => escapeCsvCell(row[k])).join(","));
     triggerFileDownload("extracted-preview.csv", [header, ...body].join("\n"), "text/csv;charset=utf-8");
   };
 
@@ -315,15 +311,15 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
   };
 
   const activeMarkdownDisplay =
-    playgroundMode === "map" && batchMdResult
-      ? { kind: "batch" as const, batch: batchMdResult }
-      : playgroundMode === "markdown" && markdownResult
-        ? { kind: "single" as const, single: markdownResult }
-        : batchMdResult
-          ? { kind: "batch" as const, batch: batchMdResult }
-          : markdownResult
-            ? { kind: "single" as const, single: markdownResult }
-            : null;
+    playgroundMode === "map"
+      ? batchMdResult
+        ? { kind: "batch" as const, batch: batchMdResult }
+        : null
+      : playgroundMode === "markdown"
+        ? markdownResult
+          ? { kind: "single" as const, single: markdownResult }
+          : null
+        : null;
 
   const visibleFilteredUrls = filteredSiteMapUrls.map((u) => u.url);
   const allVisibleSelected =
@@ -1096,7 +1092,7 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
         </div>
 
         {/* RIGHT PANEL: Crisp 2-View Output (Table / Markdown) + Prominent 1-Click Exports + Collapsed Technical Proof */}
-        <div className="min-w-0 lg:sticky lg:top-6 lg:col-span-7">
+        <div className="min-w-0 lg:sticky lg:top-20 lg:col-span-7">
           <div className="rounded-[28px] border border-black/[0.06] bg-white/95 p-6 shadow-[0_2px_14px_rgba(0,0,0,0.03)]">
             {/* Output Switcher (Table / Markdown) + 1-Click Downloads */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] pb-4">
@@ -1157,7 +1153,7 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
 
               {/* Prominent 1-Click Downloads (CSV / MD / JSONL / JSON) */}
               <div className="flex flex-wrap items-center gap-1.5">
-                {extractResult && extractResult.row_count > 0 && (
+                {playgroundMode === "extract" && extractResult && extractResult.row_count > 0 && (
                   <button
                     type="button"
                     onClick={() => downloadExtractCsv(extractResult)}
@@ -1167,16 +1163,18 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                     <span>{pick("Download CSV", "下載 CSV")}</span>
                   </button>
                 )}
-                {!extractResult && previewResult && previewResult.sample_items.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => downloadPreviewCsv(previewResult)}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-xs font-medium text-[#111113] transition hover:bg-black/[0.08]"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>{pick("Download CSV", "下載 CSV")}</span>
-                  </button>
-                )}
+                {(playgroundMode === "css" || playgroundMode === "js") &&
+                  previewResult &&
+                  previewResult.sample_items.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => downloadPreviewCsv(previewResult)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-xs font-medium text-[#111113] transition hover:bg-black/[0.08]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>{pick("Download CSV", "下載 CSV")}</span>
+                    </button>
+                  )}
                 {activeMarkdownDisplay?.kind === "single" && (
                   <>
                     <button
@@ -1527,7 +1525,9 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                 )}
 
                 {/* Auto-Detected Recipes */}
-                {autoDetectResult && autoDetectResult.recipes.length > 0 && playgroundMode !== "map" && (
+                {(playgroundMode === "css" || playgroundMode === "js") &&
+                  autoDetectResult &&
+                  autoDetectResult.recipes.length > 0 && (
                   <div className="space-y-2">
                     <div className="text-xs font-medium text-[#111113]">
                       {pick("Detected Repeating Recipes (click to apply)", "偵測到的重複結構範本（點擊套用）")}
@@ -1556,7 +1556,7 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                 )}
 
                 {/* Preview Sample Items Table */}
-                {previewResult && playgroundMode !== "map" && (
+                {(playgroundMode === "css" || playgroundMode === "js") && previewResult && (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-[#111113]">
@@ -1613,10 +1613,10 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                 )}
 
                 {/* Calm Empty State */}
-                {!previewResult &&
-                  !autoDetectResult &&
+                {!(playgroundMode === "extract" && extractResult) &&
                   !(playgroundMode === "map" && siteMapResult) &&
-                  !(playgroundMode === "extract" && extractResult) && (
+                  !((playgroundMode === "css" || playgroundMode === "js") &&
+                    (previewResult || autoDetectResult)) && (
                     <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-black/[0.1] bg-[#F5F5F7]/50 px-6 py-16 text-center">
                       <Sparkles className="h-7 w-7 text-[#86868B]" />
                       <div className="mt-3 text-sm font-medium text-[#111113]">

@@ -1,3 +1,7 @@
+import { requestJson } from "./request";
+
+export { ApiError } from "./request";
+
 export interface UserProfile {
   id: string;
   username: string;
@@ -27,16 +31,6 @@ export interface CoreOverview {
   database: string;
   redis: string;
   active_workers: WorkerItem[];
-}
-
-export interface CampaignItem {
-  id: string;
-  company_id: string;
-  title: string;
-  market: string;
-  budget_hkd: number;
-  status: string;
-  created_at: string;
 }
 
 export interface ProfileConfig {
@@ -210,52 +204,6 @@ export interface AIInsightItem {
   analyzed_at: string;
 }
 
-export interface DiscoveryCardItem {
-  record_id: string;
-  captured_at?: string | null;
-  age_hours?: number | null;
-  freshness_status?: "fresh" | "aging" | "stale";
-  videos_found?: number;
-  video_history?: {
-    title: string;
-    url: string;
-    views: number | null;
-    published_at: string | null;
-    captured_at?: string | null;
-  }[];
-  social_links?: Record<string, string>;
-  observed_track_a: {
-    title: string;
-    creator: string | null;
-    views: number | null;
-    published_at: string | null;
-    url: string;
-    job_id: string;
-    raw_evidence_id: string;
-    config_hash: string;
-  };
-  ai_insight: {
-    status: string;
-    provider: string;
-    model: string;
-    topics: string[];
-    language: string | null;
-    hk_relevance_score: number | null;
-    summary: string | null;
-    brand_fit_notes: string | null;
-  } | null;
-  commercial_track_b: {
-    evidence_id: string;
-    verified_linkage: boolean;
-    quote_hkd: number | null;
-    quote_type: string;
-    platform: string;
-    deliverable: string;
-    hk_audience_share: number | null;
-    source_reference: string;
-  } | null;
-}
-
 export interface CommercialEvidenceItem {
   id: string;
   company_id: string;
@@ -294,52 +242,6 @@ export interface AllocationPlan {
     utility: number;
     source_reference: string;
   }[];
-}
-
-export interface ScenarioResult {
-  basis: string;
-  expected_clicks: number;
-  expected_conversions: number;
-  attributed_revenue_hkd: number;
-  roas: number | null;
-  contribution_roi: number | null;
-}
-
-export interface ResearchRunItem {
-  id: string;
-  company_id: string;
-  mode: string;
-  phase: string;
-  brief_text: string;
-  confirmed_criteria: {
-    market: string;
-    platform: string;
-    deliverable: string;
-    full_budget_hkd: number;
-    test_budget_hkd: number;
-  };
-  hybrid_consent: boolean;
-  linked_job_id: string | null;
-  findings: {
-    track_a_leads_available: number;
-    ai_insights_completed: number;
-    eligible_commercial_count: number;
-    excluded_commercial: {
-      evidence_id: string;
-      creator_name: string;
-      quote_hkd: number | null;
-      quote_type: string;
-      reasons: string[];
-    }[];
-    hybrid_note: string;
-    remaining_gaps: string[];
-  };
-  allocation_result: {
-    full_plan: AllocationPlan;
-    test_plan: AllocationPlan;
-    default_scenario: ScenarioResult;
-  };
-  created_at: string;
 }
 
 export interface ExecutionEventItem {
@@ -667,19 +569,6 @@ export interface CoreTelemetryOverview {
   }[];
 }
 
-export interface McpCatalogResponse {
-  transport: string;
-  db_isolation: string;
-  tool_count: number;
-  tools: {
-    name: string;
-    group: string;
-    scope: string;
-    http_endpoint: string;
-    description: string;
-  }[];
-}
-
 export interface AnalyzeCampaignResponse {
   run_id: string;
   cached: boolean;
@@ -794,61 +683,21 @@ export interface CopilotChatResponse {
   tool_calls: CopilotToolCallCard[];
 }
 
-export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-
-  if (res.status === 204) {
-    return undefined as T;
-  }
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(res.status, data.detail || `Request failed (${res.status})`);
-  }
-  return data as T;
-}
-
 export const api = {
-  health: () => request<HealthStatus>("/api/health"),
-  me: () => request<UserProfile>("/api/auth/me"),
+  health: () => requestJson<HealthStatus>("/api/health"),
+  me: () => requestJson<UserProfile>("/api/auth/me"),
   login: (username: string, password: string) =>
-    request<{ token: string; user: UserProfile }>("/api/auth/login", {
+    requestJson<{ token: string; user: UserProfile }>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password }),
     }),
-  logout: () => request<void>("/api/auth/logout", { method: "POST" }),
-  coreOverview: () => request<CoreOverview>("/api/core/overview"),
-  listCampaigns: () => request<CampaignItem[]>("/api/harbourline/campaigns"),
-  createCampaign: (payload: { title: string; market: string; budget_hkd: number }) =>
-    request<CampaignItem>("/api/harbourline/campaigns", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  logout: () => requestJson<void>("/api/auth/logout", { method: "POST" }),
+  coreOverview: () => requestJson<CoreOverview>("/api/core/overview"),
   listSources: (includeFixtures = false) =>
-    request<SourceItem[]>(`/api/core/sources?include_fixtures=${includeFixtures}`),
-  runPreview: (source_id: string, configuration: ProfileConfig) =>
-    request<PreviewResponse>("/api/core/preview", {
-      method: "POST",
-      body: JSON.stringify({ source_id, configuration }),
-    }),
+    requestJson<SourceItem[]>(`/api/core/sources?include_fixtures=${includeFixtures}`),
   listJobs: (includeFixtures = false) =>
-    request<JobItem[]>(`/api/core/jobs?include_fixtures=${includeFixtures}`),
-  inspectJob: (jobId: string) => request<JobInspectResponse>(`/api/core/jobs/${jobId}/inspect`),
+    requestJson<JobItem[]>(`/api/core/jobs?include_fixtures=${includeFixtures}`),
+  inspectJob: (jobId: string) => requestJson<JobInspectResponse>(`/api/core/jobs/${jobId}/inspect`),
   triggerLiveScrape: (payload: {
     keyword: string;
     sector?: string;
@@ -856,125 +705,34 @@ export const api = {
     max_pages?: number;
     proxy_mode?: string;
   }) =>
-    request<{ job: JobItem; accepted_count: number }>("/api/core/scrape/live", {
+    requestJson<{ job: JobItem; accepted_count: number }>("/api/core/scrape/live", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
-  customScrapePreview: (payload: {
-    start_url: string;
-    item_selector: string;
-    fields: Record<string, string>;
-    required_fields?: string[];
-    next_page_selector?: string;
-    max_pages?: number;
-    proxy_mode?: string;
-    render_mode?: "http" | "js";
-  }) =>
-    request<PreviewResponse>("/api/core/scrape/custom-preview", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  customScrapeRun: (payload: {
-    source_name?: string;
-    domain_prompt?: string;
-    start_url: string;
-    item_selector: string;
-    fields: Record<string, string>;
-    required_fields?: string[];
-    next_page_selector?: string;
-    max_pages?: number;
-    proxy_mode?: string;
-    render_mode?: "http" | "js";
-    run_inline?: boolean;
-  }) =>
-    request<JobItem>("/api/core/scrape/custom-run", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  createJob: (source_id: string) =>
-    request<JobItem>("/api/core/jobs", {
-      method: "POST",
-      body: JSON.stringify({ source_id }),
     }),
   controlJob: (jobId: string, action: "pause" | "resume" | "cancel") =>
-    request<JobItem>(`/api/core/jobs/${jobId}/${action}`, { method: "POST" }),
-  listRecords: (q?: string) =>
-    request<AcceptedRecordItem[]>(
-      q ? `/api/core/records?q=${encodeURIComponent(q)}` : "/api/core/records"
-    ),
-  listQuarantine: () => request<QuarantinedRecordItem[]>("/api/core/quarantine"),
+    requestJson<JobItem>(`/api/core/jobs/${jobId}/${action}`, { method: "POST" }),
   getEvidence: (evidenceId: string) =>
-    request<EvidenceDetailItem>(`/api/core/evidence/${evidenceId}`),
-  listProxies: () => request<ProxyItem[]>("/api/core/proxies"),
-  checkAllProxies: () => request<ProxyItem[]>("/api/core/proxies/check-all", { method: "POST" }),
-  toggleProxy: (proxyId: string) =>
-    request<ProxyItem>(`/api/core/proxies/${proxyId}/toggle`, { method: "POST" }),
-  aiStatus: () => request<AIStatusResponse>("/api/core/ai/status"),
+    requestJson<EvidenceDetailItem>(`/api/core/evidence/${evidenceId}`),
+  listProxies: () => requestJson<ProxyItem[]>("/api/core/proxies"),
+  checkAllProxies: () => requestJson<ProxyItem[]>("/api/core/proxies/check-all", { method: "POST" }),
+  aiStatus: () => requestJson<AIStatusResponse>("/api/core/ai/status"),
   triggerAiAnalyze: (job_id?: string) =>
-    request<{ total: number; completed: number; unconfigured: number; failed: number }>(
+    requestJson<{ total: number; completed: number; unconfigured: number; failed: number }>(
       "/api/core/ai/analyze",
       { method: "POST", body: JSON.stringify({ job_id: job_id ?? null }) }
     ),
-  listAiInsights: () => request<AIInsightItem[]>("/api/core/ai/insights"),
-  discovery: (q?: string) =>
-    request<DiscoveryCardItem[]>(
-      q ? `/api/harbourline/discovery?q=${encodeURIComponent(q)}` : "/api/harbourline/discovery"
-    ),
-  listCommercialEvidence: () => request<CommercialEvidenceItem[]>("/api/harbourline/evidence"),
-  intakeCommercialEvidence: (payload: {
-    creator_name: string;
-    platform: string;
-    deliverable: string;
-    market: string;
-    verified_linkage: boolean;
-    median_views: number;
-    interaction_rate: number;
-    hk_audience_share: number;
-    quote_hkd: number;
-    quote_type: "firm" | "indicative";
-    source_reference: string;
-  }) =>
-    request<CommercialEvidenceItem>("/api/harbourline/evidence", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  listAiInsights: () => requestJson<AIInsightItem[]>("/api/core/ai/insights"),
+  listCommercialEvidence: () => requestJson<CommercialEvidenceItem[]>("/api/harbourline/evidence"),
   withdrawCommercialEvidence: (id: string) =>
-    request<CommercialEvidenceItem>(`/api/harbourline/evidence/${id}/withdraw`, {
+    requestJson<CommercialEvidenceItem>(`/api/harbourline/evidence/${id}/withdraw`, {
       method: "POST",
-    }),
-  runResearch: (payload: {
-    brief_text: string;
-    market: string;
-    platform: string;
-    deliverable: string;
-    full_budget_hkd: number;
-    test_budget_hkd: number;
-    mode: "standard" | "local_agent" | "hybrid";
-    hybrid_consent: boolean;
-  }) =>
-    request<ResearchRunItem>("/api/harbourline/research/run", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  listResearchRuns: () => request<ResearchRunItem[]>("/api/harbourline/research/runs"),
-  calculateScenario: (payload: {
-    impressions: number;
-    ctr: number;
-    cvr: number;
-    value_per_conversion_hkd: number;
-    spend_hkd: number;
-    contribution_margin: number;
-  }) =>
-    request<PaybackScenarioItem>("/api/harbourline/scenario", {
-      method: "POST",
-      body: JSON.stringify(payload),
     }),
   parseBrief: (payload: {
     brief_text: string;
     language?: "Cantonese" | "English";
     use_llm_polish?: boolean;
   }) =>
-    request<ParsedBriefResponse>("/api/harbourline/parse-brief", {
+    requestJson<ParsedBriefResponse>("/api/harbourline/parse-brief", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -992,7 +750,7 @@ export const api = {
     recency_window?: "30d" | "6m" | "12m" | "any";
     force_refresh?: boolean;
   }) =>
-    request<AnalyzeCampaignResponse>("/api/harbourline/analyze", {
+    requestJson<AnalyzeCampaignResponse>("/api/harbourline/analyze", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -1006,37 +764,12 @@ export const api = {
     stale_after_hours?: number;
     force?: boolean;
   }) =>
-    request<RefreshStaleResponse>("/api/harbourline/refresh-stale", {
+    requestJson<RefreshStaleResponse>("/api/harbourline/refresh-stale", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  getHarbourlineCatalog: () => request<HarbourlineCatalog>("/api/harbourline/catalog"),
-  simulatePlan: (payload: {
-    sector: string;
-    budget_hkd: number;
-    platforms: string[];
-    selected_kols: {
-      creator_name: string;
-      platform: string;
-      quote_hkd: number;
-      observed_views: number | null;
-      pricing_basis?: string;
-      hk_audience_share?: number;
-      interaction_rate?: number;
-      recommended_format?: string;
-      sample_url?: string;
-      rationale?: string;
-    }[];
-    ctr_override?: number;
-    cvr_override?: number;
-    aov_override?: number;
-    margin_override?: number;
-  }) =>
-    request<SimulatedPlanResponse>("/api/harbourline/simulate-plan", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  listCampaignPlans: () => request<SavedCampaignPlan[]>("/api/harbourline/plans"),
+  getHarbourlineCatalog: () => requestJson<HarbourlineCatalog>("/api/harbourline/catalog"),
+  listCampaignPlans: () => requestJson<SavedCampaignPlan[]>("/api/harbourline/plans"),
   createCampaignPlan: (payload: {
     name: string;
     sector: string;
@@ -1048,7 +781,7 @@ export const api = {
     selected_kols: Record<string, unknown>[];
     predicted_summary: Record<string, unknown>;
   }) =>
-    request<SavedCampaignPlan>("/api/harbourline/plans", {
+    requestJson<SavedCampaignPlan>("/api/harbourline/plans", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -1062,14 +795,14 @@ export const api = {
       actual_notes?: string;
     }
   ) =>
-    request<SavedCampaignPlan>(`/api/harbourline/plans/${planId}/actuals`, {
+    requestJson<SavedCampaignPlan>(`/api/harbourline/plans/${planId}/actuals`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
   deleteCampaignPlan: (planId: string) =>
-    request<void>(`/api/harbourline/plans/${planId}`, { method: "DELETE" }),
+    requestJson<void>(`/api/harbourline/plans/${planId}`, { method: "DELETE" }),
   upgradeKolQuote: (runId: string, creator_name: string, quote_hkd: number) =>
-    request<{ run_id: string; report: DecisionReport }>(`/api/harbourline/analyze/${runId}/quote`, {
+    requestJson<{ run_id: string; report: DecisionReport }>(`/api/harbourline/analyze/${runId}/quote`, {
       method: "POST",
       body: JSON.stringify({
         creator_name,
@@ -1077,21 +810,18 @@ export const api = {
         source_reference: "Advertiser Confirmed Firm Quote",
       }),
     }),
-  listCoreEvents: (limit = 40) =>
-    request<ExecutionEventItem[]>(`/api/core/events?limit=${limit}`),
-  coreTelemetryOverview: () => request<CoreTelemetryOverview>("/api/core/telemetry/overview"),
-  coreMcpCatalog: () => request<McpCatalogResponse>("/api/core/mcp/catalog"),
+  coreTelemetryOverview: () => requestJson<CoreTelemetryOverview>("/api/core/telemetry/overview"),
   updateSourceSettings: (
     sourceId: string,
     payload: { rate_limit_ms?: number; req_per_min?: number; domain_prompt?: string }
   ) =>
-    request<SourceItem>(`/api/core/sources/${sourceId}/settings`, {
+    requestJson<SourceItem>(`/api/core/sources/${sourceId}/settings`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  getWorkerControl: () => request<WorkerControlStatus>("/api/core/workers/control"),
+  getWorkerControl: () => requestJson<WorkerControlStatus>("/api/core/workers/control"),
   setWorkerConcurrency: (target_concurrency: number) =>
-    request<{
+    requestJson<{
       ok: boolean;
       target_concurrency: number;
       adjusted: Record<string, unknown>[];
@@ -1101,9 +831,9 @@ export const api = {
       body: JSON.stringify({ target_concurrency }),
     }),
   proxyFailoverDemo: () =>
-    request<ProxyFailoverDemoResponse>("/api/core/proxies/failover-demo", { method: "POST" }),
+    requestJson<ProxyFailoverDemoResponse>("/api/core/proxies/failover-demo", { method: "POST" }),
   listSchedules: (includeFixtures = false) =>
-    request<ScheduledJobItem[]>(`/api/core/schedules?include_fixtures=${includeFixtures}`),
+    requestJson<ScheduledJobItem[]>(`/api/core/schedules?include_fixtures=${includeFixtures}`),
   createSchedule: (payload: {
     name: string;
     source_id: string;
@@ -1113,20 +843,20 @@ export const api = {
     proxy_mode?: string;
     max_items?: number;
   }) =>
-    request<ScheduledJobItem>("/api/core/schedules", {
+    requestJson<ScheduledJobItem>("/api/core/schedules", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   toggleSchedule: (id: string) =>
-    request<ScheduledJobItem>(`/api/core/schedules/${id}/toggle`, { method: "POST" }),
+    requestJson<ScheduledJobItem>(`/api/core/schedules/${id}/toggle`, { method: "POST" }),
   runScheduleNow: (id: string, runInline = false) =>
-    request<JobItem>(`/api/core/schedules/${id}/run-now?run_inline=${runInline}`, {
+    requestJson<JobItem>(`/api/core/schedules/${id}/run-now?run_inline=${runInline}`, {
       method: "POST",
     }),
   deleteSchedule: (id: string) =>
-    request<void>(`/api/core/schedules/${id}`, { method: "DELETE" }),
+    requestJson<void>(`/api/core/schedules/${id}`, { method: "DELETE" }),
   analyzeSingleCreator: (runId: string, recordId: string) =>
-    request<{
+    requestJson<{
       status: string;
       provider: string;
       model: string;
@@ -1139,7 +869,7 @@ export const api = {
       error_message: string | null;
     }>(`/api/harbourline/analyze/${runId}/creator-ai/${recordId}`, { method: "POST" }),
   copilotTools: () =>
-    request<{
+    requestJson<{
       configured: boolean;
       provider: string;
       model: string;
@@ -1147,7 +877,7 @@ export const api = {
       tools: CopilotToolSpec[];
     }>("/api/copilot/tools"),
   copilotChat: (message: string, history: { role: "user" | "assistant"; content: string }[]) =>
-    request<CopilotChatResponse>("/api/copilot/chat", {
+    requestJson<CopilotChatResponse>("/api/copilot/chat", {
       method: "POST",
       body: JSON.stringify({ message, history }),
     }),

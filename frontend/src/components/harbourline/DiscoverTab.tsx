@@ -60,7 +60,6 @@ import {
 import { useToast } from "../ToastProvider";
 import { Button, Input } from "../ui";
 import {
-  type ActiveAssumptions,
   type AddPipelineKolInput,
   type AnalyzeOverrides,
   buildCreatorVerdict,
@@ -151,7 +150,6 @@ export interface DiscoverTabProps {
   handleRefreshStale: () => Promise<void>;
 
   budgetCap: number;
-  activeAssumptions: ActiveAssumptions;
   recommendedMix: RecommendedMixResult | null;
   onSelectRecommendedMix: (names: string[]) => void;
   onCompareTopRecommended: (names: string[]) => void;
@@ -296,7 +294,6 @@ export function DiscoverTab({
   const [showMarketDetails, setShowMarketDetails] = useState(false);
   const [showVerificationDrawer, setShowVerificationDrawer] = useState(false);
   const [openMenuCreator, setOpenMenuCreator] = useState<string | null>(null);
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!categoryOpen) return;
@@ -414,7 +411,7 @@ export function DiscoverTab({
   ) : null;
 
   return (
-    <div className="space-y-6" ref={menuContainerRef}>
+    <div className="space-y-6">
       {/* Slim Editable Summary Bar once report is active */}
       {report && !editingBrief && (
         <div className="editorial-card flex flex-wrap items-center justify-between gap-3 px-6 py-4">
@@ -1822,7 +1819,21 @@ export function DiscoverTab({
                   size="sm"
                   onClick={() => {
                     setRecencyWindow("12m");
-                    void executeAnalyze({ recency_window: "12m" }, true);
+                    void executeAnalyze(
+                      {
+                        sector: report.query.sector,
+                        keyword: report.query.keyword,
+                        budget_hkd: report.query.budget_hkd,
+                        goal: report.query.goal,
+                        platforms: report.query.platforms ?? selectedPlatforms,
+                        product_price_hkd: report.query.product_price_hkd ?? undefined,
+                        target_audience: report.query.target_audience ?? undefined,
+                        content_format: report.query.content_format ?? undefined,
+                        creator_tier: report.query.creator_tier ?? undefined,
+                        recency_window: "12m",
+                      },
+                      true
+                    );
                   }}
                   className="rounded-full bg-[#141413] text-white"
                 >
@@ -2035,11 +2046,11 @@ export function DiscoverTab({
                             <Video className="h-3.5 w-3.5 text-[#6E6E73]" />
                             {pick("Recent Videos & Posts", "近期影片與帖文")}
                           </span>
-                          {recentVideos.length <= 1 ? (
+                          {recentVideos.length === 1 ? (
                             <span className="text-[10px] text-[#8E8E93]">
                               {pick("1 recent sample scraped", "僅擷取到 1 條近期樣本")}
                             </span>
-                          ) : (
+                          ) : recentVideos.length > 1 ? (
                             <button
                               type="button"
                               onClick={() => onSelectKol(kol)}
@@ -2047,7 +2058,7 @@ export function DiscoverTab({
                             >
                               {pick(`View all ${kol.videos_found} videos →`, `查看全部 ${kol.videos_found} 條影片 →`)}
                             </button>
-                          )}
+                          ) : null}
                         </div>
 
                         {recentVideos.length === 0 ? (
@@ -2111,8 +2122,9 @@ export function DiscoverTab({
                         </button>
                         <button
                           type="button"
+                          disabled={!inCompare && pkCompareNames.length >= 3}
                           onClick={() => togglePkCompare(kol.creator_name)}
-                          className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                          className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                             inCompare
                               ? "bg-blue-700 text-white"
                               : "border border-[#E7E5E0] bg-white text-[#52525B] hover:text-[#141413]"
@@ -2172,11 +2184,13 @@ export function DiscoverTab({
                             </button>
                             <button
                               type="button"
+                              disabled={inPipeline}
                               onClick={() => {
+                                if (inPipeline) return;
                                 void handleAddCreatorToPipeline(kol);
                                 setOpenMenuCreator(null);
                               }}
-                              className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#141413] hover:bg-[#FAF9F5] cursor-pointer"
+                              className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#141413] hover:bg-[#FAF9F5] disabled:opacity-60 disabled:cursor-default cursor-pointer"
                             >
                               {inPipeline ? (
                                 <Check className="h-3.5 w-3.5 text-emerald-600" />
