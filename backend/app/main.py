@@ -21,6 +21,7 @@ from app.models import (
     COMPANY_ROLES,
     CORE_ROLES,
     CompanyCampaign,
+    CoreApiKey,
     SessionToken,
     User,
     UserRole,
@@ -40,6 +41,7 @@ app.add_middleware(
 
 DbSession = Annotated[Session, Depends(get_db)]
 AuthHeader = Annotated[str | None, Header()]
+ApiKeyHeader = Annotated[str | None, Header(alias="X-API-Key")]
 
 
 class LoginRequest(BaseModel):
@@ -115,7 +117,14 @@ def serialize_user(user: User) -> UserProfile:
     )
 
 
-def extract_token(request: Request, authorization: str | None) -> str | None:
+def extract_token(
+    request: Request,
+    authorization: str | None,
+    x_api_key: str | None = None,
+) -> str | None:
+    api_key = (x_api_key or request.headers.get("x-api-key") or "").strip()
+    if api_key:
+        return api_key
     if authorization and authorization.lower().startswith("bearer "):
         return authorization.split(" ", 1)[1].strip()
     return request.cookies.get(settings.session_cookie_name)
@@ -125,13 +134,35 @@ def get_current_user(
     request: Request,
     db: DbSession,
     authorization: AuthHeader = None,
+    x_api_key: ApiKeyHeader = None,
 ) -> User:
-    raw_token = extract_token(request, authorization)
+    raw_token = extract_token(request, authorization, x_api_key)
     if not raw_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
+
+    if raw_token.startswith("sk_core_"):
+        key_row = db.scalar(select(CoreApiKey).where(CoreApiKey.key_hash == hash_token(raw_token)))
+        if key_row is None or key_row.revoked_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked API key",
+            )
+        user = db.get(User, key_row.created_by_user_id)
+        if not user or not user.is_active:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Inactive user")
+        if UserRole(user.role) not in CORE_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Collection Core access requires operator or admin role",
+            )
+        key_row.usage_count += 1
+        key_row.last_used_at = datetime.now(UTC)
+        db.commit()
+        db.refresh(user)
+        return user
 
     session_row = db.get(SessionToken, hash_token(raw_token))
     if session_row is None:
@@ -242,7 +273,7 @@ def logout(
     authorization: AuthHeader = None,
 ) -> None:
     raw_token = extract_token(request, authorization)
-    if raw_token:
+    if raw_token and not raw_token.startswith("sk_core_"):
         row = db.get(SessionToken, hash_token(raw_token))
         if row:
             db.delete(row)

@@ -38,5 +38,13 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def create_core_api_key() -> tuple[str, str, str]:
+    """Generate a scoped Collection Core API key returning `(raw_key, key_prefix, key_hash)`."""
+    raw_key = f"sk_core_{secrets.token_urlsafe(24)}"
+    key_prefix = raw_key[:14]
+    key_hash = hash_token(raw_key)
+    return raw_key, key_prefix, key_hash
+
+
 def session_expiry() -> datetime:
     return datetime.now(UTC) + timedelta(hours=settings.session_ttl_hours)
