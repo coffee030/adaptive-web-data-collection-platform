@@ -8,6 +8,7 @@ import { Button } from "../ui";
 import {
   type ActiveAssumptions,
   EmptyReportCard,
+  formatGoalLabel,
   formatHkd,
   formatNumber,
   formatSignedHkd,
@@ -26,7 +27,7 @@ export interface ExecutiveDeckTabProps {
   onGoDiscover: () => void;
 }
 
-/** VIEW 5: Magazine-Grade Printable Client Proposal Deck synced live with sensitivity assumptions. */
+/** VIEW 5: Magazine-Grade Printable Client Proposal Deck synced live with campaign assumptions. */
 export function ExecutiveDeckTab({
   report,
   runId,
@@ -45,13 +46,15 @@ export function ExecutiveDeckTab({
     return (
       <div className="space-y-6">
         <EmptyReportCard
-          title={pick("Generate a campaign discovery first", "請先於「探索創作者」執行搜尋")}
-          ctaLabel={pick("Go to Discover", "前往探索")}
+          title={pick("Find creators for your campaign first", "請先於「尋找創作者」執行搜尋")}
+          ctaLabel={pick("Go to Find Creators", "前往尋找創作者")}
           onGoDiscover={onGoDiscover}
         />
       </div>
     );
   }
+
+  const goalLabel = formatGoalLabel(report.query.goal, pick);
 
   return (
     <div className="space-y-6">
@@ -60,12 +63,12 @@ export function ExecutiveDeckTab({
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
           <div>
             <h2 className="font-editorial text-3xl text-[#141413]">
-              {pick("Executive Client Proposal Deck", "行政級客戶提案簡報")}
+              {pick("Client Proposal", "客戶提案簡報")}
             </h2>
             <p className="text-xs text-[#6E6E73]">
               {pick(
-                "Boardroom-ready editorial layout synced live with your sensitivity assumptions & shortlisted creators.",
-                "雜誌級提案排版，即時同步敏感度假設與已選創作者名單，支援一鍵列印或存為 PDF。"
+                "Clean client-ready proposal synced live with your chosen creators and campaign assumptions.",
+                "雜誌級客戶提案排版，即時同步已選創作者名單與預算假設，支援一鍵列印或存為 PDF。"
               )}
             </p>
           </div>
@@ -98,7 +101,7 @@ export function ExecutiveDeckTab({
         <div className="editorial-card overflow-hidden bg-white">
           <div className="border-b border-[#E7E5E0] bg-[#FAF9F5] p-8 sm:p-10">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono uppercase tracking-widest text-[#6E6E73]">
-              <span>{companyName || "Harbourline Client"} · HK Creator Strategy</span>
+              <span>{companyName || "Harbourline Client"} · HK Creator Proposal</span>
               <span>{new Date().toLocaleDateString("en-HK", { year: "numeric", month: "long", day: "numeric" })}</span>
             </div>
             <h1 className="mt-4 font-editorial text-4xl sm:text-5xl tracking-tight text-[#141413]">
@@ -106,8 +109,8 @@ export function ExecutiveDeckTab({
             </h1>
             <p className="mt-3 max-w-2xl text-sm leading-relaxed text-[#52525B]">
               {pick(
-                `Prepared for ${companyName || "Brand Team"} · Sector: ${report.query.sector} · Objective: ${report.query.goal} · Budget Cap: ${formatHkd(report.query.budget_hkd)}. Deterministic ROI modeling with strict Track A / Track B commercial separation.`,
-                `專為 ${companyName || "品牌團隊"} 擬定 · 行業：${report.query.sector_label_zh ?? report.query.sector} · 目標：${report.query.goal} · 預算上限：${formatHkd(report.query.budget_hkd)}。採用純確定性財務模型與嚴格 Track A / Track B 商業核實隔離。`
+                `Prepared for ${companyName || "Brand Team"} · Industry: ${report.query.sector} · Goal: ${goalLabel} · Budget Cap: ${formatHkd(report.query.budget_hkd)}. Built from observed creator performance and verified partner quotes where locked.`,
+                `專為 ${companyName || "品牌團隊"} 擬定 · 行業：${report.query.sector_label_zh ?? report.query.sector} · 目標：${goalLabel} · 預算上限：${formatHkd(report.query.budget_hkd)}。結合公開頻道實測數據與已核實合作報價估算成效。`
               )}
             </p>
           </div>
@@ -116,24 +119,27 @@ export function ExecutiveDeckTab({
           <div className="grid grid-cols-2 divide-x divide-y divide-[#E7E5E0] border-b border-[#E7E5E0] sm:grid-cols-4 sm:divide-y-0">
             {[
               {
-                label: pick("Planned Allocation", "建議總投放"),
+                label: pick("Planned Spend", "建議總投放"),
                 val: formatHkd(totalSpend),
                 cls: "text-[#141413]",
                 sub: `${pickedNames.length} ${pick("selected creators", "位精選創作者")}`,
                 subCls: "text-[#6E6E73]",
               },
               {
-                label: pick("Projected Reach", "預計總觀看"),
+                label: pick("Projected Views", "預計總觀看"),
                 val: formatNumber(activeSim?.estimated_impressions ?? report.executive_summary.expected_impressions),
                 cls: "text-[#141413]",
                 sub: `~${(activeBase?.expected_conversions ?? 0).toFixed(1)} ${pick("projected orders", "宗預計訂單")}`,
                 subCls: "text-[#6E6E73]",
               },
               {
-                label: pick("Attributed Revenue", "預計歸因營業額"),
+                label: pick("Est. Sales Revenue", "預計帶來營業額"),
                 val: formatHkd(activeBase?.attributed_revenue_hkd),
                 cls: "text-blue-700",
-                sub: activeBase?.roas != null ? `${activeBase.roas}× ROAS` : "— ROAS",
+                sub:
+                  activeBase?.roas != null
+                    ? `${activeBase.roas}× ${pick("Est. Return", "預計回報")}`
+                    : `— ${pick("Est. Return", "預計回報")}`,
                 subCls: "font-medium text-blue-600",
               },
               {
@@ -157,12 +163,13 @@ export function ExecutiveDeckTab({
 
           {/* Shortlisted Creator Roster */}
           <div className="p-8 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-editorial text-2xl text-[#141413]">
                 {pick("Recommended Creator Roster", "建議合作創作者名單")}
               </h3>
               <span className="text-xs text-[#6E6E73]">
-                AOV HK${Math.round(activeAssumptions.aov)} · LTV {activeAssumptions.ltvMultiplier.toFixed(1)}× ·{" "}
+                {pick("Avg Order", "平均訂單")} HK${Math.round(activeAssumptions.aov)} ·{" "}
+                {pick("Repeat Orders", "回購倍數")} {activeAssumptions.ltvMultiplier.toFixed(1)}× ·{" "}
                 {pick("Margin", "毛利")} {Math.round(activeAssumptions.margin * 100)}%
               </span>
             </div>
@@ -172,9 +179,9 @@ export function ExecutiveDeckTab({
                   <tr>
                     <th className="px-4 py-3 font-medium">{pick("Creator", "創作者")}</th>
                     <th className="px-4 py-3 font-medium">{pick("Deliverable", "建議內容")}</th>
-                    <th className="px-4 py-3 text-right font-medium">{pick("Quote", "報價")}</th>
+                    <th className="px-4 py-3 text-right font-medium">{pick("Est. / Firm Fee", "報價")}</th>
                     <th className="px-4 py-3 text-right font-medium">{pick("Est. Views", "預計觀看")}</th>
-                    <th className="px-4 py-3 text-right font-medium">{pick("Revenue", "預計營業額")}</th>
+                    <th className="px-4 py-3 text-right font-medium">{pick("Est. Revenue", "預計營業額")}</th>
                     <th className="px-4 py-3 text-right font-medium">{pick("Net Profit", "淨利潤")}</th>
                   </tr>
                 </thead>
@@ -186,8 +193,8 @@ export function ExecutiveDeckTab({
                         <div className="text-[10px] font-normal text-[#6E6E73]">
                           {row.active_media.join(" · ")} ·{" "}
                           {row.pricing_basis === "verified_track_b"
-                            ? pick("Verified Firm Quote", "已核實正式報價")
-                            : pick("Market Estimate", "市場估算")}
+                            ? pick("Verified Partner Quote", "已核實合作報價")
+                            : pick("Public Estimate", "公開市場估算")}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-[#52525B]">{row.recommended_format}</td>
