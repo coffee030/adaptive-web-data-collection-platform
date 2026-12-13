@@ -450,8 +450,8 @@ def copilot_chat(
         transport = _InternalAsgiTransport(app, TestClient)
         base_url = "http://internal-mcp"
     else:
-        derived_base = str(request.base_url).rstrip("/") if request.base_url else ""
-        base_url = derived_base or "http://127.0.0.1:8000"
+        local_port = request.url.port
+        base_url = f"http://127.0.0.1:{local_port}" if local_port else "http://127.0.0.1:8000"
     try:
         scoped = ScopedPlatformClient(
             base_url=base_url,

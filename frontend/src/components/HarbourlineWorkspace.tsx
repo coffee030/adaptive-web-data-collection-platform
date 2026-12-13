@@ -704,7 +704,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const applyCreatorMixWithUndo = (nextNames: string[], labelEn: string, labelZh: string) => {
     if (!report || nextNames.length === 0) return;
-    const prevNames = pickedNames;
+    const prevNames = pickedNamesRef.current;
     const sameSet =
       prevNames.length === nextNames.length &&
       prevNames.every((n) => nextNames.includes(n));
@@ -717,6 +717,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     const targetBudget = report.query.budget_hkd;
     const targetPlatforms = report.query.platforms ?? selectedPlatforms;
 
+    pickedNamesRef.current = nextNames;
     setPickedNames(nextNames);
     void runSimulation(
       nextNames,
@@ -735,6 +736,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
           `已將原選 ${prevNames.length} 位換成 ${nextNames.length} 位均衡組合`
         ),
         onUndo: () => {
+          pickedNamesRef.current = prevNames;
           setPickedNames(prevNames);
           void runSimulation(
             prevNames,

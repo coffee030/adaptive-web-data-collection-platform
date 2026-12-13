@@ -35,6 +35,17 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
+[tool.ruff.lint.isort]
+known-first-party = [
+    "app",
+    "mcp_server",
+    "tests",
+    "migrations",
+    "benchmark_site",
+    "proxy_node",
+    "scripts",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

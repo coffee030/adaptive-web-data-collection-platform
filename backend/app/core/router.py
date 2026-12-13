@@ -628,11 +628,6 @@ def build_core_router(require_core_user) -> APIRouter:
         job = db.get(CollectionJob, job_id)
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
-        if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Cannot compute diff while job is {job.status}",
-            )
         enriched = _enrich_jobs(db, [job])[0]
         profile = db.get(ProfileVersion, job.profile_version_id)
         records = db.scalars(
@@ -1293,11 +1288,6 @@ def build_core_router(require_core_user) -> APIRouter:
         job = db.get(CollectionJob, job_id)
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
-        if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Cannot compute diff while job is {job.status}",
-            )
 
         current = JobStatus(job.status)
         if action == "pause":

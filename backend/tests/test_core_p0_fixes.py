@@ -1229,3 +1229,82 @@ def test_copilot_chat_derives_base_url_from_request_base_url(
     copilot_chat(CopilotChatRequest(message="hello"), req, user)
     assert captured_base_urls == ["http://127.0.0.1:9001"]
 
+    proxied_scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/copilot/chat",
+        "headers": [(b"host", b"localhost")],
+        "scheme": "http",
+        "server": ("api", 8000),
+        "query_string": b"",
+    }
+    copilot_chat(CopilotChatRequest(message="hello"), Request(proxied_scope), user)
+    assert captured_base_urls[-1] == "http://127.0.0.1:8000"
+
+
+def test_inspect_and_control_job_allow_running_and_queued_jobs(
+    client: Any,
+    db_session: Session,
+) -> None:
+    login_res = client.post(
+        "/api/auth/login",
+        json={"username": "operator", "password": "operator123"},
+    )
+    assert login_res.status_code == 200
+
+    source = Source(
+        name="Running Control Test Source",
+        base_url="https://example.com",
+        approval_status="approved",
+        is_fixture=False,
+    )
+    db_session.add(source)
+    db_session.flush()
+    profile = ProfileVersion(
+        source_id=source.id,
+        version=1,
+        configuration={"item_selector": "div.item", "fields": {"title": "h2"}},
+        config_hash="abc1234567890def",
+        is_active=True,
+    )
+    db_session.add(profile)
+    db_session.flush()
+
+    running_job = CollectionJob(
+        source_id=source.id,
+        profile_version_id=profile.id,
+        config_hash=profile.config_hash,
+        status=JobStatus.RUNNING.value,
+    )
+    queued_job = CollectionJob(
+        source_id=source.id,
+        profile_version_id=profile.id,
+        config_hash=profile.config_hash,
+        status=JobStatus.QUEUED.value,
+    )
+    db_session.add_all([running_job, queued_job])
+    db_session.commit()
+
+    insp = client.get(f"/api/core/jobs/{running_job.id}/inspect")
+    assert insp.status_code == 200
+    assert insp.json()["job"]["status"] == "running"
+
+    paused = client.post(f"/api/core/jobs/{running_job.id}/pause")
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "paused"
+
+    cancelled = client.post(f"/api/core/jobs/{queued_job.id}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+
+
+def test_decode_js_single_quoted_string_handles_surrogates() -> None:
+    from app.core.live_discovery import _decode_js_single_quoted_string
+
+    paired = _decode_js_single_quoted_string(r'{"title":"香港美食\uD83D\uDE0B"}')
+    assert paired == '{"title":"香港美食😋"}'
+
+    lone = _decode_js_single_quoted_string(r'{"title":"HK\uD800"}')
+    assert lone == '{"title":"HK\ufffd"}'
+
+

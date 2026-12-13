@@ -257,7 +257,25 @@ def _decode_js_single_quoted_string(raw_escaped: str) -> str:
                     pass
             if nxt == "u" and i + 5 < n:
                 try:
-                    out.extend(chr(int(raw_escaped[i + 2 : i + 6], 16)).encode("utf-8"))
+                    cp = int(raw_escaped[i + 2 : i + 6], 16)
+                    if (
+                        0xD800 <= cp <= 0xDBFF
+                        and i + 11 < n
+                        and raw_escaped[i + 6 : i + 8] == "\\u"
+                    ):
+                        try:
+                            low = int(raw_escaped[i + 8 : i + 12], 16)
+                            if 0xDC00 <= low <= 0xDFFF:
+                                full_cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                                out.extend(chr(full_cp).encode("utf-8"))
+                                i += 12
+                                continue
+                        except ValueError:
+                            pass
+                    if 0xD800 <= cp <= 0xDFFF:
+                        out.extend(b"\xef\xbf\xbd")
+                    else:
+                        out.extend(chr(cp).encode("utf-8"))
                     i += 6
                     continue
                 except ValueError:

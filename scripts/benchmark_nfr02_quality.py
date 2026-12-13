@@ -278,16 +278,16 @@ def _run_local_benchmark(
     password: str,
 ) -> tuple[dict[str, Any], float]:
     _ensure_import_paths()
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+
     from app.config import settings
     from app.core.scraper import execute_collection_job
     from app.db import Base, build_engine, get_db
     from app.main import app as backend_app
     from app.models import CollectionJob, JobStatus, ProfileVersion, Source
     from app.seed import seed_demo_data
-    from fastapi.testclient import TestClient
-    from sqlalchemy import select
-    from sqlalchemy.orm import sessionmaker
-
     from benchmark_site.main import app as benchmark_app
 
     class _BenchmarkAsgiTransport(httpx.BaseTransport):
