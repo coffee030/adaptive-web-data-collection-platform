@@ -19,7 +19,9 @@ import {
   BookmarkCheck,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Compass,
   Copy,
@@ -33,6 +35,7 @@ import {
   Layers,
   Link2,
   Loader2,
+  Lock,
   Mail,
   MessageSquareText,
   Plus,
@@ -46,6 +49,7 @@ import {
   Tag,
   Trash2,
   TrendingUp,
+  Undo2,
   Upload,
   Users,
   Wand2,
@@ -79,7 +83,16 @@ import {
   type TrackBCsvImportError,
 } from "../lib/harbourlineV6Api";
 import { useI18n } from "../lib/i18n";
-import { AnimatedNumber, CreatorProfileView, KolCompareModal } from "./CreatorProfileView";
+import {
+  AnimatedNumber,
+  classifyAccessWall,
+  CreatorProfileView,
+  getAqsBadgeClass,
+  getFreshnessInfo,
+  getSocialEntries,
+  KolCompareModal,
+  ShimmerBlock,
+} from "./CreatorProfileView";
 import { useToast } from "./ToastProvider";
 import { Button, Input } from "./ui";
 
@@ -151,6 +164,13 @@ const CARD_SOCIAL_BADGE: Record<string, string> = {
 };
 
 type NavSection = "discover" | "pipeline" | "budget" | "plans" | "deck";
+
+interface UndoToastEntry {
+  key: string;
+  label: string;
+  onUndo: () => void;
+  onCommit: () => void | Promise<void>;
+}
 
 const PIPELINE_STAGES: { id: PipelineStage; en: string; zh: string; accent: string }[] = [
   { id: "shortlisted", en: "Shortlisted", zh: "已入圍", accent: "bg-slate-100 text-slate-700" },
@@ -249,7 +269,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     "Instagram",
     "HK Media",
   ]);
-  const [showFitFilters, setShowFitFilters] = useState(true);
+  const [showFitFilters, setShowFitFilters] = useState(false);
 
   const [kolSearch, setKolSearch] = useState("");
   const [kolPricingFilter, setKolPricingFilter] = useState<"all" | "verified" | "estimate">("all");
@@ -293,6 +313,11 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const [activeKol, setActiveKol] = useState<KolRecommendationV6 | null>(null);
   const [showAudit, setShowAudit] = useState(false);
+  const [showTrackBRateCard, setShowTrackBRateCard] = useState(false);
+  const [undoEntries, setUndoEntries] = useState<UndoToastEntry[]>([]);
+  const pendingUndoRef = useRef<Map<string, { timer: number; onCommit: () => void | Promise<void> }>>(
+    new Map()
+  );
 
   const [savedPlans, setSavedPlans] = useState<SavedCampaignPlan[]>([]);
   const [planNameInput, setPlanNameInput] = useState("");
@@ -317,11 +342,57 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [lookalikeResults, setLookalikeResults] = useState<LookalikeCreator[]>([]);
 
   useEffect(() => {
+    const timersMap = pendingUndoRef.current;
     return () => {
       if (adjusterTimerRef.current !== null) {
         window.clearTimeout(adjusterTimerRef.current);
       }
+      for (const [, entry] of timersMap.entries()) {
+        window.clearTimeout(entry.timer);
+        void entry.onCommit();
+      }
+      timersMap.clear();
     };
+  }, []);
+
+  const scheduleCoyoteUndo = useCallback(
+    (entry: UndoToastEntry) => {
+      const existing = pendingUndoRef.current.get(entry.key);
+      if (existing) {
+        window.clearTimeout(existing.timer);
+      }
+      const timer = window.setTimeout(() => {
+        pendingUndoRef.current.delete(entry.key);
+        setUndoEntries((prev) => prev.filter((u) => u.key !== entry.key));
+        void entry.onCommit();
+      }, 5000);
+      pendingUndoRef.current.set(entry.key, { timer, onCommit: entry.onCommit });
+      setUndoEntries((prev) => [...prev.filter((u) => u.key !== entry.key).slice(-1), entry]);
+    },
+    []
+  );
+
+  const handleTriggerUndo = useCallback((key: string) => {
+    const pending = pendingUndoRef.current.get(key);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      pendingUndoRef.current.delete(key);
+    }
+    setUndoEntries((prev) => {
+      const target = prev.find((u) => u.key === key);
+      if (target) target.onUndo();
+      return prev.filter((u) => u.key !== key);
+    });
+  }, []);
+
+  const handleDismissUndo = useCallback((key: string) => {
+    const pending = pendingUndoRef.current.get(key);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      pendingUndoRef.current.delete(key);
+      void pending.onCommit();
+    }
+    setUndoEntries((prev) => prev.filter((u) => u.key !== key));
   }, []);
 
   useEffect(() => {
@@ -396,7 +467,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       currentReport: DecisionReportV6,
       currentBudget: number,
       currentPlatforms: string[],
-      overrides?: { aov?: number; margin?: number; ctr?: number; cvr?: number; ltv?: number }
+      overrides?: { aov?: number; margin?: number; ctr?: number; cvr?: number; ltv?: number },
+      rollbackNames?: string[]
     ) => {
       const selectedKols = currentReport.kol_recommendations
         .filter((k) => names.includes(k.creator_name))
@@ -432,7 +504,12 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         }
       } catch (err) {
         if (seq === simSeqRef.current) {
-          onError(err instanceof ApiError ? err.message : pick("Simulation failed", "重新計算失敗"));
+          if (rollbackNames) {
+            setPickedNames(rollbackNames);
+          }
+          const msg = err instanceof ApiError ? err.message : pick("Simulation failed", "重新計算失敗");
+          onError(msg);
+          toast.error(msg);
         }
       } finally {
         if (seq === simSeqRef.current) {
@@ -440,7 +517,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         }
       }
     },
-    [onError, pick]
+    [onError, pick, toast]
   );
 
   const currentMoneyOverrides = useCallback(() => {
@@ -703,27 +780,52 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const toggleKolSelection = (creatorName: string) => {
     if (!report) return;
-    const adding = !pickedNames.includes(creatorName);
+    const prevNames = pickedNames;
+    const adding = !prevNames.includes(creatorName);
     const next = adding
-      ? [...pickedNames, creatorName]
-      : pickedNames.filter((n) => n !== creatorName);
+      ? [...prevNames, creatorName]
+      : prevNames.filter((n) => n !== creatorName);
     setPickedNames(next);
-    toast.info(
-      adding
-        ? pick(`Added ${creatorName} to shortlist`, `已將 ${creatorName} 加入企劃`)
-        : pick(`Removed ${creatorName}`, `已從企劃移除 ${creatorName}`)
-    );
+    const targetReport = report;
+    const targetBudget = report.query.budget_hkd;
+    const targetPlatforms = report.query.platforms ?? selectedPlatforms;
     void runSimulation(
       next,
-      report,
-      report.query.budget_hkd,
-      report.query.platforms ?? selectedPlatforms,
-      currentMoneyOverrides()
+      targetReport,
+      targetBudget,
+      targetPlatforms,
+      currentMoneyOverrides(),
+      prevNames
     );
+    if (adding) {
+      toast.info(pick(`Added ${creatorName} to shortlist`, `已將 ${creatorName} 加入企劃`));
+    } else {
+      scheduleCoyoteUndo({
+        key: `shortlist:${creatorName}`,
+        label: pick(`Removed ${creatorName} from shortlist`, `已從企劃移除 ${creatorName}`),
+        onUndo: () => {
+          setPickedNames((curr) => {
+            const restored = curr.includes(creatorName) ? curr : [...curr, creatorName];
+            void runSimulation(
+              restored,
+              targetReport,
+              targetBudget,
+              targetPlatforms,
+              currentMoneyOverrides(),
+              curr
+            );
+            return restored;
+          });
+          toast.success(pick(`Restored ${creatorName}`, `已復原 ${creatorName}`));
+        },
+        onCommit: () => {},
+      });
+    }
   };
 
   const handleAutoPickOptimal = () => {
     if (!report) return;
+    const prevNames = pickedNames;
     const optimal = report.full_plan.selected.map((s) => s.creator_name);
     setPickedNames(optimal);
     toast.success(pick("Applied optimal mix", "已套用最佳預算組合"));
@@ -732,7 +834,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       report,
       report.query.budget_hkd,
       report.query.platforms ?? selectedPlatforms,
-      currentMoneyOverrides()
+      currentMoneyOverrides(),
+      prevNames
     );
   };
 
@@ -850,13 +953,15 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       );
       return;
     }
+    const prevNames = pickedNames;
     setPickedNames(chosen);
     void runSimulation(
       chosen,
       report,
       budgetCapVal,
       report.query.platforms ?? selectedPlatforms,
-      currentMoneyOverrides()
+      currentMoneyOverrides(),
+      prevNames
     );
     toast.success(
       pick(
@@ -1125,6 +1230,29 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     contact_emails?: string[];
     recommended_format?: string;
   }) => {
+    const key = kol.creator_name.trim().toLowerCase();
+    const existing = pipelineByCreatorKey.get(key);
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    if (!existing) {
+      const optimistic: CreatorPipelineItem = {
+        id: tempId,
+        company_id: user.company_id ?? "",
+        creator_name: kol.creator_name,
+        platform: kol.platform || "YouTube",
+        stage: "shortlisted",
+        quoted_hkd: kol.quote_hkd ?? null,
+        agreed_hkd: null,
+        contact_email: kol.contact_emails?.[0] ?? null,
+        utm_code: "pending",
+        promo_code: "HL-SYNC",
+        tracking_url: "",
+        notes: null,
+        deliverables: kol.recommended_format ? [kol.recommended_format] : [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      setPipelineItems((prev) => [optimistic, ...prev]);
+    }
     try {
       const created = await harbourlineV6Api.addToPipeline({
         creator_name: kol.creator_name,
@@ -1136,7 +1264,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       });
       setPipelineItems((prev) => [
         created,
-        ...prev.filter((p) => p.id !== created.id),
+        ...prev.filter((p) => p.id !== created.id && p.id !== tempId),
       ]);
       toast.success(
         pick(
@@ -1145,12 +1273,20 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         )
       );
     } catch (err) {
+      if (!existing) {
+        setPipelineItems((prev) => prev.filter((p) => p.id !== tempId));
+      }
       toast.error(err instanceof ApiError ? err.message : pick("Failed to add to pipeline", "加入管線失敗"));
     }
   };
 
   const handleAdvancePipelineStage = async (item: CreatorPipelineItem, nextStage: PipelineStage) => {
-    setPipelineSavingId(item.id);
+    if (item.id.startsWith("temp-")) return;
+    const previousStage = item.stage;
+    // 0ms optimistic stage transition
+    setPipelineItems((prev) =>
+      prev.map((p) => (p.id === item.id ? { ...p, stage: nextStage } : p))
+    );
     try {
       const updated = await harbourlineV6Api.updatePipelineItem(item.id, { stage: nextStage });
       setPipelineItems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -1158,9 +1294,10 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         pick(`Moved ${item.creator_name} to ${nextStage}`, `已將 ${item.creator_name} 移至 ${nextStage}`)
       );
     } catch (err) {
+      setPipelineItems((prev) =>
+        prev.map((p) => (p.id === item.id ? { ...p, stage: previousStage } : p))
+      );
       toast.error(err instanceof ApiError ? err.message : pick("Stage update failed", "更新階段失敗"));
-    } finally {
-      setPipelineSavingId(null);
     }
   };
 
@@ -1182,14 +1319,35 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     }
   };
 
-  const handleDeletePipelineItem = async (itemId: string) => {
-    try {
-      await harbourlineV6Api.deletePipelineItem(itemId);
-      setPipelineItems((prev) => prev.filter((p) => p.id !== itemId));
-      toast.info(pick("Removed from CRM pipeline", "已從 CRM 管線移除"));
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : pick("Delete failed", "刪除失敗"));
-    }
+  const handleDeletePipelineItem = (itemId: string) => {
+    const targetItem = pipelineItems.find((p) => p.id === itemId);
+    if (!targetItem || targetItem.id.startsWith("temp-")) return;
+    setPipelineItems((prev) => prev.filter((p) => p.id !== itemId));
+    scheduleCoyoteUndo({
+      key: `pipeline:${itemId}`,
+      label: pick(
+        `Removed ${targetItem.creator_name} from CRM pipeline`,
+        `已從 CRM 管線移除 ${targetItem.creator_name}`
+      ),
+      onUndo: () => {
+        setPipelineItems((prev) =>
+          prev.some((p) => p.id === targetItem.id) ? prev : [targetItem, ...prev]
+        );
+        toast.success(
+          pick(`Restored ${targetItem.creator_name}`, `已復原 ${targetItem.creator_name}`)
+        );
+      },
+      onCommit: async () => {
+        try {
+          await harbourlineV6Api.deletePipelineItem(targetItem.id);
+        } catch (err) {
+          setPipelineItems((prev) =>
+            prev.some((p) => p.id === targetItem.id) ? prev : [targetItem, ...prev]
+          );
+          toast.error(err instanceof ApiError ? err.message : pick("Delete failed", "刪除失敗"));
+        }
+      },
+    });
   };
 
   const handleOpenLookalike = async (kol: KolRecommendationV6) => {
@@ -1380,39 +1538,99 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         ? pick(activeCategoryObj.name, activeCategoryObj.label_zh)
         : sector;
 
+  const analyzeWallKind = classifyAccessWall(analyzeError);
+  const discoveryProgressBanner = analyzing ? (
+    <div className="editorial-card space-y-3 p-4">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="inline-flex items-center gap-2 font-semibold text-[#141413]">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#141413]" />
+          {progressSteps[progressIdx]}
+        </span>
+        <span className="font-mono text-[11px] text-[#6E6E73]">
+          {progressIdx + 1} / {progressSteps.length}
+        </span>
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#EFECE4]">
+        <motion.div
+          className="h-full rounded-full bg-[#141413]"
+          initial={{ width: "12%" }}
+          animate={{ width: `${Math.round(((progressIdx + 1) / progressSteps.length) * 100)}%` }}
+          transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+        />
+      </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {progressSteps.map((step, idx) => (
+          <div
+            key={step}
+            className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] leading-snug transition ${
+              idx < progressIdx
+                ? "bg-emerald-50/80 font-medium text-emerald-800"
+                : idx === progressIdx
+                  ? "bg-[#FAF9F5] font-semibold text-[#141413] ring-1 ring-black/10"
+                  : "text-[#8E8E93]"
+            }`}
+          >
+            {idx < progressIdx ? (
+              <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+            ) : (
+              <span className="font-mono text-[10px]">{idx + 1}.</span>
+            )}
+            <span className="truncate">{step}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  ) : null;
+
+  const renderEmptyReportCta = (enTitle: string, zhTitle: string) => (
+    <div className="editorial-card p-10 text-center space-y-3">
+      <p className="font-editorial text-3xl text-[#141413]">{pick(enTitle, zhTitle)}</p>
+      <Button onClick={() => setNav("discover")} className="rounded-full bg-[#141413] text-white">
+        {pick("Go to Discover", "前往探索")}
+      </Button>
+    </div>
+  );
+
   return (
     <div className="space-y-7 pb-12">
       {/* Floating Translucent Top Pill Navigation (Zero SaaS Sidebar) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex flex-wrap items-center gap-1 rounded-full border border-black/10 bg-white/85 p-1 shadow-xs backdrop-blur-xl">
           {[
-            { id: "discover" as const, en: "Discover", zh: "探索創作者", icon: Compass },
+            {
+              id: "discover" as const,
+              en: "Discover",
+              zh: "探索創作者",
+              icon: Compass,
+              badge: String(report?.kol_recommendations.length ?? 0),
+            },
             {
               id: "pipeline" as const,
               en: "CRM Pipeline",
               zh: "合作管線",
               icon: Kanban,
-              badge: pipelineItems.length > 0 ? String(pipelineItems.length) : undefined,
+              badge: String(pipelineItems.length),
             },
             {
               id: "budget" as const,
               en: "ROI & Budget Lab",
               zh: "預算與回本試算",
               icon: TrendingUp,
-              badge: pickedNames.length > 0 ? String(pickedNames.length) : undefined,
+              badge: String(pickedNames.length),
             },
             {
               id: "plans" as const,
               en: "Saved Plans",
               zh: "已存企劃",
               icon: FolderKanban,
-              badge: savedPlans.length > 0 ? String(savedPlans.length) : undefined,
+              badge: String(savedPlans.length),
             },
             {
               id: "deck" as const,
               en: "Executive Deck",
               zh: "行政提案簡報",
               icon: Presentation,
+              badge: report ? "✓" : undefined,
             },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -1645,9 +1863,25 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                               </strong>
                             </div>
                           </div>
-                          <span className="rounded-full border border-[#E7E5E0] bg-white px-2.5 py-0.5 font-mono text-[10px] text-[#6E6E73]">
-                            {parsedBrief.parser_mode}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {classifyAccessWall(parsedBrief.parser_mode) === "llm_offline" ||
+                            parsedBrief.parser_mode.toLowerCase().includes("rule") ||
+                            parsedBrief.parser_mode.toLowerCase().includes("deterministic") ? (
+                              <span
+                                title={pick(
+                                  "Parsed deterministically without LLM calls — zero fabricated math.",
+                                  "採用確定性離線解析（非 LLM 生成），絕不虛構數據。"
+                                )}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-mono text-[10px] font-medium text-amber-800"
+                              >
+                                {pick("Deterministic Offline", "確定性離線解析")} · {parsedBrief.parser_mode}
+                              </span>
+                            ) : (
+                              <span className="rounded-full border border-[#E7E5E0] bg-white px-2.5 py-0.5 font-mono text-[10px] text-[#6E6E73]">
+                                {parsedBrief.parser_mode}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         <div className="grid gap-4 md:grid-cols-2">
@@ -1662,32 +1896,34 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                               </span>
                             </div>
                             <div className="grid grid-cols-2 gap-2.5 text-xs">
-                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
-                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
-                                  <span>{pick("Budget", "廣告預算")}</span>
-                                  <span>
-                                    {parsedBrief.field_sources.budget_hkd === "default"
+                              {[
+                                {
+                                  label: pick("Budget", "廣告預算"),
+                                  tag:
+                                    parsedBrief.field_sources.budget_hkd === "default"
                                       ? pick("Default", "預設")
-                                      : pick("Parsed", "已解析")}
-                                  </span>
-                                </div>
-                                <div className="mt-0.5 font-mono font-semibold text-[#141413]">
-                                  {formatHkd(parsedBrief.mandatory_constraints.budget_hkd)}
-                                </div>
-                              </div>
-                              <div className="rounded-xl bg-[#FAF9F5] p-2.5">
-                                <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
-                                  <span>{pick("Product Price", "產品單價")}</span>
-                                  <span>
-                                    {parsedBrief.field_sources.product_price_hkd === "default"
+                                      : pick("Parsed", "已解析"),
+                                  value: formatHkd(parsedBrief.mandatory_constraints.budget_hkd),
+                                },
+                                {
+                                  label: pick("Product Price", "產品單價"),
+                                  tag:
+                                    parsedBrief.field_sources.product_price_hkd === "default"
                                       ? pick("Default", "預設")
-                                      : pick("Parsed", "已解析")}
-                                  </span>
+                                      : pick("Parsed", "已解析"),
+                                  value: formatHkd(parsedBrief.mandatory_constraints.product_price_hkd),
+                                },
+                              ].map((tile) => (
+                                <div key={tile.label} className="rounded-xl bg-[#FAF9F5] p-2.5">
+                                  <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
+                                    <span>{tile.label}</span>
+                                    <span>{tile.tag}</span>
+                                  </div>
+                                  <div className="mt-0.5 font-mono font-semibold text-[#141413]">
+                                    {tile.value}
+                                  </div>
                                 </div>
-                                <div className="mt-0.5 font-mono font-semibold text-[#141413]">
-                                  {formatHkd(parsedBrief.mandatory_constraints.product_price_hkd)}
-                                </div>
-                              </div>
+                              ))}
                               <div className="col-span-2 rounded-xl bg-[#FAF9F5] p-2.5">
                                 <div className="flex items-center justify-between text-[10px] text-[#6E6E73]">
                                   <span>{pick("Required Platforms & Market", "必選平台與市場")}</span>
@@ -1785,21 +2021,6 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                               : pick("Launch Discovery", "確認並開始探索")}
                           </button>
                         </div>
-                      </div>
-                    )}
-
-                    {analyzing && (
-                      <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 sm:grid-cols-4">
-                        {progressSteps.map((step, idx) => (
-                          <div
-                            key={step}
-                            className={`text-[11px] leading-snug ${
-                              idx <= progressIdx ? "font-medium text-[#141413]" : "text-[#8E8E93]"
-                            }`}
-                          >
-                            {idx + 1}. {step}
-                          </div>
-                        ))}
                       </div>
                     )}
                   </div>
@@ -2150,29 +2371,29 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       </button>
                     </div>
                   </div>
-
-                  {analyzing && (
-                    <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 sm:grid-cols-4">
-                      {progressSteps.map((step, idx) => (
-                        <div
-                          key={step}
-                          className={`text-[11px] leading-snug ${
-                            idx <= progressIdx ? "font-medium text-[#141413]" : "text-[#8E8E93]"
-                          }`}
-                        >
-                          {idx + 1}. {step}
-                        </div>
-                      ))}
-                    </div>
-                  )}
                 </form>
                 )}
 
+                {discoveryProgressBanner}
+
                 {analyzeError && !analyzing && (
                   <div className="editorial-card flex flex-wrap items-center justify-between gap-3 border-rose-200 bg-rose-50/80 px-5 py-4 text-xs text-rose-800">
-                    <div className="flex items-center gap-2">
-                      <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
-                      <span>{analyzeError}</span>
+                    <div className="flex items-start gap-2.5">
+                      {analyzeWallKind === "login_walled" || analyzeWallKind === "captcha_blocked" ? (
+                        <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                      ) : (
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                      )}
+                      <div className="space-y-1">
+                        {(analyzeWallKind === "login_walled" || analyzeWallKind === "captcha_blocked") && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                            {analyzeWallKind === "captcha_blocked"
+                              ? pick("Stopped at CAPTCHA Gate", "已於 CAPTCHA 驗證閘安全停止")
+                              : pick("Stopped at Login Wall", "已於登入牆安全停止")}
+                          </span>
+                        )}
+                        <div>{analyzeError}</div>
+                      </div>
                     </div>
                     <Button
                       size="sm"
@@ -2187,17 +2408,28 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
                 {analyzing && !report && (
                   <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-                    {[1, 2, 3].map((idx) => (
-                      <div key={idx} className="editorial-card animate-pulse space-y-3 p-5">
-                        <div className="flex items-center justify-between">
-                          <div className="h-4 w-32 rounded-full bg-[#E7E5E0]" />
-                          <div className="h-6 w-16 rounded-full bg-[#E7E5E0]" />
+                    {[1, 2, 3, 4, 5, 6].map((idx) => (
+                      <div key={idx} className="editorial-card space-y-3.5 p-5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-2 flex-1">
+                            <ShimmerBlock className="h-4 w-36 rounded-full" />
+                            <div className="flex gap-1.5">
+                              <ShimmerBlock className="h-4 w-14 rounded-full" />
+                              <ShimmerBlock className="h-4 w-16 rounded-full" />
+                              <ShimmerBlock className="h-4 w-14 rounded-full" />
+                            </div>
+                          </div>
+                          <ShimmerBlock className="h-7 w-16 rounded-full" />
                         </div>
-                        <div className="h-3 w-full rounded-full bg-[#FAF9F5]" />
+                        <ShimmerBlock className="h-8 w-full rounded-xl" />
                         <div className="grid grid-cols-3 gap-2 rounded-2xl bg-[#FAF9F5] p-3">
-                          <div className="h-8 rounded-lg bg-[#E7E5E0]/70" />
-                          <div className="h-8 rounded-lg bg-[#E7E5E0]/70" />
-                          <div className="h-8 rounded-lg bg-[#E7E5E0]/70" />
+                          <ShimmerBlock className="h-9 rounded-xl" />
+                          <ShimmerBlock className="h-9 rounded-xl" />
+                          <ShimmerBlock className="h-9 rounded-xl" />
+                        </div>
+                        <div className="flex items-center justify-between pt-2 border-t border-[#E7E5E0]">
+                          <ShimmerBlock className="h-5 w-24 rounded-full" />
+                          <ShimmerBlock className="h-6 w-28 rounded-full" />
                         </div>
                       </div>
                     ))}
@@ -2226,7 +2458,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
               {/* Money-First Bento Summary & Creator Editorial Gallery */}
               {report && (
-                <div className="space-y-6">
+                <div className={`space-y-6 transition-opacity ${analyzing ? "opacity-60 pointer-events-none" : ""}`}>
                   <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                     <div className="editorial-card p-5">
                       <div className="text-xs text-[#6E6E73]">{pick("Allocated Budget", "預計總投放")}</div>
@@ -2642,25 +2874,16 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                       const estNet = estRev * activeAssumptions.margin - kol.quote_hkd;
                       const overBudget = kol.quote_hkd > budgetCap;
                       const isCopied = copiedCreatorName === kol.creator_name;
-                      const mergedLinks: Record<string, string> = { ...(kol.social_links ?? {}) };
-                      if (!mergedLinks.youtube) {
-                        if (kol.channel_url && kol.channel_url.startsWith("http")) {
-                          mergedLinks.youtube = kol.channel_url;
-                        } else if (kol.platform === "YouTube" && kol.sample_url.startsWith("http")) {
-                          mergedLinks.youtube = kol.sample_url;
-                        }
-                      }
-                      const socialLinks = Object.entries(mergedLinks).filter(
-                        ([, url]) => typeof url === "string" && url.startsWith("http")
+                      const socialLinks = getSocialEntries(kol);
+                      const { status: freshnessStatus, ageShort } = getFreshnessInfo(
+                        kol.freshness_status,
+                        kol.age_hours
                       );
-                      const freshnessStatus = kol.freshness_status ?? "fresh";
-                      const ageHours = kol.age_hours;
-                      const ageShort =
-                        ageHours == null
-                          ? ""
-                          : ageHours < 24
-                            ? `${Math.max(0, Math.round(ageHours))}h`
-                            : `${Math.round(ageHours / 24)}d`;
+                      const hasSocialLoginWall =
+                        kol.social_enrichment_status === "login_walled" ||
+                        Object.values(kol.social_profiles ?? {}).some(
+                          (m) => m.status === "login_walled"
+                        );
 
                       return (
                         <motion.div
@@ -2706,17 +2929,21 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                                   {kol.aqs_score != null && (
                                     <span
                                       title={(kol.aqs_factors ?? []).join(" · ")}
-                                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                                        kol.aqs_score >= 80
-                                          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                                          : kol.aqs_score >= 65
-                                            ? "border-blue-200 bg-blue-50 text-blue-700"
-                                            : kol.aqs_score >= 50
-                                              ? "border-amber-200 bg-amber-50 text-amber-700"
-                                              : "border-rose-200 bg-rose-50 text-rose-700"
-                                      }`}
+                                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${getAqsBadgeClass(kol.aqs_score)}`}
                                     >
                                       AQS {kol.aqs_score} · {kol.aqs_grade ?? "—"}
+                                    </span>
+                                  )}
+                                  {hasSocialLoginWall && (
+                                    <span
+                                      title={pick(
+                                        "IG/Threads bio gated behind login wall — private fields stay —",
+                                        "IG/Threads 需登入查看 — 私密簡介欄位以 — 如實顯示"
+                                      )}
+                                      className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800"
+                                    >
+                                      <Lock className="h-2.5 w-2.5" />
+                                      {pick("Login Wall · —", "登入牆 · —")}
                                     </span>
                                   )}
                                   {kol.ai_insight?.hk_relevance_score != null ? (
@@ -2953,29 +3180,24 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3 text-xs">
-              <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
-                <div className="text-[10px] text-[#6E6E73]">{pick("In Pipeline", "跟進中")}</div>
-                <div className="font-mono text-base font-semibold text-[#141413]">
-                  {pipelineItems.length}
+              {[
+                { label: pick("In Pipeline", "跟進中"), val: pipelineItems.length, cls: "text-[#141413]" },
+                {
+                  label: pick("Booked / Live", "已落實 / 上線"),
+                  val: pipelineItems.filter((p) => p.stage === "booked" || p.stage === "live").length,
+                  cls: "text-emerald-700",
+                },
+                {
+                  label: pick("Agreed Spend", "已落實預算"),
+                  val: formatHkd(pipelineItems.reduce((acc, p) => acc + (p.agreed_hkd ?? p.quoted_hkd ?? 0), 0)),
+                  cls: "text-[#141413]",
+                },
+              ].map((stat) => (
+                <div key={stat.label} className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
+                  <div className="text-[10px] text-[#6E6E73]">{stat.label}</div>
+                  <div className={`font-mono text-base font-semibold ${stat.cls}`}>{stat.val}</div>
                 </div>
-              </div>
-              <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
-                <div className="text-[10px] text-[#6E6E73]">{pick("Booked / Live", "已落實 / 上線")}</div>
-                <div className="font-mono text-base font-semibold text-emerald-700">
-                  {pipelineItems.filter((p) => p.stage === "booked" || p.stage === "live").length}
-                </div>
-              </div>
-              <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] px-4 py-2">
-                <div className="text-[10px] text-[#6E6E73]">{pick("Agreed Spend", "已落實預算")}</div>
-                <div className="font-mono text-base font-semibold text-[#141413]">
-                  {formatHkd(
-                    pipelineItems.reduce(
-                      (acc, p) => acc + (p.agreed_hkd ?? p.quoted_hkd ?? 0),
-                      0
-                    )
-                  )}
-                </div>
-              </div>
+              ))}
               <Button
                 size="sm"
                 onClick={() => setNav("discover")}
@@ -3050,9 +3272,9 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                                 </div>
                                 <button
                                   type="button"
-                                  onClick={() => void handleDeletePipelineItem(item.id)}
+                                  onClick={() => handleDeletePipelineItem(item.id)}
                                   className="rounded-full p-1 text-[#8E8E93] hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
-                                  title={pick("Remove", "移除")}
+                                  title={pick("Remove (5s Undo)", "移除（5秒內可復原）")}
                                 >
                                   <Trash2 className="h-3 w-3" />
                                 </button>
@@ -3236,14 +3458,10 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       {nav === "budget" && (
         <div className="space-y-6">
           {!report ? (
-            <div className="editorial-card p-10 text-center space-y-3">
-              <p className="font-editorial text-3xl text-[#141413]">
-                {pick("Run a creator discovery first", "請先於「探索創作者」執行搜尋")}
-              </p>
-              <Button onClick={() => setNav("discover")} className="rounded-full bg-[#141413] text-white">
-                {pick("Go to Discovery", "前往探索")}
-              </Button>
-            </div>
+            renderEmptyReportCta(
+              "Run a creator discovery first",
+              "請先於「探索創作者」執行搜尋"
+            )
           ) : (
             <>
               <div className="editorial-card flex flex-wrap items-center justify-between gap-4 p-6">
@@ -3376,178 +3594,148 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                     </div>
 
                     <div className="grid gap-3 sm:grid-cols-2">
-                    {/* Slider 1: Product Price / AOV */}
-                    <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <label htmlFor="lab-aov" className="font-medium text-[#52525B]">
-                          {pick("Product Price AOV", "產品客單價 (AOV)")}
-                        </label>
-                        <span className="font-mono font-semibold text-[#141413]">
-                          HK${Math.round(Number(aovInput) || 0)}
-                        </span>
-                      </div>
-                      <input
-                        id="lab-aov-range"
-                        type="range"
-                        min={50}
-                        max={5000}
-                        step={10}
-                        value={Math.min(5000, Math.max(50, Number(aovInput) || 280))}
-                        onChange={(e) => handleApplySensitivity({ aov: e.target.value })}
-                        className="w-full accent-[#141413] cursor-pointer"
-                      />
-                      <Input
-                        id="lab-aov"
-                        type="number"
-                        min={1}
-                        step={1}
-                        value={aovInput}
-                        onChange={(e) => handleApplySensitivity({ aov: e.target.value })}
-                        className="h-8 rounded-xl bg-white font-mono text-xs"
-                      />
-                    </div>
+                      {[
+                        {
+                          key: "aov" as const,
+                          id: "lab-aov",
+                          label: pick("Product Price AOV", "產品客單價 (AOV)"),
+                          display: `HK$${Math.round(Number(aovInput) || 0)}`,
+                          value: aovInput,
+                          rangeMin: 50,
+                          rangeMax: 5000,
+                          rangeStep: 10,
+                          numMin: 1,
+                          numMax: undefined,
+                          numStep: 1,
+                          fallback: 280,
+                        },
+                        {
+                          key: "margin" as const,
+                          id: "lab-margin",
+                          label: pick("Gross Margin %", "產品毛利率 (%)"),
+                          display: `${marginPctInput}%`,
+                          value: marginPctInput,
+                          rangeMin: 10,
+                          rangeMax: 90,
+                          rangeStep: 1,
+                          numMin: 5,
+                          numMax: 100,
+                          numStep: 1,
+                          fallback: 55,
+                        },
+                        {
+                          key: "ctr" as const,
+                          id: "lab-ctr",
+                          label: pick("Click-Through Rate (CTR)", "點擊率 CTR (%)"),
+                          display: `${ctrPctInput}%`,
+                          value: ctrPctInput,
+                          rangeMin: 0.3,
+                          rangeMax: 6.0,
+                          rangeStep: 0.1,
+                          numMin: 0.1,
+                          numMax: 50,
+                          numStep: 0.1,
+                          fallback: 1.8,
+                        },
+                        {
+                          key: "cvr" as const,
+                          id: "lab-cvr",
+                          label: pick("Conversion Rate (CVR)", "購買轉化率 CVR (%)"),
+                          display: `${cvrPctInput}%`,
+                          value: cvrPctInput,
+                          rangeMin: 0.5,
+                          rangeMax: 10.0,
+                          rangeStep: 0.1,
+                          numMin: 0.1,
+                          numMax: 50,
+                          numStep: 0.1,
+                          fallback: 3.0,
+                        },
+                      ].map((slider) => (
+                        <div key={slider.key} className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
+                          <div className="flex items-center justify-between text-xs">
+                            <label htmlFor={slider.id} className="font-medium text-[#52525B]">
+                              {slider.label}
+                            </label>
+                            <span className="font-mono font-semibold text-[#141413]">
+                              {slider.display}
+                            </span>
+                          </div>
+                          <input
+                            id={`${slider.id}-range`}
+                            type="range"
+                            min={slider.rangeMin}
+                            max={slider.rangeMax}
+                            step={slider.rangeStep}
+                            value={Math.min(
+                              slider.rangeMax,
+                              Math.max(slider.rangeMin, Number(slider.value) || slider.fallback)
+                            )}
+                            onChange={(e) =>
+                              handleApplySensitivity({ [slider.key]: e.target.value })
+                            }
+                            className="w-full accent-[#141413] cursor-pointer"
+                          />
+                          <Input
+                            id={slider.id}
+                            type="number"
+                            min={slider.numMin}
+                            max={slider.numMax}
+                            step={slider.numStep}
+                            value={slider.value}
+                            onChange={(e) =>
+                              handleApplySensitivity({ [slider.key]: e.target.value })
+                            }
+                            className="h-8 rounded-xl bg-white font-mono text-xs"
+                          />
+                        </div>
+                      ))}
 
-                    {/* Slider 2: Repeat Orders / LTV Multiplier */}
-                    <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <label htmlFor="lab-ltv" className="font-medium text-[#52525B]">
-                          {pick("Repeat Orders / LTV", "複購次數 / LTV 倍數")}
-                        </label>
-                        <span className="font-mono font-semibold text-blue-700">
-                          {Number(ltvMultiplierInput || 1).toFixed(1)}×
-                        </span>
+                      {/* Repeat Orders / LTV Multiplier */}
+                      <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
+                        <div className="flex items-center justify-between text-xs">
+                          <label htmlFor="lab-ltv" className="font-medium text-[#52525B]">
+                            {pick("Repeat Orders / LTV", "複購次數 / LTV 倍數")}
+                          </label>
+                          <span className="font-mono font-semibold text-blue-700">
+                            {Number(ltvMultiplierInput || 1).toFixed(1)}×
+                          </span>
+                        </div>
+                        <input
+                          id="lab-ltv"
+                          type="range"
+                          min={1.0}
+                          max={4.0}
+                          step={0.1}
+                          value={Number(ltvMultiplierInput) || 1.0}
+                          onChange={(e) => handleApplySensitivity({ ltv: e.target.value })}
+                          className="w-full accent-[#141413] cursor-pointer"
+                        />
+                        <div className="flex justify-between text-[10px] text-[#8E8E93] font-mono">
+                          <span>1.0× ({pick("1st order", "首單")})</span>
+                          <span>2.5×</span>
+                          <span>4.0×</span>
+                        </div>
                       </div>
-                      <input
-                        id="lab-ltv"
-                        type="range"
-                        min={1.0}
-                        max={4.0}
-                        step={0.1}
-                        value={Number(ltvMultiplierInput) || 1.0}
-                        onChange={(e) => handleApplySensitivity({ ltv: e.target.value })}
-                        className="w-full accent-[#141413] cursor-pointer"
-                      />
-                      <div className="flex justify-between text-[10px] text-[#8E8E93] font-mono">
-                        <span>1.0× ({pick("1st order", "首單")})</span>
-                        <span>2.5×</span>
-                        <span>4.0×</span>
-                      </div>
-                    </div>
 
-                    {/* Slider 3: Gross Margin % */}
-                    <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <label htmlFor="lab-margin" className="font-medium text-[#52525B]">
-                          {pick("Gross Margin %", "產品毛利率 (%)")}
-                        </label>
-                        <span className="font-mono font-semibold text-[#141413]">
-                          {marginPctInput}%
-                        </span>
-                      </div>
-                      <input
-                        id="lab-margin-range"
-                        type="range"
-                        min={10}
-                        max={90}
-                        step={1}
-                        value={Math.min(90, Math.max(10, Number(marginPctInput) || 55))}
-                        onChange={(e) => handleApplySensitivity({ margin: e.target.value })}
-                        className="w-full accent-[#141413] cursor-pointer"
-                      />
-                      <Input
-                        id="lab-margin"
-                        type="number"
-                        min={5}
-                        max={100}
-                        step={1}
-                        value={marginPctInput}
-                        onChange={(e) => handleApplySensitivity({ margin: e.target.value })}
-                        className="h-8 rounded-xl bg-white font-mono text-xs"
-                      />
-                    </div>
-
-                    {/* Slider 4: CTR % */}
-                    <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <label htmlFor="lab-ctr" className="font-medium text-[#52525B]">
-                          {pick("Click-Through Rate (CTR)", "點擊率 CTR (%)")}
-                        </label>
-                        <span className="font-mono font-semibold text-[#141413]">
-                          {ctrPctInput}%
-                        </span>
-                      </div>
-                      <input
-                        id="lab-ctr-range"
-                        type="range"
-                        min={0.3}
-                        max={6.0}
-                        step={0.1}
-                        value={Math.min(6.0, Math.max(0.3, Number(ctrPctInput) || 1.8))}
-                        onChange={(e) => handleApplySensitivity({ ctr: e.target.value })}
-                        className="w-full accent-[#141413] cursor-pointer"
-                      />
-                      <Input
-                        id="lab-ctr"
-                        type="number"
-                        min={0.1}
-                        max={50}
-                        step={0.1}
-                        value={ctrPctInput}
-                        onChange={(e) => handleApplySensitivity({ ctr: e.target.value })}
-                        className="h-8 rounded-xl bg-white font-mono text-xs"
-                      />
-                    </div>
-
-                    {/* Slider 5: CVR % */}
-                    <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <label htmlFor="lab-cvr" className="font-medium text-[#52525B]">
-                          {pick("Conversion Rate (CVR)", "購買轉化率 CVR (%)")}
-                        </label>
-                        <span className="font-mono font-semibold text-[#141413]">
-                          {cvrPctInput}%
-                        </span>
-                      </div>
-                      <input
-                        id="lab-cvr-range"
-                        type="range"
-                        min={0.5}
-                        max={10.0}
-                        step={0.1}
-                        value={Math.min(10.0, Math.max(0.5, Number(cvrPctInput) || 3.0))}
-                        onChange={(e) => handleApplySensitivity({ cvr: e.target.value })}
-                        className="w-full accent-[#141413] cursor-pointer"
-                      />
-                      <Input
-                        id="lab-cvr"
-                        type="number"
-                        min={0.1}
-                        max={50}
-                        step={0.1}
-                        value={cvrPctInput}
-                        onChange={(e) => handleApplySensitivity({ cvr: e.target.value })}
-                        className="h-8 rounded-xl bg-white font-mono text-xs"
-                      />
-                    </div>
-
-                    {/* Quick Break-Even Summary Tile */}
-                    <div className="flex flex-col justify-between rounded-2xl border border-[#E7E5E0] bg-white p-3 text-xs">
-                      <div className="text-[11px] font-medium text-[#6E6E73]">
-                        {pick("30-Day Payback Status", "30 日回本狀態")}
-                      </div>
-                      <div className="font-mono text-base font-bold text-[#141413]">
-                        {activeBase?.payback_days != null
-                          ? pick(`${activeBase.payback_days} days`, `${activeBase.payback_days} 日回本`)
-                          : pick("> 30 days", "超過 30 日")}
-                      </div>
-                      <div className="text-[11px] text-[#6E6E73]">
-                        {pick("Effective AOV:", "折算 LTV 客單:")}{" "}
-                        <strong className="font-mono text-[#141413]">
-                          HK${Math.round((Number(aovInput) || 0) * (Number(ltvMultiplierInput) || 1))}
-                        </strong>
+                      {/* Quick Break-Even Summary Tile */}
+                      <div className="flex flex-col justify-between rounded-2xl border border-[#E7E5E0] bg-white p-3 text-xs">
+                        <div className="text-[11px] font-medium text-[#6E6E73]">
+                          {pick("30-Day Payback Status", "30 日回本狀態")}
+                        </div>
+                        <div className="font-mono text-base font-bold text-[#141413]">
+                          {activeBase?.payback_days != null
+                            ? pick(`${activeBase.payback_days} days`, `${activeBase.payback_days} 日回本`)
+                            : pick("> 30 days", "超過 30 日")}
+                        </div>
+                        <div className="text-[11px] text-[#6E6E73]">
+                          {pick("Effective AOV:", "折算 LTV 客單:")}{" "}
+                          <strong className="font-mono text-[#141413]">
+                            HK${Math.round((Number(aovInput) || 0) * (Number(ltvMultiplierInput) || 1))}
+                          </strong>
+                        </div>
                       </div>
                     </div>
-                  </div>
                 </div>
 
                 <div className="editorial-card p-5 flex flex-col justify-between gap-4">
@@ -3699,39 +3887,61 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
                   {trackBEvidence.filter((ev) => !ev.withdrawn_at).length > 0 && (
                     <div className="space-y-2 border-t border-[#E7E5E0] pt-3">
-                      <div className="text-xs font-semibold text-[#141413]">
-                        {pick("Active Company Rate Card (Track B)", "公司現有核實報價庫 (Track B)")}
-                      </div>
-                      <div className="max-h-40 overflow-y-auto divide-y divide-[#E7E5E0] text-xs">
-                        {trackBEvidence
-                          .filter((ev) => !ev.withdrawn_at)
-                          .slice(0, 12)
-                          .map((ev) => (
-                            <div
-                              key={ev.id}
-                              className="flex flex-wrap items-center justify-between gap-2 py-2"
-                            >
-                              <div>
-                                <span className="font-medium text-[#141413]">{ev.creator_name}</span>{" "}
-                                <span className="text-[#6E6E73]">
-                                  · {ev.platform} · {ev.deliverable} · {ev.source_reference}
-                                </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowTrackBRateCard((v) => !v)}
+                        className="flex w-full items-center justify-between text-xs font-semibold text-[#141413] cursor-pointer"
+                      >
+                        <span>
+                          {pick("Active Company Rate Card (Track B)", "公司現有核實報價庫 (Track B)")} (
+                          {trackBEvidence.filter((ev) => !ev.withdrawn_at).length})
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#6E6E73]">
+                          {showTrackBRateCard ? (
+                            <>
+                              <ChevronUp className="h-3.5 w-3.5" />
+                              {pick("Hide", "收起")}
+                            </>
+                          ) : (
+                            <>
+                              <ChevronDown className="h-3.5 w-3.5" />
+                              {pick("Inspect", "展開")}
+                            </>
+                          )}
+                        </span>
+                      </button>
+                      {showTrackBRateCard && (
+                        <div className="max-h-40 overflow-y-auto divide-y divide-[#E7E5E0] text-xs">
+                          {trackBEvidence
+                            .filter((ev) => !ev.withdrawn_at)
+                            .slice(0, 12)
+                            .map((ev) => (
+                              <div
+                                key={ev.id}
+                                className="flex flex-wrap items-center justify-between gap-2 py-2"
+                              >
+                                <div>
+                                  <span className="font-medium text-[#141413]">{ev.creator_name}</span>{" "}
+                                  <span className="text-[#6E6E73]">
+                                    · {ev.platform} · {ev.deliverable} · {ev.source_reference}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-3 font-mono">
+                                  <span className="font-semibold text-emerald-700">
+                                    HK${(ev.quote_hkd ?? 0).toLocaleString()}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleWithdrawEvidence(ev.id)}
+                                    className="text-[11px] font-sans text-rose-600 hover:underline cursor-pointer"
+                                  >
+                                    {pick("Withdraw", "撤回")}
+                                  </button>
+                                </div>
                               </div>
-                              <div className="flex items-center gap-3 font-mono">
-                                <span className="font-semibold text-emerald-700">
-                                  HK${(ev.quote_hkd ?? 0).toLocaleString()}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleWithdrawEvidence(ev.id)}
-                                  className="text-[11px] font-sans text-rose-600 hover:underline cursor-pointer"
-                                >
-                                  {pick("Withdraw", "撤回")}
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                      </div>
+                            ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3741,48 +3951,41 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                 {/* Right Sticky Pane: DP Optimizer KPIs + 30-Day Payback Area Chart + Scenario Sensitivity */}
                 <div className="space-y-5 lg:col-span-7 lg:sticky lg:top-6">
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <div className="editorial-card p-4">
-                      <div className="text-[11px] text-[#6E6E73]">{pick("Allocated Spend", "預計總投放")}</div>
-                      <div className="mt-1 font-mono text-lg font-semibold text-[#141413]">
-                        {formatHkd(totalSpend)}
+                    {[
+                      {
+                        label: pick("Allocated Spend", "預計總投放"),
+                        val: formatHkd(totalSpend),
+                        cls: "text-[#141413]",
+                        sub: `${utilPct.toFixed(0)}% ${pick("of cap", "預算佔比")}`,
+                      },
+                      {
+                        label: pick("Projected ROAS", "預計 ROAS"),
+                        val: activeBase?.roas != null ? `${activeBase.roas}×` : "—",
+                        cls: "text-blue-700",
+                        sub: formatHkd(activeBase?.attributed_revenue_hkd),
+                      },
+                      {
+                        label: pick("Net Profit", "預計淨利潤"),
+                        val: formatSignedHkd(activeBase?.net_profit_hkd),
+                        cls: (activeBase?.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600",
+                        sub:
+                          activeBase?.payback_days != null
+                            ? pick(`~${activeBase.payback_days}d payback`, `約 ${activeBase.payback_days} 日回本`)
+                            : pick("> 30d payback", "> 30 日回本"),
+                      },
+                      {
+                        label: pick("Orders / Break-Even", "訂單 / 回本單數"),
+                        val: (activeBase?.expected_conversions ?? 0).toFixed(1),
+                        cls: "text-[#141413]",
+                        sub: `${pick("Need", "需")} ${activeBase?.break_even_orders ?? "—"} ${pick("orders", "單")}`,
+                      },
+                    ].map((kpi) => (
+                      <div key={kpi.label} className="editorial-card p-4">
+                        <div className="text-[11px] text-[#6E6E73]">{kpi.label}</div>
+                        <div className={`mt-1 font-mono text-lg font-semibold ${kpi.cls}`}>{kpi.val}</div>
+                        <div className="text-[10px] text-[#6E6E73]">{kpi.sub}</div>
                       </div>
-                      <div className="text-[10px] text-[#6E6E73]">
-                        {utilPct.toFixed(0)}% {pick("of cap", "預算佔比")}
-                      </div>
-                    </div>
-                    <div className="editorial-card p-4">
-                      <div className="text-[11px] text-[#6E6E73]">{pick("Projected ROAS", "預計 ROAS")}</div>
-                      <div className="mt-1 font-mono text-lg font-semibold text-blue-700">
-                        {activeBase?.roas != null ? `${activeBase.roas}×` : "—"}
-                      </div>
-                      <div className="text-[10px] text-[#6E6E73]">
-                        {formatHkd(activeBase?.attributed_revenue_hkd)}
-                      </div>
-                    </div>
-                    <div className="editorial-card p-4">
-                      <div className="text-[11px] text-[#6E6E73]">{pick("Net Profit", "預計淨利潤")}</div>
-                      <div
-                        className={`mt-1 font-mono text-lg font-semibold ${
-                          (activeBase?.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600"
-                        }`}
-                      >
-                        {formatSignedHkd(activeBase?.net_profit_hkd)}
-                      </div>
-                      <div className="text-[10px] text-[#6E6E73]">
-                        {activeBase?.payback_days != null
-                          ? pick(`~${activeBase.payback_days}d payback`, `約 ${activeBase.payback_days} 日回本`)
-                          : pick("> 30d payback", "> 30 日回本")}
-                      </div>
-                    </div>
-                    <div className="editorial-card p-4">
-                      <div className="text-[11px] text-[#6E6E73]">{pick("Orders / Break-Even", "訂單 / 回本單數")}</div>
-                      <div className="mt-1 font-mono text-lg font-semibold text-[#141413]">
-                        {(activeBase?.expected_conversions ?? 0).toFixed(1)}
-                      </div>
-                      <div className="text-[10px] text-[#6E6E73]">
-                        {pick("Need", "需")} {activeBase?.break_even_orders ?? "—"} {pick("orders", "單")}
-                      </div>
-                    </div>
+                    ))}
                   </div>
 
                   <div className="editorial-card p-5">
@@ -4101,51 +4304,52 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                     </div>
 
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-xs">
-                      <div className="rounded-2xl bg-[#FAF9F5] p-3">
-                        <div className="text-[#6E6E73]">{pick("Planned Spend", "預計投放")}</div>
-                        <div className="mt-0.5 font-mono font-semibold text-[#141413]">
-                          {formatHkd(plan.predicted_summary.total_spend_hkd ?? plan.budget_hkd)}
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#FAF9F5] p-3">
-                        <div className="text-[#6E6E73]">{pick("Predicted ROAS", "預測 ROAS")}</div>
-                        <div className="mt-0.5 font-mono font-semibold text-blue-700">
-                          {plan.predicted_summary.expected_roas ?? "—"}×
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#FAF9F5] p-3">
-                        <div className="text-[#6E6E73]">{pick("Actual Spend", "實際花費")}</div>
-                        <div className="mt-0.5 font-mono font-semibold text-[#141413]">
-                          {formatHkd(plan.actual_spend_hkd)}
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#FAF9F5] p-3">
-                        <div className="text-[#6E6E73]">{pick("Actual Revenue / ROAS", "實際營業額 / ROAS")}</div>
-                        <div className="mt-0.5 font-mono font-semibold text-emerald-700">
-                          {formatHkd(plan.actual_revenue_hkd)}
-                          {plan.actual_roas != null ? ` (${plan.actual_roas}×)` : ""}
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#FAF9F5] p-3">
-                        <div className="text-[#6E6E73]">{pick("Variance (ROAS / Orders / CPA)", "預測 vs 實際差異")}</div>
-                        <div className="mt-0.5 font-mono font-semibold text-[#141413]">
-                          {(() => {
-                            const predRoas = plan.predicted_summary.expected_roas;
-                            const actRoas = plan.actual_roas;
-                            const roasDelta =
-                              predRoas != null && actRoas != null
-                                ? `${actRoas - predRoas >= 0 ? "+" : ""}${(actRoas - predRoas).toFixed(2)}×`
-                                : "—";
-                            const actCpa =
-                              plan.actual_spend_hkd != null &&
-                              plan.actual_conversions != null &&
-                              plan.actual_conversions > 0
-                                ? `HK$${Math.round(plan.actual_spend_hkd / plan.actual_conversions)}`
-                                : "—";
-                            return `${roasDelta} · CPA ${actCpa}`;
-                          })()}
-                        </div>
-                      </div>
+                      {(() => {
+                        const predRoas = plan.predicted_summary.expected_roas;
+                        const actRoas = plan.actual_roas;
+                        const roasDelta =
+                          predRoas != null && actRoas != null
+                            ? `${actRoas - predRoas >= 0 ? "+" : ""}${(actRoas - predRoas).toFixed(2)}×`
+                            : "—";
+                        const actCpa =
+                          plan.actual_spend_hkd != null &&
+                          plan.actual_conversions != null &&
+                          plan.actual_conversions > 0
+                            ? `HK$${Math.round(plan.actual_spend_hkd / plan.actual_conversions)}`
+                            : "—";
+                        return [
+                          {
+                            label: pick("Planned Spend", "預計投放"),
+                            val: formatHkd(plan.predicted_summary.total_spend_hkd ?? plan.budget_hkd),
+                            cls: "text-[#141413]",
+                          },
+                          {
+                            label: pick("Predicted ROAS", "預測 ROAS"),
+                            val: `${predRoas ?? "—"}×`,
+                            cls: "text-blue-700",
+                          },
+                          {
+                            label: pick("Actual Spend", "實際花費"),
+                            val: formatHkd(plan.actual_spend_hkd),
+                            cls: "text-[#141413]",
+                          },
+                          {
+                            label: pick("Actual Revenue / ROAS", "實際營業額 / ROAS"),
+                            val: `${formatHkd(plan.actual_revenue_hkd)}${actRoas != null ? ` (${actRoas}×)` : ""}`,
+                            cls: "text-emerald-700",
+                          },
+                          {
+                            label: pick("Variance (ROAS / Orders / CPA)", "預測 vs 實際差異"),
+                            val: `${roasDelta} · CPA ${actCpa}`,
+                            cls: "text-[#141413]",
+                          },
+                        ].map((m) => (
+                          <div key={m.label} className="rounded-2xl bg-[#FAF9F5] p-3">
+                            <div className="text-[#6E6E73]">{m.label}</div>
+                            <div className={`mt-0.5 font-mono font-semibold ${m.cls}`}>{m.val}</div>
+                          </div>
+                        ));
+                      })()}
                     </div>
 
                     <AnimatePresence>
@@ -4158,59 +4362,47 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
                           className="space-y-3 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-4"
                         >
                           <div className="grid gap-2.5 sm:grid-cols-4">
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-medium text-[#52525B]">
-                                {pick("Actual Spend (HK$)", "實際花費 (HK$)")}
-                              </label>
-                              <Input
-                                type="number"
-                                min={0}
-                                placeholder={pick("Actual Spend (HK$)", "實際花費 (HK$)")}
-                                value={actualSpend}
-                                onChange={(e) => setActualSpend(e.target.value)}
-                                required
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-medium text-[#52525B]">
-                                {pick("Actual Clicks", "實際點擊數")}
-                              </label>
-                              <Input
-                                type="number"
-                                min={0}
-                                placeholder={pick("Actual Clicks", "實際點擊數")}
-                                value={actualClicks}
-                                onChange={(e) => setActualClicks(e.target.value)}
-                                required
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-medium text-[#52525B]">
-                                {pick("Actual Orders", "實際轉化訂單")}
-                              </label>
-                              <Input
-                                type="number"
-                                min={0}
-                                placeholder={pick("Actual Orders", "實際轉化訂單")}
-                                value={actualConversions}
-                                onChange={(e) => setActualConversions(e.target.value)}
-                                required
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[11px] font-medium text-[#52525B]">
-                                {pick("Actual Revenue (HK$)", "實際營業額 (HK$)")}
-                              </label>
-                              <Input
-                                type="number"
-                                min={0}
-                                step="any"
-                                placeholder={pick("Actual Revenue (HK$)", "實際營業額 (HK$)")}
-                                value={actualRevenue}
-                                onChange={(e) => setActualRevenue(e.target.value)}
-                                required
-                              />
-                            </div>
+                            {[
+                              {
+                                label: pick("Actual Spend (HK$)", "實際花費 (HK$)"),
+                                value: actualSpend,
+                                onChange: setActualSpend,
+                                step: undefined,
+                              },
+                              {
+                                label: pick("Actual Clicks", "實際點擊數"),
+                                value: actualClicks,
+                                onChange: setActualClicks,
+                                step: undefined,
+                              },
+                              {
+                                label: pick("Actual Orders", "實際轉化訂單"),
+                                value: actualConversions,
+                                onChange: setActualConversions,
+                                step: undefined,
+                              },
+                              {
+                                label: pick("Actual Revenue (HK$)", "實際營業額 (HK$)"),
+                                value: actualRevenue,
+                                onChange: setActualRevenue,
+                                step: "any",
+                              },
+                            ].map((field) => (
+                              <div key={field.label} className="space-y-1">
+                                <label className="text-[11px] font-medium text-[#52525B]">
+                                  {field.label}
+                                </label>
+                                <Input
+                                  type="number"
+                                  min={0}
+                                  step={field.step}
+                                  placeholder={field.label}
+                                  value={field.value}
+                                  onChange={(e) => field.onChange(e.target.value)}
+                                  required
+                                />
+                              </div>
+                            ))}
                           </div>
                           <div className="flex gap-2">
                             <Input
@@ -4237,14 +4429,10 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       {nav === "deck" && (
         <div className="space-y-6">
           {!report ? (
-            <div className="editorial-card p-10 text-center space-y-3">
-              <p className="font-editorial text-3xl text-[#141413]">
-                {pick("Generate a campaign discovery first", "請先於「探索創作者」執行搜尋")}
-              </p>
-              <Button onClick={() => setNav("discover")} className="rounded-full bg-[#141413] text-white">
-                {pick("Go to Discover", "前往探索")}
-              </Button>
-            </div>
+            renderEmptyReportCta(
+              "Generate a campaign discovery first",
+              "請先於「探索創作者」執行搜尋"
+            )
           ) : (
             <div className="space-y-6">
               {/* Action Bar (hidden when printing) */}
@@ -4305,56 +4493,45 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
                 {/* Executive KPI Strip */}
                 <div className="grid grid-cols-2 divide-x divide-y divide-[#E7E5E0] border-b border-[#E7E5E0] sm:grid-cols-4 sm:divide-y-0">
-                  <div className="p-6">
-                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
-                      {pick("Planned Allocation", "建議總投放")}
+                  {[
+                    {
+                      label: pick("Planned Allocation", "建議總投放"),
+                      val: formatHkd(totalSpend),
+                      cls: "text-[#141413]",
+                      sub: `${pickedNames.length} ${pick("selected creators", "位精選創作者")}`,
+                      subCls: "text-[#6E6E73]",
+                    },
+                    {
+                      label: pick("Projected Reach", "預計總觀看"),
+                      val: formatNumber(activeSim?.estimated_impressions ?? report.executive_summary.expected_impressions),
+                      cls: "text-[#141413]",
+                      sub: `~${(activeBase?.expected_conversions ?? 0).toFixed(1)} ${pick("projected orders", "宗預計訂單")}`,
+                      subCls: "text-[#6E6E73]",
+                    },
+                    {
+                      label: pick("Attributed Revenue", "預計歸因營業額"),
+                      val: formatHkd(activeBase?.attributed_revenue_hkd),
+                      cls: "text-blue-700",
+                      sub: activeBase?.roas != null ? `${activeBase.roas}× ROAS` : "— ROAS",
+                      subCls: "font-medium text-blue-600",
+                    },
+                    {
+                      label: pick("Net Profit & Payback", "淨利潤與回本期"),
+                      val: formatSignedHkd(activeBase?.net_profit_hkd),
+                      cls: (activeBase?.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600",
+                      sub:
+                        activeBase?.payback_days != null
+                          ? pick(`Break-even in ~${activeBase.payback_days} days`, `約 ${activeBase.payback_days} 日回本`)
+                          : pick("> 30 days", "超過 30 日"),
+                      subCls: "text-[#6E6E73]",
+                    },
+                  ].map((item) => (
+                    <div key={item.label} className="p-6">
+                      <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">{item.label}</div>
+                      <div className={`mt-1 font-mono text-2xl font-bold ${item.cls}`}>{item.val}</div>
+                      <div className={`mt-1 text-xs ${item.subCls}`}>{item.sub}</div>
                     </div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-[#141413]">
-                      {formatHkd(totalSpend)}
-                    </div>
-                    <div className="mt-1 text-xs text-[#6E6E73]">
-                      {pickedNames.length} {pick("selected creators", "位精選創作者")}
-                    </div>
-                  </div>
-                  <div className="p-6">
-                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
-                      {pick("Projected Reach", "預計總觀看")}
-                    </div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-[#141413]">
-                      {formatNumber(activeSim?.estimated_impressions ?? report.executive_summary.expected_impressions)}
-                    </div>
-                    <div className="mt-1 text-xs text-[#6E6E73]">
-                      ~{(activeBase?.expected_conversions ?? 0).toFixed(1)} {pick("projected orders", "宗預計訂單")}
-                    </div>
-                  </div>
-                  <div className="p-6">
-                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
-                      {pick("Attributed Revenue", "預計歸因營業額")}
-                    </div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-blue-700">
-                      {formatHkd(activeBase?.attributed_revenue_hkd)}
-                    </div>
-                    <div className="mt-1 text-xs font-medium text-blue-600">
-                      {activeBase?.roas != null ? `${activeBase.roas}× ROAS` : "— ROAS"}
-                    </div>
-                  </div>
-                  <div className="p-6">
-                    <div className="text-[11px] uppercase tracking-wider text-[#6E6E73]">
-                      {pick("Net Profit & Payback", "淨利潤與回本期")}
-                    </div>
-                    <div
-                      className={`mt-1 font-mono text-2xl font-bold ${
-                        (activeBase?.net_profit_hkd ?? 0) >= 0 ? "text-emerald-600" : "text-rose-600"
-                      }`}
-                    >
-                      {formatSignedHkd(activeBase?.net_profit_hkd)}
-                    </div>
-                    <div className="mt-1 text-xs text-[#6E6E73]">
-                      {activeBase?.payback_days != null
-                        ? pick(`Break-even in ~${activeBase.payback_days} days`, `約 ${activeBase.payback_days} 日回本`)
-                        : pick("> 30 days", "超過 30 日")}
-                    </div>
-                  </div>
+                  ))}
                 </div>
 
                 {/* Shortlisted Creator Roster */}
@@ -4450,9 +4627,25 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
             </div>
 
             {lookalikeLoading ? (
-              <div className="flex items-center justify-center py-10 text-xs text-[#6E6E73] gap-2">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {pick("Finding lookalike creators…", "正在配對相似創作者…")}
+              <div className="space-y-2.5 py-2">
+                <div className="text-[11px] font-medium text-[#6E6E73]">
+                  {pick("Ranking lookalike peers by view band & topic similarity…", "正按觀看區間與主題相似度配對相似創作者…")}
+                </div>
+                {[1, 2, 3].map((idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center justify-between gap-3 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5"
+                  >
+                    <div className="flex-1 space-y-2">
+                      <div className="flex gap-2">
+                        <ShimmerBlock className="h-4 w-32 rounded-full" />
+                        <ShimmerBlock className="h-4 w-16 rounded-full" />
+                      </div>
+                      <ShimmerBlock className="h-3 w-3/4 rounded-full" />
+                    </div>
+                    <ShimmerBlock className="h-8 w-20 rounded-full" />
+                  </div>
+                ))}
               </div>
             ) : lookalikeResults.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-[#E7E5E0] p-8 text-center text-xs text-[#6E6E73]">
@@ -4525,6 +4718,51 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         onRemove={(name) => setPkCompareNames((prev) => prev.filter((n) => n !== name))}
         onClose={() => setPkCompareOpen(false)}
       />
+
+      {/* Coyote Time Floating 5-Second Undo Grace Toast */}
+      <div className="pointer-events-none fixed bottom-5 left-1/2 z-[110] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4">
+        <AnimatePresence>
+          {undoEntries.map((entry) => (
+            <motion.div
+              key={entry.key}
+              initial={{ opacity: 0, y: 18, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 10, scale: 0.96 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="pointer-events-auto overflow-hidden rounded-2xl border border-black/15 bg-[#141413]/95 text-white shadow-2xl backdrop-blur-xl"
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs">
+                <span className="min-w-0 truncate font-medium text-white">{entry.label}</span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerUndo(entry.key)}
+                    className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-[#141413] transition hover:bg-zinc-200 active:scale-[0.97] cursor-pointer"
+                  >
+                    <Undo2 className="h-3 w-3" />
+                    {pick("Undo", "復原")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDismissUndo(entry.key)}
+                    aria-label={pick("Dismiss undo", "關閉復原提示")}
+                    className="rounded-full p-1 text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <motion.div
+                initial={{ scaleX: 1 }}
+                animate={{ scaleX: 0 }}
+                transition={{ duration: 5, ease: "linear" }}
+                style={{ transformOrigin: "left" }}
+                className="h-0.5 w-full bg-amber-400"
+              />
+            </motion.div>
+          ))}
+        </AnimatePresence>
+      </div>
     </div>
   );
 }

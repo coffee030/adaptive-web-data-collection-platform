@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
+import { motion } from "framer-motion";
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   GitCompare,
   Globe,
   Loader2,
+  Lock,
   Mail,
   MessageCircle,
   ShieldAlert,
@@ -92,6 +97,86 @@ const SOCIAL_META: Record<string, { label: string; color: string }> = {
   x: { label: "X", color: "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100" },
 };
 
+export function ShimmerBlock({
+  className = "",
+  tone = "alabaster",
+}: {
+  className?: string;
+  tone?: "alabaster" | "ceramic";
+}) {
+  const baseBg = tone === "ceramic" ? "bg-[#E8E8ED]" : "bg-[#EDEAE2]";
+  return (
+    <div className={`relative overflow-hidden ${baseBg} ${className}`}>
+      <motion.div
+        aria-hidden
+        initial={{ x: "-100%" }}
+        animate={{ x: "100%" }}
+        transition={{ duration: 1.35, repeat: Infinity, ease: "linear" }}
+        className="absolute inset-0 bg-gradient-to-r from-transparent via-white/75 to-transparent"
+      />
+    </div>
+  );
+}
+
+export function getSocialEntries(kol: {
+  social_links?: Record<string, string>;
+  channel_url?: string | null;
+  platform?: string;
+  sample_url: string;
+}): [string, string][] {
+  const merged: Record<string, string> = { ...(kol.social_links ?? {}) };
+  if (!merged.youtube) {
+    if (kol.channel_url && kol.channel_url.startsWith("http")) {
+      merged.youtube = kol.channel_url;
+    } else if (kol.platform === "YouTube" && kol.sample_url.startsWith("http")) {
+      merged.youtube = kol.sample_url;
+    }
+  }
+  return Object.entries(merged).filter(
+    ([, url]) => typeof url === "string" && url.startsWith("http")
+  );
+}
+
+export function getFreshnessInfo(
+  status: string | null | undefined,
+  ageHours: number | null | undefined
+) {
+  const resolved = status ?? "fresh";
+  const tone: "emerald" | "amber" | "rose" =
+    resolved === "fresh" ? "emerald" : resolved === "aging" ? "amber" : "rose";
+  const ageShort =
+    ageHours == null
+      ? ""
+      : ageHours < 24
+        ? `${Math.max(0, Math.round(ageHours))}h`
+        : `${Math.round(ageHours / 24)}d`;
+  return { status: resolved, tone, ageShort };
+}
+
+export function getAqsBadgeClass(score: number): string {
+  if (score >= 80) return "border-emerald-200 bg-emerald-50 text-emerald-700";
+  if (score >= 65) return "border-blue-200 bg-blue-50 text-blue-700";
+  if (score >= 50) return "border-amber-200 bg-amber-50 text-amber-700";
+  return "border-rose-200 bg-rose-50 text-rose-700";
+}
+
+export function classifyAccessWall(
+  message: string | null | undefined
+): "login_walled" | "captcha_blocked" | "llm_offline" | null {
+  if (!message) return null;
+  const low = message.toLowerCase();
+  if (low.includes("captcha_blocked") || low.includes("captcha") || low.includes("turnstile") || low.includes("recaptcha")) {
+    return "captcha_blocked";
+  }
+  if (low.includes("login_walled") || low.includes("login wall") || low.includes("401") || low.includes("403")) {
+    return "login_walled";
+  }
+  if (low.includes("offline") || low.includes("api key") || low.includes("llm unavailable") || low.includes("fallback")) {
+    return "llm_offline";
+  }
+  return null;
+}
+
 interface CreatorProfileViewProps {
   kol: KolRecommendationV6;
   runId: string | null;
@@ -145,11 +230,15 @@ export function CreatorProfileView({
   );
   const [outreachChannel, setOutreachChannel] = useState<OutreachChannel>("dm");
   const [copiedOutreach, setCopiedOutreach] = useState(false);
+  const [showAllVideos, setShowAllVideos] = useState(false);
+  const [showBioSnippets, setShowBioSnippets] = useState(false);
 
   useEffect(() => {
     setQuoteInput(String(kol.quote_hkd));
     setAiError(null);
     setCopiedOutreach(false);
+    setShowAllVideos(false);
+    setShowBioSnippets(false);
   }, [kol.creator_name, kol.quote_hkd]);
 
   const outreachDraft = useMemo(
@@ -236,30 +325,16 @@ export function CreatorProfileView({
   const paybackDays =
     grossProfit > 0 && kol.quote_hkd > 0 ? Math.ceil(kol.quote_hkd / (grossProfit / 30)) : null;
 
-  const mergedSocialLinks: Record<string, string> = { ...(kol.social_links ?? {}) };
-  if (!mergedSocialLinks.youtube) {
-    if (kol.channel_url && kol.channel_url.startsWith("http")) {
-      mergedSocialLinks.youtube = kol.channel_url;
-    } else if (kol.platform === "YouTube" && kol.sample_url.startsWith("http")) {
-      mergedSocialLinks.youtube = kol.sample_url;
-    }
-  }
-  const socialEntries = Object.entries(mergedSocialLinks).filter(
-    ([, url]) => typeof url === "string" && url.startsWith("http")
-  );
+  const socialEntries = getSocialEntries(kol);
   const socialProfileList = Object.entries(kol.social_profiles ?? {});
-  const freshnessTone =
-    kol.freshness_status === "fresh"
-      ? "emerald"
-      : kol.freshness_status === "aging"
-        ? "amber"
-        : "rose";
-  const ageLabel =
-    kol.age_hours == null
-      ? ""
-      : kol.age_hours < 24
-        ? `${Math.max(0, Math.round(kol.age_hours))}h`
-        : `${Math.round(kol.age_hours / 24)}d`;
+  const hasLoginWall =
+    kol.social_enrichment_status === "login_walled" ||
+    socialProfileList.some(([, m]) => m.status === "login_walled");
+  const { tone: freshnessTone, ageShort: ageLabel } = getFreshnessInfo(
+    kol.freshness_status,
+    kol.age_hours
+  );
+  const visibleVideos = showAllVideos ? videos : videos.slice(0, 5);
 
   const handleSaveQuote = async () => {
     const val = Number(quoteInput);
@@ -367,7 +442,7 @@ export function CreatorProfileView({
           )}
           {onAddToPipeline && (
             <Button
-              variant={isInPipeline ? "secondary" : "secondary"}
+              variant="secondary"
               size="sm"
               onClick={onAddToPipeline}
               className={`rounded-full ${
@@ -568,36 +643,62 @@ export function CreatorProfileView({
           </div>
         </div>
 
+        {hasLoginWall && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50/75 px-3.5 py-2 text-[11px] text-amber-900">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+            <span>
+              {pick(
+                "Login Wall Detected (Meta/X) — Stopped cleanly without bypassing; private bio/follower fields display honestly as —.",
+                "偵測到登入牆（Meta/X）— 系統已安全停止且不作任何繞過，私密簡介數據以 — 如實顯示。"
+              )}
+            </span>
+          </div>
+        )}
+
         {socialProfileList.length > 0 && (
-          <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
-            {socialProfileList.map(([plat, meta]) => (
-              <div
-                key={plat}
-                className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3 text-xs"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold uppercase text-[#141413]">{plat}</span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                      meta.status === "public_metadata"
-                        ? "bg-emerald-50 text-emerald-700"
-                        : meta.status === "login_walled"
-                          ? "bg-amber-50 text-amber-700"
-                          : "bg-slate-100 text-slate-600"
-                    }`}
+          <div className="mt-3 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setShowBioSnippets((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-3 py-1 text-[11px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
+            >
+              {showBioSnippets ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+              {showBioSnippets
+                ? pick(`Hide Bio Snippets (${socialProfileList.length})`, `收起平台簡介 (${socialProfileList.length})`)
+                : pick(`Show Bio Snippets (${socialProfileList.length})`, `展開平台簡介 (${socialProfileList.length})`)}
+            </button>
+            {showBioSnippets && (
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                {socialProfileList.map(([plat, meta]) => (
+                  <div
+                    key={plat}
+                    className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3 text-xs"
                   >
-                    {meta.status === "public_metadata"
-                      ? pick("Public Bio Parsed", "已讀取公開簡介")
-                      : meta.status === "login_walled"
-                        ? pick("Login Wall (Meta/X)", "需登入查看詳情")
-                        : pick("Channel Linked", "頻道已綁定")}
-                  </span>
-                </div>
-                {meta.snippet && (
-                  <p className="mt-1.5 line-clamp-2 text-[11px] text-[#6E6E73]">{meta.snippet}</p>
-                )}
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold uppercase text-[#141413]">{plat}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          meta.status === "public_metadata"
+                            ? "bg-emerald-50 text-emerald-700"
+                            : meta.status === "login_walled"
+                              ? "bg-amber-50 text-amber-700"
+                              : "bg-slate-100 text-slate-600"
+                        }`}
+                      >
+                        {meta.status === "public_metadata"
+                          ? pick("Public Bio Parsed", "已讀取公開簡介")
+                          : meta.status === "login_walled"
+                            ? pick("Login Wall (Meta/X)", "需登入查看詳情")
+                            : pick("Channel Linked", "頻道已綁定")}
+                      </span>
+                    </div>
+                    {meta.snippet && (
+                      <p className="mt-1.5 line-clamp-2 text-[11px] text-[#6E6E73]">{meta.snippet}</p>
+                    )}
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         )}
       </Card>
@@ -683,12 +784,25 @@ export function CreatorProfileView({
           </Card>
 
           <Card className="editorial-card p-5">
-            <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-[#141413]">
-              <Video className="h-4 w-4 text-[#6E6E73]" />
-              {pick("Captured Videos", "公開擷取影片清單")} ({videos.length})
-            </h3>
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
+                <Video className="h-4 w-4 text-[#6E6E73]" />
+                {pick("Captured Videos", "公開擷取影片清單")} ({videos.length})
+              </h3>
+              {videos.length > 5 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllVideos((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2.5 py-0.5 text-[11px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
+                >
+                  {showAllVideos
+                    ? pick("Show Top 5", "只顯示前 5 條")
+                    : pick(`Show All ${videos.length}`, `展開全部 ${videos.length} 條`)}
+                </button>
+              )}
+            </div>
             <div className="divide-y divide-[#E7E5E0]">
-              {videos.map((v, idx) => (
+              {visibleVideos.map((v, idx) => (
                 <div key={`${v.url}-${idx}`} className="flex items-center justify-between gap-3 py-2.5 text-xs">
                   <div className="flex min-w-0 items-start gap-2.5">
                     <span className="mt-0.5 shrink-0 rounded-md bg-[#FAF9F5] px-1.5 py-0.5 font-mono text-[10px] text-[#6E6E73]">
@@ -926,10 +1040,35 @@ export function CreatorProfileView({
             </div>
 
             {aiError && (
-              <p className="mt-2 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-600">{aiError}</p>
+              <div className="mt-2.5 flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-xs text-amber-900">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                <div>
+                  <span className="font-semibold">
+                    {classifyAccessWall(aiError) === "llm_offline"
+                      ? pick("LLM Offline Fallback · ", "LLM 離線備援 · ")
+                      : ""}
+                  </span>
+                  <span>{aiError}</span>
+                  <div className="mt-0.5 text-[11px] text-amber-800">
+                    {pick(
+                      "Deterministic AQS & unit economics remain live; unverified AI scores stay —.",
+                      "確定性 AQS 與單位經濟試算照常運作，未完成之 AI 評分保持 —。"
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
 
-            {kol.ai_insight ? (
+            {runningAi ? (
+              <div className="mt-3 space-y-2.5 rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5">
+                <div className="text-[11px] font-medium text-[#141413]">
+                  {pick("Scoring HK relevance & brand safety…", "正在評估香港受眾契合與品牌安全…")}
+                </div>
+                <ShimmerBlock className="h-3 w-3/4 rounded-full" />
+                <ShimmerBlock className="h-3 w-full rounded-full" />
+                <ShimmerBlock className="h-12 w-full rounded-xl" />
+              </div>
+            ) : kol.ai_insight ? (
               <div className="mt-3 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   {kol.ai_insight.hk_relevance_score != null && (
@@ -1030,7 +1169,10 @@ export function KolCompareModal({
     };
   });
 
-  const maxViews = Math.max(...computed.map((c) => c.views));
+  const observedValues = kols
+    .map((k) => k.observed_views)
+    .filter((v): v is number => v != null && v > 0);
+  const maxObservedViews = observedValues.length > 0 ? Math.max(...observedValues) : null;
   const minCpm = Math.min(...computed.map((c) => c.cpm));
   const validPaybacks = computed.map((c) => c.paybackDays).filter((d) => d < 999);
   const minPayback = validPaybacks.length > 0 ? Math.min(...validPaybacks) : 999;
@@ -1099,18 +1241,22 @@ export function KolCompareModal({
               </tr>
               <tr>
                 <td className="py-2.5 pr-4 font-medium text-[#6E6E73]">{pick("Observed Views", "觀察觀看數")}</td>
-                {computed.map(({ kol, views }) => (
-                  <td key={kol.creator_name} className="px-3 py-2.5 font-mono">
-                    <span className={views === maxViews ? "font-bold text-emerald-600" : "text-[#141413]"}>
-                      {views.toLocaleString()}
-                    </span>
-                    {views === maxViews && (
-                      <span className="ml-1.5 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] text-emerald-700">
-                        {pick("Top", "最高")}
+                {computed.map(({ kol }) => {
+                  const obs = kol.observed_views;
+                  const isTop = obs != null && maxObservedViews != null && obs === maxObservedViews;
+                  return (
+                    <td key={kol.creator_name} className="px-3 py-2.5 font-mono">
+                      <span className={isTop ? "font-bold text-emerald-600" : "text-[#141413]"}>
+                        {obs != null ? obs.toLocaleString() : "—"}
                       </span>
-                    )}
-                  </td>
-                ))}
+                      {isTop && (
+                        <span className="ml-1.5 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] text-emerald-700">
+                          {pick("Top", "最高")}
+                        </span>
+                      )}
+                    </td>
+                  );
+                })}
               </tr>
               <tr>
                 <td className="py-2.5 pr-4 font-medium text-[#6E6E73]">{pick("Quote (HK$)", "預算報價")}</td>

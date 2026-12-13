@@ -14,11 +14,14 @@ import {
 } from "recharts";
 import {
   Activity,
+  AlertTriangle,
   ArrowUpDown,
   Bell,
   CalendarClock,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Code2,
   Copy,
@@ -32,6 +35,7 @@ import {
   Globe,
   LayoutGrid,
   Loader2,
+  Lock,
   Map as MapIcon,
   Network,
   Pause,
@@ -79,6 +83,7 @@ import {
   type WebhookEndpointItem,
 } from "../lib/coreV6Api";
 import { useI18n } from "../lib/i18n";
+import { classifyAccessWall, ShimmerBlock } from "./CreatorProfileView";
 import { useToast } from "./ToastProvider";
 import { Button, Input } from "./ui";
 
@@ -194,6 +199,21 @@ const PIPELINE_STAGES = [
   { key: "done", en: "5. Ready / Export", zh: "5. 完成與匯出" },
 ] as const;
 
+const PLAYGROUND_STAGES_EN = [
+  "Fetching targets & checking robots.txt…",
+  "Extracting structure & stripping boilerplate…",
+  "Scoring provenance & computing SHA-256…",
+];
+
+const PLAYGROUND_STAGES_ZH = [
+  "正在擷取目標並檢查 robots.txt…",
+  "正在解析結構並清除雜訊標籤…",
+  "正在驗證來源並計算 SHA-256 存證…",
+];
+
+const LIVE_PROXY_MODE = "auto";
+const SCHED_MAX_ITEMS = 30;
+
 const CHART_COLORS = ["#111113", "#10B981", "#F59E0B", "#EF4444", "#3B82F6", "#8B5CF6"];
 
 function formatDuration(ms: number | null | undefined): string {
@@ -246,7 +266,7 @@ function statusPillTone(status: string | null | undefined): string {
 }
 
 export function CollectionCoreWorkspace({ overview, onError }: Props) {
-  const { pick } = useI18n();
+  const { locale, pick } = useI18n();
   const toast = useToast();
 
   const [tab, setTab] = useState<CoreTab>("playground");
@@ -311,9 +331,19 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [liveSector, setLiveSector] = useState("Coffee & Beverages");
   const [liveLanguage, setLiveLanguage] = useState<"Cantonese" | "English">("Cantonese");
   const [liveMaxPages, setLiveMaxPages] = useState("2");
-  const [liveProxyMode] = useState("auto");
   const [liveAutoAi, setLiveAutoAi] = useState(true);
   const [runningLive, setRunningLive] = useState(false);
+
+  // Staged latency, progressive disclosure & graceful wall notice
+  const [playgroundStageIdx, setPlaygroundStageIdx] = useState(0);
+  const [playgroundNotice, setPlaygroundNotice] = useState<{
+    kind: "login_walled" | "captcha_blocked" | "error";
+    message: string;
+    url?: string;
+  } | null>(null);
+  const [showRawJson, setShowRawJson] = useState(false);
+  const [showProofDetails, setShowProofDetails] = useState(false);
+  const [showSourcesPanel, setShowSourcesPanel] = useState(false);
 
   // Schedules form
   const [schedName, setSchedName] = useState("Hourly Price & Content Monitor");
@@ -321,7 +351,6 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [schedKeyword, setSchedKeyword] = useState("香港咖啡店");
   const [schedInterval, setSchedInterval] = useState("60");
   const [schedProxyMode, setSchedProxyMode] = useState("auto");
-  const [schedMaxItems] = useState("30");
   const [creatingSched, setCreatingSched] = useState(false);
   const [busySchedId, setBusySchedId] = useState<string | null>(null);
 
@@ -350,7 +379,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [notifyingDiff, setNotifyingDiff] = useState(false);
   const [recordsViewMode, setRecordsViewMode] = useState<"table" | "cards">("table");
   const [recordSearch, setRecordSearch] = useState("");
-  const [recordSortKey, setRecordSortKey] = useState<"captured_at" | "title" | "creator">("captured_at");
+  const [recordSortKey, setRecordSortKey] = useState<"captured_at" | "title">("captured_at");
   const [recordSortDir, setRecordSortDir] = useState<"asc" | "desc">("desc");
   const [reclaimingLeases, setReclaimingLeases] = useState(false);
   const [aiInsights, setAiInsights] = useState<AIInsightItem[]>([]);
@@ -433,6 +462,40 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     }
   }, [selectedJobId, loadJobInspection]);
 
+  const isPlaygroundBusy =
+    autoDetecting ||
+    previewing ||
+    runningCustom ||
+    runningMarkdown ||
+    runningSiteMap ||
+    runningLive;
+
+  useEffect(() => {
+    if (!isPlaygroundBusy) {
+      setPlaygroundStageIdx(0);
+      return;
+    }
+    setPlaygroundStageIdx(0);
+    const id = window.setInterval(() => {
+      setPlaygroundStageIdx((prev) => (prev < PLAYGROUND_STAGES_EN.length - 1 ? prev + 1 : prev));
+    }, 900);
+    return () => window.clearInterval(id);
+  }, [isPlaygroundBusy]);
+
+  const recordPlaygroundError = useCallback(
+    (err: unknown, fallbackEn: string, fallbackZh: string, targetUrl?: string) => {
+      const msg = err instanceof ApiError ? err.message : pick(fallbackEn, fallbackZh);
+      const kind = classifyAccessWall(msg);
+      setPlaygroundNotice({
+        kind: kind === "login_walled" || kind === "captcha_blocked" ? kind : "error",
+        message: msg,
+        url: targetUrl,
+      });
+      onError(msg);
+      toast.error(msg);
+    },
+    [onError, pick, toast]
+  );
   const jumpToJobInspector = (jobId: string) => {
     setSelectedJobId(jobId);
     setTab("jobs");
@@ -531,6 +594,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const handleAutoDetect = async () => {
     if (!customUrl.trim()) return;
     onError(null);
+    setPlaygroundNotice(null);
     setAutoDetecting(true);
     setAutoDetectResult(null);
     try {
@@ -549,9 +613,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         toast.info(pick("No repeating DOM groups found", "此頁面未偵測到重複結構群組"));
       }
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Auto-detect failed", "自動偵測失敗");
-      onError(msg);
-      toast.error(msg);
+      recordPlaygroundError(err, "Auto-detect failed", "自動偵測失敗", customUrl.trim());
     } finally {
       setAutoDetecting(false);
     }
@@ -560,6 +622,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const handleCustomPreview = async () => {
     if (!customUrl.trim() || !customItemSelector.trim()) return;
     onError(null);
+    setPlaygroundNotice(null);
     setPreviewing(true);
     setPreviewResult(null);
     try {
@@ -582,9 +645,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         pick(`Preview matched ${res.total_items} items`, `預覽成功：擷取 ${res.total_items} 筆元素`)
       );
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Preview failed", "預覽失敗");
-      onError(msg);
-      toast.error(msg);
+      recordPlaygroundError(err, "Preview failed", "預覽失敗", customUrl.trim());
     } finally {
       setPreviewing(false);
     }
@@ -594,6 +655,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     e.preventDefault();
     if (!customUrl.trim() || !customItemSelector.trim()) return;
     onError(null);
+    setPlaygroundNotice(null);
     setRunningCustom(true);
     try {
       const reqFields = parseRequiredFields();
@@ -618,9 +680,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         `${job.accepted_count} ${pick("accepted", "筆通過驗證")}`
       );
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Crawl failed", "採集失敗");
-      onError(msg);
-      toast.error(msg);
+      recordPlaygroundError(err, "Crawl failed", "採集失敗", customUrl.trim());
     } finally {
       setRunningCustom(false);
     }
@@ -630,6 +690,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     e.preventDefault();
     if (!customUrl.trim()) return;
     onError(null);
+    setPlaygroundNotice(null);
     setRunningMarkdown(true);
     try {
       const res = await coreV6Api.scrapeMarkdown({
@@ -644,9 +705,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         `${res.token_savings_pct}% ${pick("tokens saved", "Token 節省")}`
       );
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Markdown scrape failed", "Markdown 轉換失敗");
-      onError(msg);
-      toast.error(msg);
+      recordPlaygroundError(err, "Markdown scrape failed", "Markdown 轉換失敗", customUrl.trim());
     } finally {
       setRunningMarkdown(false);
     }
@@ -656,6 +715,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     e.preventDefault();
     if (!customUrl.trim()) return;
     onError(null);
+    setPlaygroundNotice(null);
     setRunningSiteMap(true);
     try {
       const res = await coreV6Api.mapSite({
@@ -670,9 +730,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         res.sitemap_found ? "sitemap.xml + links" : "page links"
       );
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Site mapping failed", "站點地圖掃描失敗");
-      onError(msg);
-      toast.error(msg);
+      recordPlaygroundError(err, "Site mapping failed", "站點地圖掃描失敗", customUrl.trim());
     } finally {
       setRunningSiteMap(false);
     }
@@ -682,6 +740,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     e.preventDefault();
     if (!liveKeyword.trim()) return;
     onError(null);
+    setPlaygroundNotice(null);
     setRunningLive(true);
     try {
       const res = await api.triggerLiveScrape({
@@ -689,7 +748,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         sector: liveSector.trim() || "General",
         language: liveLanguage,
         max_pages: Math.max(1, Math.min(5, Number(liveMaxPages) || 2)),
-        proxy_mode: liveProxyMode,
+        proxy_mode: LIVE_PROXY_MODE,
       });
       let aiMsg = "";
       if (liveAutoAi && res.job.id) {
@@ -707,9 +766,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         `${res.accepted_count} ${pick("records captured", "筆已收錄")}${aiMsg}`
       );
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : pick("Live scrape failed", "即時爬蟲失敗");
-      onError(msg);
-      toast.error(msg);
+      recordPlaygroundError(err, "Live scrape failed", "即時爬蟲失敗");
     } finally {
       setRunningLive(false);
     }
@@ -730,7 +787,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         interval_minutes: Math.max(1, Number(schedInterval) || 60),
         keyword_override: isLiveSchedSource ? schedKeyword.trim() || undefined : undefined,
         proxy_mode: schedProxyMode,
-        max_items: isLiveSchedSource ? Math.max(5, Math.min(80, Number(schedMaxItems) || 30)) : 30,
+        max_items: isLiveSchedSource ? SCHED_MAX_ITEMS : 30,
       });
       await refreshAll();
       toast.success(
@@ -1139,6 +1196,38 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     return Object.entries(telemetry.status_counts).map(([name, value]) => ({ name, value }));
   }, [telemetry]);
 
+  const tableItemCount =
+    playgroundMode === "map"
+      ? (siteMapResult?.total_urls ?? 0)
+      : (previewResult?.sample_items.length ?? autoDetectResult?.recipes.length ?? 0);
+  const aiOfflineFallback = Boolean(
+    aiStatus && (!aiStatus.configured || aiStatus.provider.toLowerCase().includes("offline"))
+  );
+  const playgroundStages = useMemo(
+    () => (locale === "zh-HK" ? PLAYGROUND_STAGES_ZH : PLAYGROUND_STAGES_EN),
+    [locale]
+  );
+
+  const renderProxyRouteSelect = (includeHealth = false) => (
+    <select
+      value={customProxyMode}
+      onChange={(e) => setCustomProxyMode(e.target.value)}
+      className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs text-[#111113]"
+    >
+      <option value="direct">
+        {includeHealth ? pick("Direct (No Proxy)", "直連 (無代理)") : pick("Direct", "直連")}
+      </option>
+      <option value="auto">
+        {includeHealth ? pick("Auto Healthy Failover", "自動健康容錯") : pick("Auto Failover", "自動容錯")}
+      </option>
+      {proxies.map((p) => (
+        <option key={p.id} value={p.name}>
+          {includeHealth ? `${p.name} (${p.health_status})` : p.name}
+        </option>
+      ))}
+    </select>
+  );
+
   return (
     <div className="min-w-0 space-y-5">
       {/* Top Ceramic Command Header + Clean 3-Tab Bar */}
@@ -1167,9 +1256,27 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           <div className="inline-flex rounded-full border border-black/[0.07] bg-[#F5F5F7] p-1">
             {(
               [
-                { id: "playground", en: "Playground", zh: "互動工作室", icon: Sparkles },
-                { id: "monitors", en: "Monitors & Webhooks", zh: "排程與 Webhooks", icon: Webhook },
-                { id: "jobs", en: "Jobs & Telemetry", zh: "任務與遙測", icon: Activity },
+                {
+                  id: "playground",
+                  en: "Playground",
+                  zh: "互動工作室",
+                  icon: Sparkles,
+                  badge: tableItemCount > 0 || markdownResult ? String(tableItemCount || 1) : undefined,
+                },
+                {
+                  id: "monitors",
+                  en: "Monitors & Webhooks",
+                  zh: "排程與 Webhooks",
+                  icon: Webhook,
+                  badge: String(schedules.length + webhooks.length),
+                },
+                {
+                  id: "jobs",
+                  en: "Jobs & Telemetry",
+                  zh: "任務與遙測",
+                  icon: Activity,
+                  badge: String(jobs.length),
+                },
               ] as const
             ).map((t) => {
               const Icon = t.icon;
@@ -1187,6 +1294,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                 >
                   <Icon className="h-3.5 w-3.5" />
                   <span>{pick(t.en, t.zh)}</span>
+                  {"badge" in t && t.badge !== undefined && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                        active ? "bg-white/20 text-white" : "bg-black/[0.06] text-[#111113]"
+                      }`}
+                    >
+                      {t.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1227,7 +1343,11 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           {
             label: pick("Healthy Proxies", "健康代理節點"),
             value: `${proxies.filter((p) => p.health_status === "healthy").length} / ${proxies.length}`,
-            sub: aiStatus?.provider ? `AI: ${aiStatus.provider}` : "SHA-256 Verified",
+            sub: aiOfflineFallback
+              ? pick("LLM Offline · Deterministic Fallback", "LLM 離線 · 確定性備援")
+              : aiStatus?.provider
+                ? `AI: ${aiStatus.provider}`
+                : "SHA-256 Verified",
           },
         ].map((card) => (
           <div
@@ -1365,51 +1485,49 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
-                        {pick("Repeating Item Selector", "列表項目選擇器")}
-                      </label>
-                      <Input
-                        value={customItemSelector}
-                        onChange={(e) => setCustomItemSelector(e.target.value)}
-                        placeholder="article.product_pod"
-                        className="font-mono text-xs"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
-                        {pick("Title Selector", "標題選擇器")}
-                      </label>
-                      <Input
-                        value={customTitleSelector}
-                        onChange={(e) => setCustomTitleSelector(e.target.value)}
-                        placeholder="h3 > a::attr(title)"
-                        className="font-mono text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
-                        {pick("Link URL Selector", "連結選擇器")}
-                      </label>
-                      <Input
-                        value={customUrlSelector}
-                        onChange={(e) => setCustomUrlSelector(e.target.value)}
-                        placeholder="h3 > a::attr(href)"
-                        className="font-mono text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
-                        {pick("Extra Fields (k=sel,k2=sel2)", "自訂欄位 (鍵=選擇器)")}
-                      </label>
-                      <Input
-                        value={customExtraFields}
-                        onChange={(e) => setCustomExtraFields(e.target.value)}
-                        placeholder="price=p.price_color"
-                        className="font-mono text-xs"
-                      />
-                    </div>
+                    {[
+                      {
+                        label: pick("Repeating Item Selector", "列表項目選擇器"),
+                        value: customItemSelector,
+                        onChange: setCustomItemSelector,
+                        placeholder: "article.product_pod",
+                        required: true,
+                      },
+                      {
+                        label: pick("Title Selector", "標題選擇器"),
+                        value: customTitleSelector,
+                        onChange: setCustomTitleSelector,
+                        placeholder: "h3 > a::attr(title)",
+                        required: false,
+                      },
+                      {
+                        label: pick("Link URL Selector", "連結選擇器"),
+                        value: customUrlSelector,
+                        onChange: setCustomUrlSelector,
+                        placeholder: "h3 > a::attr(href)",
+                        required: false,
+                      },
+                      {
+                        label: pick("Extra Fields (k=sel,k2=sel2)", "自訂欄位 (鍵=選擇器)"),
+                        value: customExtraFields,
+                        onChange: setCustomExtraFields,
+                        placeholder: "price=p.price_color",
+                        required: false,
+                      },
+                    ].map((field) => (
+                      <div key={field.label}>
+                        <label className="mb-1 block text-[11px] font-medium text-[#6E6E73]">
+                          {field.label}
+                        </label>
+                        <Input
+                          value={field.value}
+                          onChange={(e) => field.onChange(e.target.value)}
+                          placeholder={field.placeholder}
+                          className="font-mono text-xs"
+                          required={field.required}
+                        />
+                      </div>
+                    ))}
                   </div>
 
                   {/* Collapsible Advanced Options */}
@@ -1429,105 +1547,99 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     </button>
                     {showAdvanced && (
                       <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Creator / Author Selector", "作者選擇器")}
-                          </label>
-                          <Input
-                            value={customCreatorSelector}
-                            onChange={(e) => setCustomCreatorSelector(e.target.value)}
-                            placeholder="small.author"
-                            className="font-mono text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Required Fields", "必填欄位")}
-                          </label>
-                          <Input
-                            value={customRequiredFields}
-                            onChange={(e) => setCustomRequiredFields(e.target.value)}
-                            placeholder="title,url"
-                            className="font-mono text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Next Page Selector", "下一頁選擇器")}
-                          </label>
-                          <Input
-                            value={customNextSelector}
-                            onChange={(e) => setCustomNextSelector(e.target.value)}
-                            placeholder="li.next > a"
-                            className="font-mono text-xs"
-                          />
-                        </div>
+                        {[
+                          {
+                            label: pick("Creator / Author Selector", "作者選擇器"),
+                            value: customCreatorSelector,
+                            onChange: setCustomCreatorSelector,
+                            placeholder: "small.author",
+                            mono: true,
+                          },
+                          {
+                            label: pick("Required Fields", "必填欄位"),
+                            value: customRequiredFields,
+                            onChange: setCustomRequiredFields,
+                            placeholder: "title,url",
+                            mono: true,
+                          },
+                          {
+                            label: pick("Next Page Selector", "下一頁選擇器"),
+                            value: customNextSelector,
+                            onChange: setCustomNextSelector,
+                            placeholder: "li.next > a",
+                            mono: true,
+                          },
+                        ].map((f) => (
+                          <div key={f.label}>
+                            <label className="mb-1 block text-[11px] text-[#6E6E73]">{f.label}</label>
+                            <Input
+                              value={f.value}
+                              onChange={(e) => f.onChange(e.target.value)}
+                              placeholder={f.placeholder}
+                              className={f.mono ? "font-mono text-xs" : undefined}
+                            />
+                          </div>
+                        ))}
                         <div>
                           <label className="mb-1 block text-[11px] text-[#6E6E73]">
                             {pick("Proxy Route", "代理路由")}
                           </label>
-                          <select
-                            value={customProxyMode}
-                            onChange={(e) => setCustomProxyMode(e.target.value)}
-                            className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs text-[#111113]"
-                          >
-                            <option value="direct">{pick("Direct (No Proxy)", "直連 (無代理)")}</option>
-                            <option value="auto">{pick("Auto Healthy Failover", "自動健康容錯")}</option>
-                            {proxies.map((p) => (
-                              <option key={p.id} value={p.name}>
-                                {p.name} ({p.health_status})
-                              </option>
-                            ))}
-                          </select>
+                          {renderProxyRouteSelect(true)}
                         </div>
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Max Pages (1–10)", "最大頁數 (1–10)")}
-                          </label>
-                          <Input
-                            type="number"
-                            min={1}
-                            max={10}
-                            value={customMaxPages}
-                            onChange={(e) => setCustomMaxPages(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Crawl Depth (1–3)", "跟隨深度 (1–3)")}
-                          </label>
-                          <Input
-                            type="number"
-                            min={1}
-                            max={3}
-                            value={customMaxDepth}
-                            onChange={(e) => setCustomMaxDepth(e.target.value)}
-                          />
-                        </div>
-                        <div className="sm:col-span-2">
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Follow Link Selector (optional)", "跟隨連結選擇器 (選填)")}
-                          </label>
-                          <Input
-                            value={customLinkSelector}
-                            onChange={(e) => setCustomLinkSelector(e.target.value)}
-                            placeholder="a.detail-link"
-                            className="font-mono text-xs"
-                          />
-                        </div>
-                        <div className="sm:col-span-2">
-                          <label className="mb-1 block text-[11px] text-[#6E6E73]">
-                            {pick("Domain AI Prompt (optional)", "領域 AI 提示詞 (選填)")}
-                          </label>
-                          <Input
-                            value={customDomainPrompt}
-                            onChange={(e) => setCustomDomainPrompt(e.target.value)}
-                            placeholder={pick(
+                        {[
+                          {
+                            label: pick("Max Pages (1–10)", "最大頁數 (1–10)"),
+                            value: customMaxPages,
+                            onChange: setCustomMaxPages,
+                            max: 10,
+                          },
+                          {
+                            label: pick("Crawl Depth (1–3)", "跟隨深度 (1–3)"),
+                            value: customMaxDepth,
+                            onChange: setCustomMaxDepth,
+                            max: 3,
+                          },
+                        ].map((num) => (
+                          <div key={num.label}>
+                            <label className="mb-1 block text-[11px] text-[#6E6E73]">{num.label}</label>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={num.max}
+                              value={num.value}
+                              onChange={(e) => num.onChange(e.target.value)}
+                            />
+                          </div>
+                        ))}
+                        {[
+                          {
+                            label: pick("Follow Link Selector (optional)", "跟隨連結選擇器 (選填)"),
+                            value: customLinkSelector,
+                            onChange: setCustomLinkSelector,
+                            placeholder: "a.detail-link",
+                            mono: true,
+                          },
+                          {
+                            label: pick("Domain AI Prompt (optional)", "領域 AI 提示詞 (選填)"),
+                            value: customDomainPrompt,
+                            onChange: setCustomDomainPrompt,
+                            placeholder: pick(
                               "e.g. Extract pricing anomalies and stock status",
                               "例：分析價格異動與庫存狀態"
-                            )}
-                          />
-                        </div>
+                            ),
+                            mono: false,
+                          },
+                        ].map((wide) => (
+                          <div key={wide.label} className="sm:col-span-2">
+                            <label className="mb-1 block text-[11px] text-[#6E6E73]">{wide.label}</label>
+                            <Input
+                              value={wide.value}
+                              onChange={(e) => wide.onChange(e.target.value)}
+                              placeholder={wide.placeholder}
+                              className={wide.mono ? "font-mono text-xs" : undefined}
+                            />
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>
@@ -1596,19 +1708,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                       <label className="mb-1 block text-[11px] text-[#6E6E73]">
                         {pick("Proxy Route", "代理路由")}
                       </label>
-                      <select
-                        value={customProxyMode}
-                        onChange={(e) => setCustomProxyMode(e.target.value)}
-                        className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs text-[#111113]"
-                      >
-                        <option value="direct">{pick("Direct", "直連")}</option>
-                        <option value="auto">{pick("Auto Failover", "自動容錯")}</option>
-                        {proxies.map((p) => (
-                          <option key={p.id} value={p.name}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
+                      {renderProxyRouteSelect(false)}
                     </div>
                   </div>
                   <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-3 text-[11px] text-[#6E6E73]">
@@ -1664,19 +1764,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                       <label className="mb-1 block text-[11px] text-[#6E6E73]">
                         {pick("Proxy Route", "代理路由")}
                       </label>
-                      <select
-                        value={customProxyMode}
-                        onChange={(e) => setCustomProxyMode(e.target.value)}
-                        className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs text-[#111113]"
-                      >
-                        <option value="direct">{pick("Direct", "直連")}</option>
-                        <option value="auto">{pick("Auto Failover", "自動容錯")}</option>
-                        {proxies.map((p) => (
-                          <option key={p.id} value={p.name}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
+                      {renderProxyRouteSelect(false)}
                     </div>
                   </div>
                   <button
@@ -1769,13 +1857,37 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
             <div className="rounded-[28px] border border-black/[0.06] bg-white/95 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.03)]">
               {/* Output Tabs + Quick Actions */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] pb-3.5">
-                <div className="inline-flex rounded-2xl border border-black/[0.07] bg-[#F5F5F7] p-1">
+                <div className="inline-flex flex-wrap rounded-2xl border border-black/[0.07] bg-[#F5F5F7] p-1">
                   {(
                     [
-                      { id: "table", en: "Table", zh: "表格", icon: Table2 },
-                      { id: "markdown", en: "Markdown", zh: "Markdown", icon: FileText },
-                      { id: "json", en: "JSON", zh: "JSON", icon: Code2 },
-                      { id: "proof", en: "SHA-256 Proof", zh: "SHA-256 存證", icon: ShieldCheck },
+                      {
+                        id: "table",
+                        en: "Table",
+                        zh: "表格",
+                        icon: Table2,
+                        badge: String(tableItemCount),
+                      },
+                      {
+                        id: "markdown",
+                        en: "Markdown",
+                        zh: "Markdown",
+                        icon: FileText,
+                        badge: markdownResult ? `-${markdownResult.token_savings_pct}%` : "0",
+                      },
+                      {
+                        id: "json",
+                        en: "JSON",
+                        zh: "JSON",
+                        icon: Code2,
+                        badge: activeJsonPayload ? String(Object.keys(activeJsonPayload).length) : "0",
+                      },
+                      {
+                        id: "proof",
+                        en: "SHA-256 Proof",
+                        zh: "SHA-256 存證",
+                        icon: ShieldCheck,
+                        badge: activeProof?.hash ? "✓" : "0",
+                      },
                     ] as const
                   ).map((ot) => {
                     const Icon = ot.icon;
@@ -1793,6 +1905,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                       >
                         <Icon className="h-3.5 w-3.5" />
                         <span>{pick(ot.en, ot.zh)}</span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                            active
+                              ? "bg-[#111113] text-white"
+                              : "bg-black/[0.06] text-[#6E6E73]"
+                          }`}
+                        >
+                          {ot.badge}
+                        </span>
                       </button>
                     );
                   })}
@@ -1847,8 +1968,118 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                 </div>
               )}
 
+              {/* Graceful Degradation Callout for Login Wall / CAPTCHA / Errors */}
+              {playgroundNotice && !isPlaygroundBusy && (
+                <div
+                  className={`mt-3 rounded-2xl border p-3.5 text-xs ${
+                    playgroundNotice.kind === "login_walled" ||
+                    playgroundNotice.kind === "captcha_blocked"
+                      ? "border-amber-200 bg-amber-50/80 text-amber-950"
+                      : "border-rose-200 bg-rose-50/80 text-rose-900"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      {playgroundNotice.kind === "login_walled" ||
+                      playgroundNotice.kind === "captcha_blocked" ? (
+                        <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                      )}
+                      <div className="space-y-1">
+                        <div className="font-semibold">
+                          {playgroundNotice.kind === "login_walled"
+                            ? pick(
+                                "Stopped cleanly at Login Wall (login_walled)",
+                                "已於登入牆安全停止 (login_walled)"
+                              )
+                            : playgroundNotice.kind === "captcha_blocked"
+                              ? pick(
+                                  "Stopped cleanly at CAPTCHA / Anti-Bot Gate (captcha_blocked)",
+                                  "已於 CAPTCHA 驗證閘安全停止 (captcha_blocked)"
+                                )
+                              : pick("Target request failed", "目標抓取失敗")}
+                        </div>
+                        <p className="text-[11px] leading-relaxed opacity-90">
+                          {playgroundNotice.message}
+                        </p>
+                        {(playgroundNotice.kind === "login_walled" ||
+                          playgroundNotice.kind === "captcha_blocked") && (
+                          <p className="text-[11px] font-medium">
+                            {pick(
+                              "Compliance policy: auth walls & CAPTCHAs are never bypassed; missing metrics stay —.",
+                              "合規原則：絕不繞過登入牆或人機驗證，未取得之數據以 — 如實顯示。"
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPlaygroundNotice(null)}
+                      className="rounded-full p-1 opacity-60 hover:opacity-100 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Staged Progress + Ceramic Shimmer Skeleton while executing */}
+              {isPlaygroundBusy && (
+                <div className="mt-4 space-y-4">
+                  <div className="space-y-2.5 rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/80 p-3.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="inline-flex items-center gap-2 font-semibold text-[#111113]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#111113]" />
+                        {playgroundStages[playgroundStageIdx]}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#6E6E73]">
+                        {playgroundStageIdx + 1} / {playgroundStages.length}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.08]">
+                      <motion.div
+                        className="h-full rounded-full bg-[#111113]"
+                        initial={{ width: "18%" }}
+                        animate={{
+                          width: `${Math.round(((playgroundStageIdx + 1) / playgroundStages.length) * 100)}%`,
+                        }}
+                        transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+                      />
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                      {playgroundStages.map((st, idx) => (
+                        <div
+                          key={st}
+                          className={`truncate rounded-lg px-2 py-1 ${
+                            idx < playgroundStageIdx
+                              ? "bg-emerald-50 font-medium text-emerald-700"
+                              : idx === playgroundStageIdx
+                                ? "bg-white font-semibold text-[#111113] shadow-2xs"
+                                : "text-[#86868B]"
+                          }`}
+                        >
+                          {st}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5 rounded-2xl border border-black/[0.06] bg-white p-4">
+                    {[1, 2, 3, 4].map((rowIdx) => (
+                      <div key={rowIdx} className="flex items-center justify-between gap-3">
+                        <ShimmerBlock tone="ceramic" className="h-4 w-2/5 rounded-full" />
+                        <ShimmerBlock tone="ceramic" className="h-4 w-1/3 rounded-full" />
+                        <ShimmerBlock tone="ceramic" className="h-5 w-14 rounded-full" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* OUTPUT TAB: TABLE */}
-              {outputTab === "table" && (
+              {!isPlaygroundBusy && outputTab === "table" && (
                 <div className="mt-4 space-y-4">
                   {/* Site Map Tree Table */}
                   {playgroundMode === "map" && siteMapResult && (
@@ -2036,7 +2267,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               )}
 
               {/* OUTPUT TAB: MARKDOWN */}
-              {outputTab === "markdown" && (
+              {!isPlaygroundBusy && outputTab === "markdown" && (
                 <div className="mt-4 space-y-3">
                   {markdownResult ? (
                     <>
@@ -2064,30 +2295,73 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               )}
 
               {/* OUTPUT TAB: JSON */}
-              {outputTab === "json" && (
+              {!isPlaygroundBusy && outputTab === "json" && (
                 <div className="mt-4 space-y-2.5">
                   {activeJsonPayload ? (
                     <>
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void copyText(
-                              "json",
-                              JSON.stringify(activeJsonPayload, null, 2),
-                              "Copied JSON",
-                              "已複製 JSON"
-                            )
-                          }
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#111113]"
-                        >
-                          {copiedKey === "json" ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-                          <span>{pick("Copy JSON", "複製 JSON")}</span>
-                        </button>
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/70 px-3.5 py-2.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          <Code2 className="h-3.5 w-3.5 text-[#111113]" />
+                          <span className="font-medium text-[#111113]">
+                            {pick("Structured Payload", "結構化回應摘要")} (
+                            {Object.keys(activeJsonPayload).length} {pick("keys", "欄位")})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setShowRawJson((v) => !v)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#111113]"
+                          >
+                            {showRawJson ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                            <span>
+                              {showRawJson
+                                ? pick("Collapse Raw JSON", "收起原始 JSON")
+                                : pick("Inspect Raw JSON", "展開原始 JSON")}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void copyText(
+                                "json",
+                                JSON.stringify(activeJsonPayload, null, 2),
+                                "Copied JSON",
+                                "已複製 JSON"
+                              )
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#111113]"
+                          >
+                            {copiedKey === "json" ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                            <span>{pick("Copy JSON", "複製 JSON")}</span>
+                          </button>
+                        </div>
                       </div>
-                      <pre className="max-h-[440px] overflow-auto rounded-2xl border border-black/[0.08] bg-[#111113] p-4 font-mono text-[11px] leading-relaxed text-emerald-300">
-                        {JSON.stringify(activeJsonPayload, null, 2)}
-                      </pre>
+
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        {Object.entries(activeJsonPayload)
+                          .slice(0, 6)
+                          .map(([k, v]) => (
+                            <div key={k} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/50 px-3 py-2">
+                              <div className="font-mono text-[10px] text-[#6E6E73]">{k}</div>
+                              <div className="mt-0.5 truncate font-mono text-[11px] font-medium text-[#111113]">
+                                {Array.isArray(v)
+                                  ? `[${v.length} items]`
+                                  : v && typeof v === "object"
+                                    ? `{${Object.keys(v as object).length} keys}`
+                                    : v === null || v === undefined
+                                      ? "—"
+                                      : String(v)}
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+
+                      {showRawJson && (
+                        <pre className="max-h-[380px] overflow-auto rounded-2xl border border-black/[0.08] bg-[#111113] p-4 font-mono text-[11px] leading-relaxed text-emerald-300">
+                          {JSON.stringify(activeJsonPayload, null, 2)}
+                        </pre>
+                      )}
                     </>
                   ) : (
                     <div className="rounded-2xl border border-dashed border-black/[0.1] bg-[#F5F5F7]/50 px-6 py-12 text-center text-xs text-[#6E6E73]">
@@ -2098,17 +2372,31 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               )}
 
               {/* OUTPUT TAB: SHA-256 PROOF & API SNIPPET */}
-              {outputTab === "proof" && (
+              {!isPlaygroundBusy && outputTab === "proof" && (
                 <div className="mt-4 space-y-4">
                   <div className="rounded-2xl border border-black/[0.08] bg-[#F5F5F7]/70 p-4 space-y-2.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#111113]">
                         <ShieldCheck className="h-4 w-4 text-emerald-600" />
                         {pick("Capture Provenance & Safety Proof", "採集存證與合規證明")}
                       </span>
-                      <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                        {pick("No Bypass · Strict SSRF", "零繞過 · 嚴格 SSRF 防護")}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                          {pick("No Bypass · Strict SSRF", "零繞過 · 嚴格 SSRF 防護")}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowProofDetails((v) => !v)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#111113]"
+                        >
+                          {showProofDetails ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                          <span>
+                            {showProofDetails
+                              ? pick("Hide Digest & API", "收起摘要與 API")
+                              : pick("Show Digest & API", "展開摘要與 API")}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                     <div className="grid grid-cols-2 gap-2 text-xs">
                       <div className="rounded-xl bg-white p-2.5">
@@ -2123,40 +2411,45 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                           {activeProof ? `${activeProof.renderMode.toUpperCase()} · HTTP ${activeProof.status}` : "—"}
                         </div>
                       </div>
-                      <div className="col-span-2 rounded-xl bg-white p-2.5">
+                    </div>
+
+                    {showProofDetails && (
+                      <div className="rounded-xl bg-white p-2.5 text-xs">
                         <div className="text-[10px] text-[#86868B]">SHA-256 Raw HTML Digest</div>
                         <div className="mt-0.5 break-all font-mono text-[11px] text-[#111113]">
                           {activeProof?.hash || "—"}
                         </div>
                       </div>
-                    </div>
+                    )}
                   </div>
 
-                  {/* Developer API Snippet */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-[#111113]">
-                        {pick("Developer API Snippet", "開發者 API 呼叫範例")}
-                      </span>
-                      <div className="inline-flex rounded-full border border-black/[0.08] bg-[#F5F5F7] p-0.5 text-[11px]">
-                        {(["curl", "python"] as const).map((lang) => (
-                          <button
-                            key={lang}
-                            type="button"
-                            onClick={() => setApiSnippetLang(lang)}
-                            className={`cursor-pointer rounded-full px-2.5 py-0.5 font-medium ${
-                              apiSnippetLang === lang ? "bg-[#111113] text-white" : "text-[#6E6E73]"
-                            }`}
-                          >
-                            {lang === "curl" ? "cURL" : "Python"}
-                          </button>
-                        ))}
+                  {/* Developer API Snippet (Collapsed behind disclosure toggle) */}
+                  {showProofDetails && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-[#111113]">
+                          {pick("Developer API Snippet", "開發者 API 呼叫範例")}
+                        </span>
+                        <div className="inline-flex rounded-full border border-black/[0.08] bg-[#F5F5F7] p-0.5 text-[11px]">
+                          {(["curl", "python"] as const).map((lang) => (
+                            <button
+                              key={lang}
+                              type="button"
+                              onClick={() => setApiSnippetLang(lang)}
+                              className={`cursor-pointer rounded-full px-2.5 py-0.5 font-medium ${
+                                apiSnippetLang === lang ? "bg-[#111113] text-white" : "text-[#6E6E73]"
+                              }`}
+                            >
+                              {lang === "curl" ? "cURL" : "Python"}
+                            </button>
+                          ))}
+                        </div>
                       </div>
+                      <pre className="max-h-[260px] overflow-auto rounded-2xl bg-[#111113] p-3.5 font-mono text-[11px] leading-relaxed text-[#E5E5EA]">
+                        {apiSnippet}
+                      </pre>
                     </div>
-                    <pre className="max-h-[260px] overflow-auto rounded-2xl bg-[#111113] p-3.5 font-mono text-[11px] leading-relaxed text-[#E5E5EA]">
-                      {apiSnippet}
-                    </pre>
-                  </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2497,12 +2790,23 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               </div>
             </div>
 
-            {/* Source Rate-Limit & Domain Prompt Settings */}
+            {/* Source Rate-Limit & Domain Prompt Settings (Collapsible Progressive Disclosure) */}
             <div className="rounded-[28px] border border-black/[0.06] bg-white/95 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.03)]">
-              <h3 className="text-xs font-semibold text-[#111113]">
-                {pick("Approved Sources & Rate Limits", "已核准來源與速率限制")}
-              </h3>
-              <div className="mt-3 space-y-2">
+              <button
+                type="button"
+                onClick={() => setShowSourcesPanel((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between text-xs font-semibold text-[#111113]"
+              >
+                <span>
+                  {pick("Approved Sources & Rate Limits", "已核准來源與速率限制")} ({sources.length})
+                </span>
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#6E6E73]">
+                  {showSourcesPanel ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  {showSourcesPanel ? pick("Hide", "收起") : pick("Configure", "展開")}
+                </span>
+              </button>
+              {showSourcesPanel && (
+                <div className="mt-3 space-y-2">
                 {sources.slice(0, 6).map((src) => {
                   const isEditing = editingSourceId === src.id;
                   const rpm = src.rate_limit_ms > 0 ? Math.round(60000 / src.rate_limit_ms) : 600;
@@ -2561,7 +2865,8 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                     </div>
                   );
                 })}
-              </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -2754,12 +3059,37 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
             {/* Job Inspector */}
             <div className="min-w-0 rounded-[28px] border border-black/[0.06] bg-white/95 p-5 lg:col-span-8">
               {inspectLoading && !inspected ? (
-                <div className="flex items-center justify-center py-16 text-xs text-[#6E6E73]">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  {pick("Loading job inspection…", "載入任務詳情…")}
+                <div className="space-y-4 py-4">
+                  <div className="flex items-center justify-between">
+                    <div className="space-y-2">
+                      <ShimmerBlock tone="ceramic" className="h-4 w-48 rounded-full" />
+                      <ShimmerBlock tone="ceramic" className="h-3 w-64 rounded-full" />
+                    </div>
+                    <ShimmerBlock tone="ceramic" className="h-8 w-28 rounded-full" />
+                  </div>
+                  <div className="space-y-2.5 pt-2">
+                    {[1, 2, 3, 4].map((idx) => (
+                      <ShimmerBlock key={idx} tone="ceramic" className="h-9 w-full rounded-xl" />
+                    ))}
+                  </div>
                 </div>
               ) : inspected ? (
                 <div className="space-y-4">
+                  {inspected.job.error_message && (
+                    <div className="flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950">
+                      <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                      <div>
+                        <span className="font-semibold">
+                          {classifyAccessWall(inspected.job.error_message) === "captcha_blocked"
+                            ? pick("CAPTCHA Gate Stopped · ", "CAPTCHA 驗證閘安全停止 · ")
+                            : classifyAccessWall(inspected.job.error_message) === "login_walled"
+                              ? pick("Login Wall Stopped · ", "登入牆安全停止 · ")
+                              : pick("Job Notice · ", "任務狀態說明 · ")}
+                        </span>
+                        <span>{inspected.job.error_message}</span>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] pb-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -3060,6 +3390,17 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   {/* AI INSIGHTS TAB */}
                   {inspectorTab === "ai" && (
                     <div className="max-h-[360px] space-y-2 overflow-auto">
+                      {aiOfflineFallback && (
+                        <div className="flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-950">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                          <span>
+                            {pick(
+                              "LLM Offline Fallback active — unconfigured AI scores display honestly as — while deterministic capture/SHA-256 runs normally.",
+                              "目前為 LLM 離線備援模式 — 未啟用 AI 評分將以 — 如實顯示，確定性採集與 SHA-256 存證照常運作。"
+                            )}
+                          </span>
+                        </div>
+                      )}
                       {aiInsights.map((ins) => (
                         <div key={ins.id} className="rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/60 p-3 text-xs">
                           <div className="flex items-center justify-between">
