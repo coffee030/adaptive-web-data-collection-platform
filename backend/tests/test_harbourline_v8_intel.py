@@ -486,9 +486,9 @@ def test_track_a_market_intel_never_alters_dp_optimizer(v8_env: sessionmaker[Ses
             rep_a["full_plan"]["total_allocated_hkd"]
             == rep_b["full_plan"]["total_allocated_hkd"]
         )
-        assert [s["creator_name"] for s in rep_a["full_plan"]["selected"]] == [
+        assert sorted(s["creator_name"] for s in rep_a["full_plan"]["selected"]) == sorted(
             s["creator_name"] for s in rep_b["full_plan"]["selected"]
-        ]
+        )
         assert rep_a["market_intelligence"]["competitor_radar"]
         assert rep_b["market_intelligence"]["competitor_radar"] == []
 

@@ -200,11 +200,13 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [replayResult, setReplayResult] = useState<JobReplayResponse | null>(null);
 
   const loadJobInspection = useCallback(
-    async (jobId: string) => {
+    async (jobId: string, preserveReplay = false) => {
       setInspectLoading(true);
       setDiffLoading(true);
       setDriftLoading(true);
-      setReplayResult(null);
+      if (!preserveReplay) {
+        setReplayResult(null);
+      }
       try {
         const [data, diffData, insights, driftData] = await Promise.all([
           api.inspectJob(jobId),
@@ -927,9 +929,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     setReplayingJob(true);
     try {
       const res = await coreV8Api.replayJobOffline(jobId, payload);
-      setReplayResult(res);
       await refreshAll();
-      await loadJobInspection(jobId);
+      await loadJobInspection(jobId, true);
+      setReplayResult(res);
       toast.success(
         pick(
           `Offline replay rescued ${res.newly_accepted_count} record(s)`,

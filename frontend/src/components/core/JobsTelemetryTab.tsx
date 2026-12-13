@@ -176,6 +176,11 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
   const [replayTitleSelector, setReplayTitleSelector] = useState("");
   const [replayLinkSelector, setReplayLinkSelector] = useState("");
   const [replayExtraSelectors, setReplayExtraSelectors] = useState("");
+  const [showHealthyReplay, setShowHealthyReplay] = useState(false);
+
+  useEffect(() => {
+    setShowHealthyReplay(false);
+  }, [inspected?.job.id]);
 
   useEffect(() => {
     const suggested = jobDrift?.suggested_recipe;
@@ -487,27 +492,37 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                 </div>
               </div>
 
-              {/* Structural Drift / Quarantine Alert + 0-Network Offline Replay */}
-              {!driftLoading &&
-                jobDrift &&
-                (jobDrift.drift_detected || jobDrift.quarantined_count > 0) && (
-                  <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50/75 p-4 text-xs">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
+              {/* Structural Drift Monitor & 0-Network Offline Replay */}
+              {jobDrift && jobDrift.job_id === inspected.job.id && (() => {
+                const isDriftOrQuarantine = jobDrift.drift_detected || jobDrift.quarantined_count > 0;
+                const expanded = isDriftOrQuarantine || showHealthyReplay;
+                return (
+                  <div
+                    className={`space-y-3 rounded-2xl border p-4 text-xs ${
+                      isDriftOrQuarantine
+                        ? "border-amber-200 bg-amber-50/75"
+                        : "border-black/[0.07] bg-[#F5F5F7]/75"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-start gap-2">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        {isDriftOrQuarantine ? (
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        ) : (
+                          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+                        )}
                         <div>
-                          <div className="font-semibold text-amber-950">
-                            {jobDrift.drift_detected
-                              ? pick(
-                                  "Structural Drift / Quarantine Alert",
-                                  "結構漂移 / 資料隔離警報"
-                                )
-                              : pick(
-                                  "Quarantined Records Ready for Offline Repair",
-                                  "發現隔離異常資料（可離線修復）"
-                                )}
+                          <div className={`flex items-center gap-1.5 font-semibold ${isDriftOrQuarantine ? "text-amber-950" : "text-[#111113]"}`}>
+                            <span>
+                              {jobDrift.drift_detected
+                                ? pick("Structural Drift / Quarantine Alert", "結構漂移 / 資料隔離警報")
+                                : jobDrift.quarantined_count > 0
+                                  ? pick("Quarantined Records Ready for Offline Repair", "發現隔離異常資料（可離線修復）")
+                                  : pick("Drift Monitor: Healthy · Offline Replay Ready", "結構監控：正常 · 支援離線重放")}
+                            </span>
+                            {driftLoading && <Loader2 className="h-3 w-3 animate-spin text-[#86868B]" />}
                           </div>
-                          <p className="mt-0.5 text-[11px] text-amber-900">
+                          <p className={`mt-0.5 text-[11px] ${isDriftOrQuarantine ? "text-amber-900" : "text-[#6E6E73]"}`}>
                             {jobDrift.reason ||
                               pick(
                                 `${jobDrift.accepted_count} accepted · ${jobDrift.quarantined_count} quarantined across ${jobDrift.evidence_count} snapshot(s).`,
@@ -516,18 +531,40 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                           </p>
                         </div>
                       </div>
-                      <span className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 font-mono text-[10px] font-medium text-amber-900">
-                        {jobDrift.has_saved_html
-                          ? pick("Saved HTML Ready", "已存檔 HTML 可重放")
-                          : pick("No Snapshot On Disk", "磁碟無快照")}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${
+                            isDriftOrQuarantine
+                              ? "border-amber-300 bg-white text-amber-900"
+                              : "border-black/10 bg-white text-[#111113]"
+                          }`}
+                        >
+                          {jobDrift.has_saved_html
+                            ? pick("Saved HTML Ready", "已存檔 HTML 可重放")
+                            : pick("No Snapshot On Disk", "磁碟無快照")}
+                        </span>
+                        {!isDriftOrQuarantine && jobDrift.has_saved_html && (
+                          <button
+                            type="button"
+                            onClick={() => setShowHealthyReplay((v) => !v)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#111113] px-3 py-1 text-[11px] font-medium text-white transition hover:bg-black/85"
+                          >
+                            <Zap className="h-3 w-3 text-amber-300" />
+                            <span>
+                              {showHealthyReplay
+                                ? pick("Hide Offline Replay", "收起離線重放")
+                                : pick("⚡ Offline Replay (0 Network Calls)", "⚡ 離線重放（0 次網路請求）")}
+                            </span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    {jobDrift.has_saved_html && (
+                    {expanded && jobDrift.has_saved_html && (
                       <>
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           <div>
-                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
                               {pick("Repaired Item Selector", "修復後項目選擇器")}
                             </label>
                             <Input
@@ -538,7 +575,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                             />
                           </div>
                           <div>
-                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
                               {pick("Repaired Title Selector", "修復後標題選擇器")}
                             </label>
                             <Input
@@ -549,7 +586,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                             />
                           </div>
                           <div>
-                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
                               {pick("Repaired Link Selector", "修復後連結選擇器")}
                             </label>
                             <Input
@@ -560,7 +597,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                             />
                           </div>
                           <div>
-                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
                               {pick("Extra Selectors (k=sel)", "額外欄位 (鍵=選擇器)")}
                             </label>
                             <Input
@@ -601,7 +638,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                       </>
                     )}
                   </div>
-                )}
+                );
+              })()}
 
               {replayResult && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
