@@ -3,7 +3,7 @@
     "harbourline-platform": {
       "command": "backend/.venv/Scripts/python.exe",
       "args": ["-m", "mcp_server.server"],
-      "cwd": "c:/Users/user/adaptive-web-data-collection-platform",
+      "cwd": "<REPO_ROOT>",
       "env": {
         "PLATFORM_API_URL": "http://127.0.0.1:8000",
         "PLATFORM_USERNAME": "planner_dining",

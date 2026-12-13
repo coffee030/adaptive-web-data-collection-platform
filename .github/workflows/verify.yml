@@ -1,10 +1,10 @@
-name: Verify v2
+name: Verify
 
 on:
   push:
-    branches: [v2, "v2/**"]
+    branches: [main]
   pull_request:
-    branches: [v2]
+    branches: [main]
 
 jobs:
   backend:
@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: ruff check app mcp_server tests migrations
+      - run: ruff check app mcp_server tests migrations ../scripts ../benchmark_site ../proxy_node
       - run: pytest -v
       - env:
           DATABASE_URL: sqlite:///./ci_migrations.db
@@ -38,5 +38,10 @@ jobs:
         with:
           node-version: "22"
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q

@@ -93,9 +93,8 @@ def _measure_trials(
     poll_interval_ms: float,
     timeout_per_trial_sec: float,
 ) -> tuple[list[float], list[int]]:
-    from sqlalchemy import select
-
     from app.models import CollectionJob, ExecutionEvent, JobStatus, ProfileVersion, Source, utcnow
+    from sqlalchemy import select
 
     latencies_ms: list[float] = []
     poll_counts: list[int] = []
@@ -201,12 +200,11 @@ def _run_local_observability(
     password: str,
 ) -> tuple[list[float], list[int]]:
     _ensure_import_paths()
-    from fastapi.testclient import TestClient
-    from sqlalchemy.orm import sessionmaker
-
     from app.db import Base, build_engine, get_db
     from app.main import app as backend_app
     from app.seed import seed_demo_data
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
 
     with tempfile.TemporaryDirectory(prefix="nfr06_local_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -266,9 +264,8 @@ def _run_live_observability(
     password: str,
 ) -> tuple[list[float], list[int]]:
     _ensure_import_paths()
-    from sqlalchemy.orm import sessionmaker
-
     from app.db import build_engine
+    from sqlalchemy.orm import sessionmaker
 
     engine = build_engine(database_url)
     session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
