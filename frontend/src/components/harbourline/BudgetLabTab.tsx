@@ -12,12 +12,14 @@ import {
 import {
   AlertTriangle,
   BookmarkCheck,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
   FileSpreadsheet,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sliders,
   Upload,
@@ -36,6 +38,7 @@ import {
   type ActiveDiagnostics,
   type CsvImportResult,
   EmptyReportCard,
+  formatGoalLabel,
   formatHkd,
   formatNumber,
   formatSignedHkd,
@@ -73,6 +76,9 @@ export interface BudgetLabTabProps {
   trackBEvidence: CommercialEvidenceItem[];
   showTrackBRateCard: boolean;
   setShowTrackBRateCard: (updater: boolean | ((prev: boolean) => boolean)) => void;
+  unsyncedShortlistCount: number;
+  syncingShortlist: boolean;
+  onSyncShortlist: () => Promise<void>;
   handleAutoPickOptimal: () => void;
   handlePickUnderBudgetMix: () => void;
   handleResetSensitivity: () => void;
@@ -82,9 +88,10 @@ export interface BudgetLabTabProps {
   handleWithdrawEvidence: (evidenceId: string) => Promise<void>;
   toggleKolSelection: (creatorName: string) => void;
   onGoDiscover: () => void;
+  onGoPipeline: () => void;
 }
 
-/** VIEW 3: Split-Screen ROI & Budget Lab with 5 sensitivity sliders, Track B CSV importer, payback chart, and breakdown table. */
+/** VIEW 3: Split-Screen Campaign Return & Budget with 5 ROI assumption sliders, Verified Partner Quotes importer, and 30-day payback chart. */
 export function BudgetLabTab({
   report,
   runId,
@@ -116,6 +123,9 @@ export function BudgetLabTab({
   trackBEvidence,
   showTrackBRateCard,
   setShowTrackBRateCard,
+  unsyncedShortlistCount,
+  syncingShortlist,
+  onSyncShortlist,
   handleAutoPickOptimal,
   handlePickUnderBudgetMix,
   handleResetSensitivity,
@@ -125,6 +135,7 @@ export function BudgetLabTab({
   handleWithdrawEvidence,
   toggleKolSelection,
   onGoDiscover,
+  onGoPipeline,
 }: BudgetLabTabProps) {
   const { pick } = useI18n();
 
@@ -132,23 +143,25 @@ export function BudgetLabTab({
     return (
       <div className="space-y-6">
         <EmptyReportCard
-          title={pick("Run a creator discovery first", "請先於「探索創作者」執行搜尋")}
-          ctaLabel={pick("Go to Discover", "前往探索")}
+          title={pick("Find creators for your campaign first", "請先於「尋找創作者」執行搜尋")}
+          ctaLabel={pick("Go to Find Creators", "前往尋找創作者")}
           onGoDiscover={onGoDiscover}
         />
       </div>
     );
   }
 
+  const goalLabel = formatGoalLabel(report.query.goal, pick);
+
   return (
     <div className="space-y-6">
       <div className="editorial-card flex flex-wrap items-center justify-between gap-4 p-6">
         <div>
           <h2 className="font-editorial text-3xl text-[#141413]">
-            {report.query.keyword} · {pick("Campaign Budget & ROI Report", "預算配置與回本決策報告")}
+            {report.query.keyword} · {pick("Campaign Return & Budget", "推廣回報與預算")}
           </h2>
           <p className="mt-1 text-xs text-[#6E6E73]">
-            {pick("Objective", "目標")}: {report.query.goal} · {pick("Budget", "預算")}{" "}
+            {pick("Goal", "目標")}: {goalLabel} · {pick("Budget", "預算")}{" "}
             {formatHkd(report.query.budget_hkd)} · {pickedNames.length}{" "}
             {pick("creators selected", "位創作者")}
             {simulating ? ` · ${pick("Recalculating…", "重算中…")}` : ""}
@@ -156,6 +169,35 @@ export function BudgetLabTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {pickedNames.length > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={syncingShortlist}
+              onClick={() => {
+                if (unsyncedShortlistCount === 0) {
+                  onGoPipeline();
+                } else {
+                  void onSyncShortlist();
+                }
+              }}
+              className="rounded-full"
+            >
+              {syncingShortlist ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : unsyncedShortlistCount === 0 ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {unsyncedShortlistCount > 0
+                ? pick(
+                    `Sync Shortlist → Outreach Tracker (${unsyncedShortlistCount})`,
+                    `同步已選名單至邀約追蹤 (${unsyncedShortlistCount})`
+                  )
+                : pick("Open Outreach Tracker →", "前往邀約追蹤 →")}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="secondary"
@@ -163,10 +205,10 @@ export function BudgetLabTab({
             className="rounded-full"
           >
             <Upload className="h-3.5 w-3.5" />
-            {pick("Import Quotes CSV", "匯入報價 CSV")}
+            {pick("Import Partner Quotes (CSV)", "匯入核實報價 CSV")}
           </Button>
           <Button size="sm" variant="secondary" onClick={handleAutoPickOptimal} className="rounded-full">
-            {pick("Auto-Pick Optimal", "套用最佳組合")}
+            {pick("Apply Recommended Mix", "套用推薦均衡組合")}
           </Button>
           {runId && (
             <>
@@ -195,7 +237,7 @@ export function BudgetLabTab({
         </div>
       </div>
 
-      {/* Over-budget warning & Unit-Economics Diagnostic */}
+      {/* Over-budget warning & Break-Even Guidance */}
       {(isOverBudget || (activeDiagnostics && activeDiagnostics.netProfit < 0)) && (
         <div
           className={`editorial-card flex flex-wrap items-center justify-between gap-3 p-4 text-xs ${
@@ -218,15 +260,15 @@ export function BudgetLabTab({
                       `超出預算上限：已選報價總額 (${formatHkd(totalSpend)}) 超出預算 ${formatHkd(budgetCap)} 達 ${formatHkd(activeSim?.over_budget_hkd)}。`
                     )
                   : pick(
-                      `Negative Unit Economics (${formatSignedHkd(activeDiagnostics?.netProfit)}): Need ${activeBase?.break_even_orders ?? "—"} orders to break even (currently ~${(activeBase?.expected_conversions ?? 0).toFixed(1)}).`,
-                      `目前單位經濟淨利為負 (${formatSignedHkd(activeDiagnostics?.netProfit)})：需 ${activeBase?.break_even_orders ?? "—"} 宗訂單先回本（現預計 ~${(activeBase?.expected_conversions ?? 0).toFixed(1)} 單）。`
+                      `Below Break-Even on 1st Order (${formatSignedHkd(activeDiagnostics?.netProfit)}): Need ${activeBase?.break_even_orders ?? "—"} orders to break even (currently ~${(activeBase?.expected_conversions ?? 0).toFixed(1)}).`,
+                      `首單計暫未達回本線 (${formatSignedHkd(activeDiagnostics?.netProfit)})：需 ${activeBase?.break_even_orders ?? "—"} 宗訂單先回本（現預計 ~${(activeBase?.expected_conversions ?? 0).toFixed(1)} 單）。`
                     )}
               </div>
               {activeDiagnostics?.requiredLtv != null && activeDiagnostics.requiredLtv > 1 && (
                 <div>
                   {pick(
-                    `Try adjusting Repeat Orders / LTV to ${activeDiagnostics.requiredLtv.toFixed(1)}× below or pick lower-cost Micro/Nano creators.`,
-                    `建議於下方敏感度實驗室調校「複購 / LTV 倍數」至 ${activeDiagnostics.requiredLtv.toFixed(1)}×，或改選預算內 Micro/Nano 創作者。`
+                    `Try adjusting Repeat Orders below to ${activeDiagnostics.requiredLtv.toFixed(1)}× or pick a balanced mix under budget.`,
+                    `建議於下方「回報假設試算」調校「回購倍數」至 ${activeDiagnostics.requiredLtv.toFixed(1)}×，或改選均衡的預算內創作者組合。`
                   )}
                 </div>
               )}
@@ -239,13 +281,13 @@ export function BudgetLabTab({
               onClick={handlePickUnderBudgetMix}
               className="rounded-full bg-white"
             >
-              {pick("Trim to Under-Budget Mix", "自動選取預算內組合")}
+              {pick("Pick Balanced Mix Under Budget", "選取均衡預算內組合")}
             </Button>
           </div>
         </div>
       )}
 
-      {/* Split-Screen ROI & Budget Lab: Left = 5 Sliders + Track B CSV Importer + Save Plan; Right = Sticky DP KPIs + 30-Day Payback Chart */}
+      {/* Split-Screen Campaign Return & Budget: Left = 5 ROI Sliders + Partner Quote Importer + Save Plan; Right = KPIs + 30-Day Payback Chart */}
       <div className="grid gap-5 lg:grid-cols-12 items-start">
         <div className="space-y-5 lg:col-span-5">
           <div className="editorial-card p-5 space-y-4">
@@ -253,12 +295,12 @@ export function BudgetLabTab({
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
                   <Sliders className="h-4 w-4 text-blue-600" />
-                  {pick("Unit-Economics Sensitivity Lab", "單位經濟敏感度實驗室")}
+                  {pick("ROI Assumptions", "回報假設試算")}
                 </h3>
                 <p className="text-[11px] text-[#6E6E73]">
                   {pick(
-                    "Drag sliders to stress-test AOV, repeat orders (LTV), margin, CTR & CVR live.",
-                    "即時拖動滑桿測試客單價、複購 LTV、毛利率、點擊率及轉化率。"
+                    "Adjust average order value, repeat orders, margin, click rate, and purchase rate live.",
+                    "即時調校平均訂單金額、回購倍數、毛利率、點擊率及購買轉化率。"
                   )}
                 </p>
               </div>
@@ -276,7 +318,7 @@ export function BudgetLabTab({
                 {
                   key: "aov" as const,
                   id: "lab-aov",
-                  label: pick("Product Price AOV", "產品客單價 (AOV)"),
+                  label: pick("Avg Order HK$", "平均訂單金額 (HK$)"),
                   display: `HK$${Math.round(Number(aovInput) || 0)}`,
                   value: aovInput,
                   rangeMin: 50,
@@ -304,7 +346,7 @@ export function BudgetLabTab({
                 {
                   key: "ctr" as const,
                   id: "lab-ctr",
-                  label: pick("Click-Through Rate (CTR)", "點擊率 CTR (%)"),
+                  label: pick("Click Rate (%)", "點擊率 (%)"),
                   display: `${ctrPctInput}%`,
                   value: ctrPctInput,
                   rangeMin: 0.3,
@@ -318,7 +360,7 @@ export function BudgetLabTab({
                 {
                   key: "cvr" as const,
                   id: "lab-cvr",
-                  label: pick("Conversion Rate (CVR)", "購買轉化率 CVR (%)"),
+                  label: pick("Purchase Rate (%)", "購買轉化率 (%)"),
                   display: `${cvrPctInput}%`,
                   value: cvrPctInput,
                   rangeMin: 0.5,
@@ -369,11 +411,11 @@ export function BudgetLabTab({
                 </div>
               ))}
 
-              {/* Repeat Orders / LTV Multiplier */}
+              {/* Repeat Orders */}
               <div className="space-y-1.5 rounded-2xl bg-[#FAF9F5] p-3">
                 <div className="flex items-center justify-between text-xs">
                   <label htmlFor="lab-ltv" className="font-medium text-[#52525B]">
-                    {pick("Repeat Orders / LTV", "複購次數 / LTV 倍數")}
+                    {pick("Repeat Orders", "回購倍數")}
                   </label>
                   <span className="font-mono font-semibold text-blue-700">
                     {Number(ltvMultiplierInput || 1).toFixed(1)}×
@@ -407,7 +449,7 @@ export function BudgetLabTab({
                     : pick("> 30 days", "超過 30 日")}
                 </div>
                 <div className="text-[11px] text-[#6E6E73]">
-                  {pick("Effective AOV:", "折算 LTV 客單:")}{" "}
+                  {pick("Customer Value:", "計及回購客單:")}{" "}
                   <strong className="font-mono text-[#141413]">
                     HK${Math.round((Number(aovInput) || 0) * (Number(ltvMultiplierInput) || 1))}
                   </strong>
@@ -424,7 +466,7 @@ export function BudgetLabTab({
                 </label>
                 <p className="mt-0.5 text-[11px] text-[#6E6E73]">
                   {pick(
-                    "Snapshot your creator mix & sensitivity assumptions to track actual ROI later.",
+                    "Snapshot your creator mix & assumptions to compare against actual results later.",
                     "保存現有創作者組合及參數假設，日後可於「已存企劃」錄入真實銷售成效。"
                   )}
                 </p>
@@ -446,7 +488,7 @@ export function BudgetLabTab({
             </Button>
           </div>
 
-          {/* Track B Bulk Quote CSV Import Panel */}
+          {/* Verified Partner Quotes Bulk CSV Import Panel */}
           {showCsvImporter && (
             <div className="editorial-card p-5 space-y-4 border-blue-200 bg-white">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -454,14 +496,14 @@ export function BudgetLabTab({
                   <h3 className="flex items-center gap-2 text-sm font-semibold text-[#141413]">
                     <FileSpreadsheet className="h-4 w-4 text-blue-600" />
                     {pick(
-                      "Track B Verified Rate Card Bulk CSV Import",
-                      "Track B 代理商正式報價單批次匯入 (CSV)"
+                      "Verified Partner Quotes (CSV Import)",
+                      "已核實合作報價單批次匯入 (CSV)"
                     )}
                   </h3>
                   <p className="mt-0.5 text-[11px] text-[#6E6E73]">
                     {pick(
-                      "Strictly validates firm quotes (quote_type=firm, verified_linkage=true, positive quote/views/HK share) before feeding Track B budget optimization.",
-                      "嚴格驗證正式報價（需為 firm 報價、已核實帳戶綁定、正數報價及香港受眾佔比）後方可納入 Track B 預算最佳化。"
+                      "Validates firm partner quotes (quote_type=firm, verified_linkage=true, positive fee/views/HK share) before locking into paid budget allocation.",
+                      "嚴格驗證正式合作報價（需為 firm 報價、已核實帳戶綁定、正數報價及香港受眾佔比）後方可鎖定納入正式預算配置。"
                     )}
                   </p>
                 </div>
@@ -512,8 +554,8 @@ export function BudgetLabTab({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-[#6E6E73]">
                     {pick(
-                      `${trackBEvidence.filter((ev) => !ev.withdrawn_at).length} active Track B firm quote(s) in your company workspace`,
-                      `貴公司目前有 ${trackBEvidence.filter((ev) => !ev.withdrawn_at).length} 筆有效 Track B 正式報價`
+                      `${trackBEvidence.filter((ev) => !ev.withdrawn_at).length} active verified partner quote(s) in your workspace`,
+                      `貴公司目前有 ${trackBEvidence.filter((ev) => !ev.withdrawn_at).length} 筆有效已核實合作報價`
                     )}
                   </span>
                   <Button
@@ -528,7 +570,7 @@ export function BudgetLabTab({
                     )}
                     {importingCsv
                       ? pick("Validating & Importing…", "驗證並匯入中…")
-                      : pick("Import Firm Quotes", "驗證並匯入報價")}
+                      : pick("Lock Firm Quotes", "鎖定並匯入正式報價")}
                   </Button>
                 </div>
               </form>
@@ -571,7 +613,7 @@ export function BudgetLabTab({
                     className="flex w-full items-center justify-between text-xs font-semibold text-[#141413] cursor-pointer"
                   >
                     <span>
-                      {pick("Active Company Rate Card (Track B)", "公司現有核實報價庫 (Track B)")} (
+                      {pick("Active Verified Partner Quotes", "公司現有核實合作報價庫")} (
                       {trackBEvidence.filter((ev) => !ev.withdrawn_at).length})
                     </span>
                     <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#6E6E73]">
@@ -626,18 +668,18 @@ export function BudgetLabTab({
           )}
         </div>
 
-        {/* Right Sticky Pane: DP Optimizer KPIs + 30-Day Payback Area Chart + Scenario Sensitivity */}
+        {/* Right Sticky Pane: KPIs + 30-Day Payback Area Chart + Scenario Sensitivity */}
         <div className="space-y-5 lg:col-span-7 lg:sticky lg:top-6">
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             {[
               {
-                label: pick("Allocated Spend", "預計總投放"),
+                label: pick("Total Fees", "預計總投放"),
                 val: formatHkd(totalSpend),
-                cls: "text-[#141413]",
-                sub: `${utilPct.toFixed(0)}% ${pick("of cap", "預算佔比")}`,
+                cls: isOverBudget ? "text-rose-600" : "text-[#141413]",
+                sub: `${utilPct}% ${pick("of budget", "預算佔比")}`,
               },
               {
-                label: pick("Projected ROAS", "預計 ROAS"),
+                label: pick("Est. Return", "預計回報倍數"),
                 val: activeBase?.roas != null ? `${activeBase.roas}×` : "—",
                 cls: "text-blue-700",
                 sub: formatHkd(activeBase?.attributed_revenue_hkd),
@@ -692,7 +734,7 @@ export function BudgetLabTab({
 
           <div className="editorial-card p-5 space-y-3">
             <h3 className="text-sm font-semibold text-[#141413]">
-              {pick("Scenario Sensitivity", "三種情景投資回報預估")}
+              {pick("Scenario Range", "三種情景回報預估")}
             </h3>
             <div className="grid gap-2.5 sm:grid-cols-3">
               {(["conservative", "base", "optimistic"] as const).map((tier) => {
@@ -720,7 +762,7 @@ export function BudgetLabTab({
                       {formatSignedHkd(sc.net_profit_hkd)}
                     </div>
                     <div className="text-[10px] text-[#6E6E73]">
-                      {sc.expected_conversions.toFixed(1)} {pick("orders", "單")} · {sc.roas ?? "—"}×
+                      {sc.expected_conversions.toFixed(1)} {pick("orders", "單")} · {sc.roas ?? "—"}× {pick("return", "回報")}
                     </div>
                   </div>
                 );
@@ -730,7 +772,7 @@ export function BudgetLabTab({
         </div>
       </div>
 
-      {/* Risk Diversification Summary (Deterministic Track B Read-Only Check) */}
+      {/* Budget Concentration Check */}
       {(() => {
         const activeRows = activeSim?.kol_breakdown ?? report.kol_breakdown ?? [];
         const div = computeDiversificationSummary(activeRows);
@@ -738,7 +780,7 @@ export function BudgetLabTab({
           return (
             <div className="editorial-card flex items-center justify-between gap-3 p-4 text-xs text-[#6E6E73]">
               <span className="font-semibold text-[#141413]">
-                {pick("Risk Diversification Summary", "預算分散風險摘要")}
+                {pick("Budget Balance Summary", "預算分散風險摘要")}
               </span>
               <span className="font-mono">—</span>
             </div>
@@ -766,7 +808,7 @@ export function BudgetLabTab({
                         `預算集中風險：${div.topCreatorName} 佔總投放 ${div.topSharePct.toFixed(1)}%（高於 40% 分散上限）。`
                       )
                     : pick(
-                        `Balanced Diversification: Top creator (${div.topCreatorName}) is ${div.topSharePct.toFixed(1)}% of spend across ${div.creatorCount} creators.`,
+                        `Balanced Mix: Top creator (${div.topCreatorName}) is ${div.topSharePct.toFixed(1)}% of spend across ${div.creatorCount} creators.`,
                         `風險分散良好：最大單一創作者（${div.topCreatorName}）僅佔 ${div.topSharePct.toFixed(1)}%，分散於 ${div.creatorCount} 位創作者。`
                       )}
                 </div>
@@ -790,23 +832,37 @@ export function BudgetLabTab({
         );
       })()}
 
-      {/* Per-KOL Contribution Table */}
+      {/* Per-Creator Contribution Table */}
       <div className="editorial-card overflow-hidden">
-        <div className="border-b border-[#E7E5E0] px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E5E0] px-5 py-4">
           <h3 className="text-sm font-semibold text-[#141413]">
-            {pick("Creator Spend, Reach & Profit Breakdown", "已選創作者費用與回報明細")}
+            {pick("Creator Spend, Views & Profit Breakdown", "已選創作者費用與回報明細")}
           </h3>
+          {pickedNames.length > 0 && unsyncedShortlistCount > 0 && (
+            <button
+              type="button"
+              disabled={syncingShortlist}
+              onClick={() => void onSyncShortlist()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-3 py-1 text-xs font-medium text-[#141413] hover:bg-black/[0.04] cursor-pointer"
+            >
+              <RefreshCw className="h-3 w-3" />
+              {pick(
+                `Sync ${unsyncedShortlistCount} to Outreach Tracker`,
+                `同步 ${unsyncedShortlistCount} 位至邀約追蹤`
+              )}
+            </button>
+          )}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#FAF9F5] text-[#6E6E73]">
               <tr>
                 <th className="px-4 py-3 font-medium">{pick("Creator", "創作者")}</th>
-                <th className="px-4 py-3 font-medium">{pick("Media", "活躍媒體")}</th>
-                <th className="px-4 py-3 text-right font-medium">{pick("Quote", "報價")}</th>
-                <th className="px-4 py-3 text-right font-medium">{pick("Views / CPM", "觀看 / CPM")}</th>
-                <th className="px-4 py-3 text-right font-medium">{pick("Orders", "預計訂單")}</th>
-                <th className="px-4 py-3 text-right font-medium">{pick("Revenue", "營業額")}</th>
+                <th className="px-4 py-3 font-medium">{pick("Platforms", "活躍媒體")}</th>
+                <th className="px-4 py-3 text-right font-medium">{pick("Est. / Firm Fee", "報價")}</th>
+                <th className="px-4 py-3 text-right font-medium">{pick("Views / Cost per 1K", "觀看 / 每千次成本")}</th>
+                <th className="px-4 py-3 text-right font-medium">{pick("Est. Orders", "預計訂單")}</th>
+                <th className="px-4 py-3 text-right font-medium">{pick("Est. Revenue", "營業額")}</th>
                 <th className="px-4 py-3 text-right font-medium">{pick("Net Profit", "淨利潤")}</th>
                 <th className="px-4 py-3 text-right font-medium" />
               </tr>

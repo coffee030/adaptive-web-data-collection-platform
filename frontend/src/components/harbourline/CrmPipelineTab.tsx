@@ -1,4 +1,4 @@
-import { ArrowRight, Copy, Link2, Plus, Tag, Trash2 } from "lucide-react";
+import { ArrowRight, Check, Copy, Link2, Loader2, Plus, RefreshCw, Tag, Trash2 } from "lucide-react";
 import {
   buildOutreachDraft,
   copyTextToClipboard,
@@ -28,13 +28,17 @@ export interface CrmPipelineTabProps {
   budgetHkd: string;
   report: DecisionReportV6 | null;
   cardOutreachLang: OutreachLanguage;
+  pickedCount: number;
+  unsyncedShortlistCount: number;
+  syncingShortlist: boolean;
+  onSyncShortlist: () => Promise<void>;
   handleDeletePipelineItem: (itemId: string) => void;
   handleSavePipelineEdit: (itemId: string) => Promise<void>;
   handleAdvancePipelineStage: (item: CreatorPipelineItem, nextStage: PipelineStage) => Promise<void>;
   onGoDiscover: () => void;
 }
 
-/** VIEW 2: 5-Column Interactive Kanban CRM Pipeline with UTM/Promo copy and 5s Coyote Undo delete. */
+/** VIEW 2: 5-Column Interactive Kanban Outreach Tracker with UTM/Promo copy, shortlist sync, and 5s Undo. */
 export function CrmPipelineTab({
   pipelineItems,
   pipelineSavingId,
@@ -51,6 +55,10 @@ export function CrmPipelineTab({
   budgetHkd,
   report,
   cardOutreachLang,
+  pickedCount,
+  unsyncedShortlistCount,
+  syncingShortlist,
+  onSyncShortlist,
   handleDeletePipelineItem,
   handleSavePipelineEdit,
   handleAdvancePipelineStage,
@@ -64,18 +72,18 @@ export function CrmPipelineTab({
       <div className="editorial-card flex flex-wrap items-center justify-between gap-4 p-6">
         <div>
           <h2 className="font-editorial text-3xl text-[#141413]">
-            {pick("Creator CRM Pipeline", "創作者合作跟進管線")}
+            {pick("Outreach Tracker", "創作者邀約追蹤")}
           </h2>
           <p className="mt-1 text-xs text-[#6E6E73]">
             {pick(
-              "Track outreach stages, negotiated fees, auto-generated UTM links & promo codes — strictly scoped to your company workspace.",
-              "一站式追蹤邀約進度、落實報價、自動生成 UTM 追蹤連結及專屬優惠碼，嚴格隔離貴公司數據。"
+              "Track outreach stages, agreed fees, auto-generated tracking links & promo codes — private to your company workspace.",
+              "一站式追蹤邀約進度、落實報價、自動生成專屬追蹤連結及優惠碼，嚴格隔離貴公司數據。"
             )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-xs">
           {[
-            { label: pick("In Pipeline", "跟進中"), val: pipelineItems.length, cls: "text-[#141413]" },
+            { label: pick("Tracking", "跟進中"), val: pipelineItems.length, cls: "text-[#141413]" },
             {
               label: pick("Booked / Live", "已落實 / 上線"),
               val: pipelineItems.filter((p) => p.stage === "booked" || p.stage === "live").length,
@@ -92,13 +100,36 @@ export function CrmPipelineTab({
               <div className={`font-mono text-base font-semibold ${stat.cls}`}>{stat.val}</div>
             </div>
           ))}
+          {pickedCount > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={syncingShortlist || unsyncedShortlistCount === 0}
+              onClick={() => void onSyncShortlist()}
+              className="rounded-full"
+            >
+              {syncingShortlist ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : unsyncedShortlistCount === 0 ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {unsyncedShortlistCount > 0
+                ? pick(
+                    `Sync Shortlist → Outreach (${unsyncedShortlistCount})`,
+                    `同步已選名單至此 (${unsyncedShortlistCount})`
+                  )
+                : pick("Shortlist Synced", "已選名單已全部同步")}
+            </Button>
+          )}
           <Button
             size="sm"
             onClick={onGoDiscover}
             className="rounded-full bg-[#141413] text-white"
           >
             <Plus className="h-3.5 w-3.5" />
-            {pick("Add Creators", "探索並加入")}
+            {pick("Find Creators", "尋找創作者")}
           </Button>
         </div>
       </div>
@@ -106,21 +137,37 @@ export function CrmPipelineTab({
       {pipelineItems.length === 0 ? (
         <div className="editorial-card p-10 text-center space-y-3">
           <p className="font-editorial text-2xl text-[#141413]">
-            {pick("Your CRM pipeline is empty", "合作管線暫未加入創作者")}
+            {pick("Your outreach tracker is empty", "暫未有追蹤中的創作者")}
           </p>
           <p className="text-xs text-[#6E6E73]">
             {pick(
-              "Click '+ Pipeline' on any creator card in Discover to auto-generate their UTM link, promo code, and start tracking.",
-              "於「探索創作者」卡片點擊「+ 跟進」，即可自動產生專屬 UTM 連結與優惠碼並開始追蹤。"
+              "Pick creators in Find Creators and click 'Save to Outreach' (or sync your shortlist above) to generate their tracking link & promo code.",
+              "於「尋找創作者」挑選創作者並按「加入邀約追蹤」（或點擊上方一鍵同步已選名單），即可自動產生專屬追蹤連結與優惠碼。"
             )}
           </p>
-          <Button
-            size="sm"
-            onClick={onGoDiscover}
-            className="rounded-full bg-[#141413] text-white"
-          >
-            {pick("Go to Discover", "前往探索創作者")}
-          </Button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {unsyncedShortlistCount > 0 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={syncingShortlist}
+                onClick={() => void onSyncShortlist()}
+                className="rounded-full"
+              >
+                {pick(
+                  `Sync ${unsyncedShortlistCount} Shortlisted Creator(s)`,
+                  `同步 ${unsyncedShortlistCount} 位已選創作者`
+                )}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              onClick={onGoDiscover}
+              className="rounded-full bg-[#141413] text-white"
+            >
+              {pick("Go to Find Creators", "前往尋找創作者")}
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
@@ -177,7 +224,7 @@ export function CrmPipelineTab({
                           <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#FAF9F5] p-2 font-mono text-[11px]">
                             <div>
                               <div className="font-sans text-[9px] text-[#6E6E73]">
-                                {pick("Quoted", "初步報價")}
+                                {pick("Est. Quote", "初步報價")}
                               </div>
                               <div className="font-semibold text-[#141413]">
                                 {formatHkd(item.quoted_hkd)}
@@ -193,7 +240,7 @@ export function CrmPipelineTab({
                             </div>
                           </div>
 
-                          {/* Auto-generated UTM & Promo Code quick copy */}
+                          {/* Auto-generated Tracking Link & Promo Code quick copy */}
                           <div className="flex flex-wrap items-center gap-1">
                             <button
                               type="button"
@@ -212,14 +259,14 @@ export function CrmPipelineTab({
                               type="button"
                               onClick={() => {
                                 void copyTextToClipboard(item.tracking_url).then((ok) => {
-                                  if (ok) toast.success(pick("Copied UTM Tracking Link", "已複製 UTM 追蹤連結"));
+                                  if (ok) toast.success(pick("Copied Tracking Link", "已複製追蹤連結"));
                                 });
                               }}
                               className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
                               title={item.tracking_url}
                             >
                               <Link2 className="h-2.5 w-2.5" />
-                              UTM
+                              {pick("Link", "連結")}
                             </button>
                             <button
                               type="button"
@@ -242,7 +289,7 @@ export function CrmPipelineTab({
                                 );
                                 const bodyWithPromo = `${draft.body}\n\nPromo Code: ${item.promo_code}\nTracking Link: ${item.tracking_url}`;
                                 void copyTextToClipboard(bodyWithPromo).then((ok) => {
-                                  if (ok) toast.success(pick("Copied Outreach DM + UTM", "已複製邀約 DM 及 UTM"));
+                                  if (ok) toast.success(pick("Copied Outreach DM + Tracking Link", "已複製邀約 DM 及追蹤連結"));
                                 });
                               }}
                               className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"

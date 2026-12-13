@@ -38,7 +38,7 @@ export interface SavedPlansTabProps {
   onGoDiscover: () => void;
 }
 
-/** VIEW 4: Saved campaign plans, predicted-vs-actual ROAS chart, side-by-side comparison, and actuals entry. */
+/** VIEW 4: Saved campaign plans, predicted-vs-actual return chart, side-by-side comparison, and actuals entry. */
 export function SavedPlansTab({
   savedPlans,
   roiComparisonData,
@@ -67,7 +67,7 @@ export function SavedPlansTab({
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <h2 className="font-editorial text-3xl text-[#141413]">
-          {pick("Saved Plans & Post-Campaign ROI", "已儲存企劃與實際成效追蹤")}
+          {pick("Saved Plans & Actual Results", "已儲存企劃與實際成效追蹤")}
         </h2>
         <Button
           size="sm"
@@ -76,14 +76,14 @@ export function SavedPlansTab({
           className="rounded-full"
         >
           <Plus className="h-3.5 w-3.5" />
-          {pick("New Discovery", "建立新企劃")}
+          {pick("New Campaign Search", "建立新企劃")}
         </Button>
       </div>
 
       {roiComparisonData.length > 0 && (
         <div className="editorial-card p-5">
           <h3 className="mb-3 text-sm font-semibold text-[#141413]">
-            {pick("Predicted vs Actual ROAS", "預測 vs 實際 ROAS 對比")}
+            {pick("Estimated vs Actual Return", "預計 vs 實際回報倍數對比")}
           </h3>
           <div className="h-52 w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -92,8 +92,8 @@ export function SavedPlansTab({
                 <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#6E6E73" }} />
                 <YAxis tick={{ fontSize: 11, fill: "#6E6E73" }} />
                 <Tooltip />
-                <Bar dataKey="predicted" fill="#94A3B8" name={pick("Predicted ROAS", "預測 ROAS")} radius={[6, 6, 0, 0]} />
-                <Bar dataKey="actual" fill="#141413" name={pick("Actual ROAS", "實際 ROAS")} radius={[6, 6, 0, 0]} />
+                <Bar dataKey="predicted" fill="#94A3B8" name={pick("Est. Return (×)", "預計回報 (×)")} radius={[6, 6, 0, 0]} />
+                <Bar dataKey="actual" fill="#141413" name={pick("Actual Return (×)", "實際回報 (×)")} radius={[6, 6, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -138,7 +138,7 @@ export function SavedPlansTab({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-sm text-[#141413]">{p.name}</span>
                   <span className="rounded-full bg-white border border-[#E7E5E0] px-2 py-0.5 font-mono text-[10px]">
-                    {p.selected_kols.length} {pick("KOLs", "位")}
+                    {p.selected_kols.length} {pick("creators", "位")}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 text-[#52525B]">
@@ -153,13 +153,13 @@ export function SavedPlansTab({
                     </strong>
                   </div>
                   <div>
-                    {pick("Predicted ROAS", "預測 ROAS")}:{" "}
+                    {pick("Est. Return", "預計回報")}:{" "}
                     <strong className="font-mono text-blue-700">
                       {p.predicted_summary.expected_roas ?? "—"}×
                     </strong>
                   </div>
                   <div>
-                    {pick("Pred. Orders", "預計訂單")}:{" "}
+                    {pick("Est. Orders", "預計訂單")}:{" "}
                     <strong className="font-mono text-[#141413]">
                       {p.predicted_summary.expected_conversions != null
                         ? p.predicted_summary.expected_conversions.toFixed(1)
@@ -173,7 +173,7 @@ export function SavedPlansTab({
                     </strong>
                   </div>
                   <div>
-                    {pick("Actual ROAS", "實際 ROAS")}:{" "}
+                    {pick("Actual Return", "實際回報")}:{" "}
                     <strong className="font-mono text-emerald-700">
                       {p.actual_roas != null ? `${p.actual_roas}×` : "—"}
                     </strong>
@@ -201,7 +201,7 @@ export function SavedPlansTab({
                     <div className="font-semibold text-base text-[#141413]">{plan.name}</div>
                     <div className="text-xs text-[#6E6E73]">
                       {plan.keyword} · {plan.platforms.join(", ")} · {plan.selected_kols.length}{" "}
-                      {pick("creators", "位 KOL")}
+                      {pick("creators", "位創作者")}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -260,7 +260,7 @@ export function SavedPlansTab({
                       predRoas != null && actRoas != null
                         ? `${actRoas - predRoas >= 0 ? "+" : ""}${(actRoas - predRoas).toFixed(2)}×`
                         : "—";
-                    const actCpa =
+                    const actCostPerOrder =
                       plan.actual_spend_hkd != null &&
                       plan.actual_conversions != null &&
                       plan.actual_conversions > 0
@@ -273,7 +273,7 @@ export function SavedPlansTab({
                         cls: "text-[#141413]",
                       },
                       {
-                        label: pick("Predicted ROAS", "預測 ROAS"),
+                        label: pick("Est. Return", "預計回報"),
                         val: `${predRoas ?? "—"}×`,
                         cls: "text-blue-700",
                       },
@@ -283,13 +283,13 @@ export function SavedPlansTab({
                         cls: "text-[#141413]",
                       },
                       {
-                        label: pick("Actual Revenue / ROAS", "實際營業額 / ROAS"),
+                        label: pick("Actual Sales / Return", "實際營業額 / 回報"),
                         val: `${formatHkd(plan.actual_revenue_hkd)}${actRoas != null ? ` (${actRoas}×)` : ""}`,
                         cls: "text-emerald-700",
                       },
                       {
-                        label: pick("Variance (ROAS / Orders / CPA)", "預測 vs 實際差異"),
-                        val: `${roasDelta} · CPA ${actCpa}`,
+                        label: pick("Return Diff / Cost per Order", "回報差異 / 每單成本"),
+                        val: `${roasDelta} · ${actCostPerOrder}`,
                         cls: "text-[#141413]",
                       },
                     ].map((m) => (

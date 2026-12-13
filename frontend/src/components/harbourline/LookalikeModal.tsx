@@ -52,7 +52,7 @@ export function LookalikeModal({
             </h3>
             <p className="text-xs text-[#6E6E73]">
               {pick(
-                "Ranked by tier proximity, view-band similarity, platform overlap & topic match.",
+                "Ranked by creator size, view range, platform overlap & topic match.",
                 "根據體量級數、觀看區間、跨平台重疊度及主題相關性精準排序。"
               )}
             </p>
@@ -69,7 +69,7 @@ export function LookalikeModal({
         {loading ? (
           <div className="space-y-2.5 py-2">
             <div className="text-[11px] font-medium text-[#6E6E73]">
-              {pick("Ranking lookalike peers by view band & topic similarity…", "正按觀看區間與主題相似度配對相似創作者…")}
+              {pick("Finding similar creators by view range & topic match…", "正按觀看區間與主題相似度配對相似創作者…")}
             </div>
             {[1, 2, 3].map((idx) => (
               <div
@@ -90,7 +90,7 @@ export function LookalikeModal({
         ) : results.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-[#E7E5E0] p-8 text-center text-xs text-[#6E6E73]">
             {pick(
-              "No other creators in the current pool yet — run another discovery to expand the pool.",
+              "No other creators in the current pool yet — run another search to expand the pool.",
               "目前搜尋池暫無其他相似創作者，可執行更多關鍵字搜尋以擴充名單。"
             )}
           </div>
@@ -111,7 +111,7 @@ export function LookalikeModal({
                       </span>
                       {peer.aqs_score != null && (
                         <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700">
-                          AQS {peer.aqs_score}
+                          {pick("Channel Score", "頻道評分")} {peer.aqs_score}
                         </span>
                       )}
                       <span className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] uppercase text-[#52525B]">
@@ -140,7 +140,7 @@ export function LookalikeModal({
                     onClick={() => void onAddToPipeline(peer)}
                     className="rounded-full"
                   >
-                    {inCrm ? pick("In CRM", "已入管線") : pick("+ Pipeline", "+ 加入管線")}
+                    {inCrm ? pick("Tracking", "追蹤中") : pick("+ Save to Outreach", "+ 加入邀約追蹤")}
                   </Button>
                 </div>
               );
@@ -167,7 +167,7 @@ export function CoyoteUndoToast({
   const { pick } = useI18n();
 
   return (
-    <div className="pointer-events-none fixed bottom-5 left-1/2 z-[110] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4">
+    <div className="pointer-events-none fixed bottom-20 left-1/2 z-[110] flex w-full max-w-md -translate-x-1/2 flex-col gap-2 px-4">
       <AnimatePresence>
         {entries.map((entry) => (
           <motion.div
