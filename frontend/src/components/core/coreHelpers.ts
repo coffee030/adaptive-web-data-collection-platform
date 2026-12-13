@@ -4,9 +4,10 @@ import type {
   MarkdownScrapeResponse,
   SiteMapResponse,
 } from "../../lib/coreV6Api";
+import type { BatchMarkdownResponse, NoCssExtractResponse } from "../../lib/coreV8Api";
 
 export type CoreTab = "playground" | "monitors" | "jobs";
-export type PlaygroundMode = "css" | "markdown" | "map" | "js" | "live";
+export type PlaygroundMode = "css" | "extract" | "markdown" | "map" | "js" | "live";
 export type PlaygroundOutputTab = "table" | "markdown" | "json" | "proof";
 export type OutputTab = PlaygroundOutputTab;
 export type InspectorTab = "records" | "diff" | "quarantined" | "events" | "evidences" | "ai";
@@ -27,6 +28,8 @@ export interface ActiveProof {
 }
 
 export type ActiveJsonPayload =
+  | NoCssExtractResponse
+  | BatchMarkdownResponse
   | MarkdownScrapeResponse
   | SiteMapResponse
   | CorePreviewV6Response

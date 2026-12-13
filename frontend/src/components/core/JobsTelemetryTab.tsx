@@ -1,4 +1,4 @@
-import type { Dispatch, SetStateAction } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { motion } from "framer-motion";
 import {
   Bar,
@@ -34,6 +34,7 @@ import {
   Square,
   Table2,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   AIInsightItem,
@@ -46,6 +47,7 @@ import type {
   WorkerControlStatus,
 } from "../../lib/api";
 import type { JobDiffResponse } from "../../lib/coreV6Api";
+import type { JobDriftResponse, JobReplayPayload, JobReplayResponse } from "../../lib/coreV8Api";
 import { useI18n } from "../../lib/i18n";
 import { classifyAccessWall, ShimmerBlock } from "../CreatorProfileView";
 import { Input } from "../ui";
@@ -109,6 +111,12 @@ export interface JobsTelemetryTabProps {
 
   evidenceModal: EvidenceDetailItem | null;
   setEvidenceModal: (ev: EvidenceDetailItem | null) => void;
+
+  jobDrift: JobDriftResponse | null;
+  driftLoading: boolean;
+  replayingJob: boolean;
+  replayResult: JobReplayResponse | null;
+  handleReplayJobOffline: (jobId: string, payload: JobReplayPayload) => Promise<void>;
 }
 
 export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
@@ -157,7 +165,53 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
     statusPieData,
     evidenceModal,
     setEvidenceModal,
+    jobDrift,
+    driftLoading,
+    replayingJob,
+    replayResult,
+    handleReplayJobOffline,
   } = props;
+
+  const [replayItemSelector, setReplayItemSelector] = useState("");
+  const [replayTitleSelector, setReplayTitleSelector] = useState("");
+  const [replayLinkSelector, setReplayLinkSelector] = useState("");
+  const [replayExtraSelectors, setReplayExtraSelectors] = useState("");
+
+  useEffect(() => {
+    const suggested = jobDrift?.suggested_recipe;
+    const currentCfg = (jobDrift?.current_configuration || inspected?.profile_configuration || {}) as {
+      item_selector?: string;
+      fields?: Record<string, string>;
+    };
+    const fields = suggested?.fields || currentCfg.fields || {};
+    setReplayItemSelector(suggested?.item_selector || currentCfg.item_selector || "");
+    setReplayTitleSelector(fields.title || "");
+    setReplayLinkSelector(fields.url || "");
+    const extras = Object.entries(fields)
+      .filter(([k]) => k !== "title" && k !== "url")
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
+    setReplayExtraSelectors(extras);
+  }, [jobDrift, inspected?.job.id, inspected?.profile_configuration]);
+
+  const submitOfflineReplay = () => {
+    if (!inspected || !replayItemSelector.trim()) return;
+    const extraMap: Record<string, string> = {};
+    for (const pair of replayExtraSelectors.split(",")) {
+      const idx = pair.indexOf("=");
+      if (idx > 0) {
+        const k = pair.slice(0, idx).trim();
+        const v = pair.slice(idx + 1).trim();
+        if (k && v) extraMap[k] = v;
+      }
+    }
+    void handleReplayJobOffline(inspected.job.id, {
+      item_selector: replayItemSelector.trim(),
+      title_selector: replayTitleSelector.trim(),
+      link_selector: replayLinkSelector.trim(),
+      extra_selectors: Object.keys(extraMap).length > 0 ? extraMap : undefined,
+    });
+  };
 
   return (
     <div className="space-y-5">
@@ -432,6 +486,136 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                   </a>
                 </div>
               </div>
+
+              {/* Structural Drift / Quarantine Alert + 0-Network Offline Replay */}
+              {!driftLoading &&
+                jobDrift &&
+                (jobDrift.drift_detected || jobDrift.quarantined_count > 0) && (
+                  <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50/75 p-4 text-xs">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        <div>
+                          <div className="font-semibold text-amber-950">
+                            {jobDrift.drift_detected
+                              ? pick(
+                                  "Structural Drift / Quarantine Alert",
+                                  "結構漂移 / 資料隔離警報"
+                                )
+                              : pick(
+                                  "Quarantined Records Ready for Offline Repair",
+                                  "發現隔離異常資料（可離線修復）"
+                                )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-amber-900">
+                            {jobDrift.reason ||
+                              pick(
+                                `${jobDrift.accepted_count} accepted · ${jobDrift.quarantined_count} quarantined across ${jobDrift.evidence_count} snapshot(s).`,
+                                `${jobDrift.accepted_count} 筆通過 · ${jobDrift.quarantined_count} 筆隔離（共 ${jobDrift.evidence_count} 份快照）。`
+                              )}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 font-mono text-[10px] font-medium text-amber-900">
+                        {jobDrift.has_saved_html
+                          ? pick("Saved HTML Ready", "已存檔 HTML 可重放")
+                          : pick("No Snapshot On Disk", "磁碟無快照")}
+                      </span>
+                    </div>
+
+                    {jobDrift.has_saved_html && (
+                      <>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                              {pick("Repaired Item Selector", "修復後項目選擇器")}
+                            </label>
+                            <Input
+                              value={replayItemSelector}
+                              onChange={(e) => setReplayItemSelector(e.target.value)}
+                              placeholder="article.product_pod"
+                              className="h-8 bg-white font-mono text-[11px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                              {pick("Repaired Title Selector", "修復後標題選擇器")}
+                            </label>
+                            <Input
+                              value={replayTitleSelector}
+                              onChange={(e) => setReplayTitleSelector(e.target.value)}
+                              placeholder="h3 > a::attr(title)"
+                              className="h-8 bg-white font-mono text-[11px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                              {pick("Repaired Link Selector", "修復後連結選擇器")}
+                            </label>
+                            <Input
+                              value={replayLinkSelector}
+                              onChange={(e) => setReplayLinkSelector(e.target.value)}
+                              placeholder="h3 > a::attr(href)"
+                              className="h-8 bg-white font-mono text-[11px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10px] font-medium text-amber-950">
+                              {pick("Extra Selectors (k=sel)", "額外欄位 (鍵=選擇器)")}
+                            </label>
+                            <Input
+                              value={replayExtraSelectors}
+                              onChange={(e) => setReplayExtraSelectors(e.target.value)}
+                              placeholder="price=p.price_color"
+                              className="h-8 bg-white font-mono text-[11px]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={submitOfflineReplay}
+                            disabled={replayingJob || !replayItemSelector.trim()}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#111113] px-4 py-1.5 text-[11px] font-medium text-white shadow-xs transition hover:bg-black/85 disabled:opacity-50"
+                          >
+                            {replayingJob ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Zap className="h-3.5 w-3.5 text-amber-300" />
+                            )}
+                            <span>
+                              {pick(
+                                "⚡ Replay Saved HTML Offline (0 Network Calls)",
+                                "⚡ 離線重放已存證 HTML（0 次網路請求）"
+                              )}
+                            </span>
+                          </button>
+                          {jobDrift.suggested_recipe && (
+                            <span className="font-mono text-[10px] text-emerald-800">
+                              {pick("Auto-suggested:", "自動建議：")} {jobDrift.suggested_recipe.item_selector} (
+                              {jobDrift.suggested_recipe.valid_count}/{jobDrift.suggested_recipe.sample_count})
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+              {replayResult && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
+                  <span className="font-medium">
+                    {pick(
+                      `Offline replay finished: +${replayResult.newly_accepted_count} rescued, ${replayResult.remaining_quarantined_count} remaining quarantined.`,
+                      `離線重放完成：救回 +${replayResult.newly_accepted_count} 筆，剩餘隔離 ${replayResult.remaining_quarantined_count} 筆。`
+                    )}
+                  </span>
+                  <span className="rounded-full bg-emerald-700 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                    network_requests_made: {replayResult.network_requests_made}
+                  </span>
+                </div>
+              )}
 
               {/* Inspector Sub-Tabs */}
               <div className="flex flex-wrap gap-1.5">

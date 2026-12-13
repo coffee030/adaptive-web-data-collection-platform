@@ -7,9 +7,11 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  Download,
   Eye,
   FileText,
   Globe,
+  Layers,
   Loader2,
   Lock,
   Map as MapIcon,
@@ -30,6 +32,7 @@ import type {
   MarkdownScrapeResponse,
   SiteMapResponse,
 } from "../../lib/coreV6Api";
+import type { BatchMarkdownResponse, NoCssExtractResponse } from "../../lib/coreV8Api";
 import { useI18n } from "../../lib/i18n";
 import { ShimmerBlock } from "../CreatorProfileView";
 import { useToast } from "../ToastProvider";
@@ -97,6 +100,20 @@ export interface PlaygroundTabProps {
   siteMapFilter: string;
   setSiteMapFilter: (val: string) => void;
   filteredSiteMapUrls: SiteMapResponse["urls"];
+  selectedMapUrls: string[];
+  toggleMapUrlSelection: (url: string) => void;
+  handleSelectAllFilteredMapUrls: (checked: boolean, visibleUrls: string[]) => void;
+  runningBatchMd: boolean;
+  batchMdResult: BatchMarkdownResponse | null;
+  handleBatchMarkdown: () => Promise<void>;
+
+  extractFieldsInput: string;
+  setExtractFieldsInput: (val: string) => void;
+  extractRenderMode: "http" | "js";
+  setExtractRenderMode: (val: "http" | "js") => void;
+  runningExtract: boolean;
+  extractResult: NoCssExtractResponse | null;
+  handleExtractNoCss: (e: FormEvent) => Promise<void>;
 
   autoDetecting: boolean;
   autoDetectResult: AutoDetectResponse | null;
@@ -193,6 +210,19 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
     siteMapFilter,
     setSiteMapFilter,
     filteredSiteMapUrls,
+    selectedMapUrls,
+    toggleMapUrlSelection,
+    handleSelectAllFilteredMapUrls,
+    runningBatchMd,
+    batchMdResult,
+    handleBatchMarkdown,
+    extractFieldsInput,
+    setExtractFieldsInput,
+    extractRenderMode,
+    setExtractRenderMode,
+    runningExtract,
+    extractResult,
+    handleExtractNoCss,
     autoDetecting,
     autoDetectResult,
     previewing,
@@ -232,6 +262,55 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
     handleTriggerLiveScrape,
   } = props;
 
+  const triggerFileDownload = (filename: string, content: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadExtractCsv = (res: NoCssExtractResponse) => {
+    const escapeCell = (val: string | null | undefined) => {
+      if (val === null || val === undefined) return "";
+      const s = String(val);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = res.fields.map((f) => escapeCell(f)).join(",");
+    const body = res.rows.map((row) => res.fields.map((f) => escapeCell(row[f])).join(","));
+    triggerFileDownload("extracted-table.csv", [header, ...body].join("\n"), "text/csv;charset=utf-8");
+  };
+
+  const downloadBatchJsonl = (res: BatchMarkdownResponse) => {
+    const lines = res.pages.map((p) => JSON.stringify(p));
+    triggerFileDownload("ai-knowledge-pack.jsonl", lines.join("\n"), "application/x-ndjson;charset=utf-8");
+  };
+
+  const activeMarkdownDisplay =
+    playgroundMode === "map" && batchMdResult
+      ? {
+          kind: "batch" as const,
+          batch: batchMdResult,
+        }
+      : playgroundMode === "markdown" && markdownResult
+        ? {
+            kind: "single" as const,
+            single: markdownResult,
+          }
+        : batchMdResult
+          ? { kind: "batch" as const, batch: batchMdResult }
+          : markdownResult
+            ? { kind: "single" as const, single: markdownResult }
+            : null;
+
+  const visibleFilteredUrls = filteredSiteMapUrls.map((u) => u.url);
+  const allVisibleSelected =
+    visibleFilteredUrls.length > 0 && visibleFilteredUrls.every((u) => selectedMapUrls.includes(u));
+
   const renderProxyRouteSelect = (includeHealth = false) => (
     <select
       value={customProxyMode}
@@ -263,6 +342,7 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
               {(
                 [
                   { id: "css", en: "Auto-Detect / CSS", zh: "自動偵測 / CSS", icon: Wand2 },
+                  { id: "extract", en: "No-CSS Table", zh: "人話拎表", icon: Table2 },
                   { id: "markdown", en: "LLM Markdown", zh: "LLM Markdown", icon: FileText },
                   { id: "map", en: "Site Map", zh: "站點地圖", icon: MapIcon },
                   { id: "js", en: "JS Render", zh: "JS 渲染", icon: Globe },
@@ -277,7 +357,7 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                     onClick={() => {
                       setPlaygroundMode(m.id);
                       if (m.id === "markdown") setOutputTab("markdown");
-                      else if (m.id === "map") setOutputTab("table");
+                      else if (m.id === "map" || m.id === "extract") setOutputTab("table");
                     }}
                     className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.98] ${
                       active
@@ -565,6 +645,100 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
             </form>
           )}
 
+          {/* MODE: NO-CSS TABLE EXTRACTOR */}
+          {playgroundMode === "extract" && (
+            <form onSubmit={handleExtractNoCss} className="mt-4 space-y-3.5">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#111113]">
+                  {pick("Target Public URL", "目標公開網址")}
+                </label>
+                <Input
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  placeholder="https://books.toscrape.com/"
+                  className="font-mono text-xs"
+                  required
+                />
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-xs font-medium text-[#111113]">
+                    {pick("Fields to Extract (comma-separated, 1–12)", "欲提取欄位（逗號分隔，1–12 欄）")}
+                  </label>
+                  <span className="text-[10px] text-[#86868B]">
+                    {pick("Zero CSS selectors required", "無需撰寫任何 CSS 選擇器")}
+                  </span>
+                </div>
+                <Input
+                  value={extractFieldsInput}
+                  onChange={(e) => setExtractFieldsInput(e.target.value)}
+                  placeholder="title, price, rating, url"
+                  className="font-mono text-xs"
+                  required
+                />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {[
+                    "title, price, rating, url",
+                    "title, author, date, summary",
+                    "name, price, stock, url",
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setExtractFieldsInput(preset)}
+                      className="cursor-pointer rounded-full border border-black/[0.08] bg-[#F5F5F7] px-2.5 py-0.5 font-mono text-[10px] text-[#6E6E73] transition hover:border-black/20 hover:text-[#111113]"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#6E6E73]">
+                    {pick("Fetch Engine", "抓取引擎")}
+                  </label>
+                  <select
+                    value={extractRenderMode}
+                    onChange={(e) => setExtractRenderMode(e.target.value as "http" | "js")}
+                    className="h-9 w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs text-[#111113]"
+                  >
+                    <option value="http">{pick("HTTP Fast (Scrapling)", "HTTP 高速模式")}</option>
+                    <option value="js">{pick("JS Browser (Playwright)", "JS 無頭瀏覽器")}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#6E6E73]">
+                    {pick("Proxy Route", "代理路由")}
+                  </label>
+                  {renderProxyRouteSelect(false)}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-3 text-[11px] text-[#6E6E73]">
+                {pick(
+                  "Detects repeating cards, rows, or HTML tables by semantic meaning; missing fields remain — cleanly.",
+                  "依語意自動識別重複卡片、清單或表格並對齊欄位；缺失欄位如實顯示為 —，絕不杜撰。"
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={runningExtract || !customUrl.trim() || !extractFieldsInput.trim()}
+                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#111113] px-5 text-xs font-medium text-white shadow-sm transition hover:bg-black/85 active:scale-[0.98] disabled:opacity-50"
+              >
+                {runningExtract ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Table2 className="h-4 w-4" />
+                )}
+                <span>{pick("Extract Structured Table (No CSS)", "人話智能拎表（免 CSS）")}</span>
+              </button>
+            </form>
+          )}
+
           {/* MODE: LLM MARKDOWN */}
           {playgroundMode === "markdown" && (
             <form onSubmit={handleScrapeMarkdown} className="mt-4 space-y-3.5">
@@ -762,7 +936,12 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                     en: "Markdown",
                     zh: "Markdown",
                     icon: FileText,
-                    badge: markdownResult ? `-${markdownResult.token_savings_pct}%` : "0",
+                    badge:
+                      activeMarkdownDisplay?.kind === "batch"
+                        ? `-${activeMarkdownDisplay.batch.token_savings_pct}%`
+                        : activeMarkdownDisplay?.kind === "single"
+                          ? `-${activeMarkdownDisplay.single.token_savings_pct}%`
+                          : "0",
                   },
                   {
                     id: "json",
@@ -841,20 +1020,40 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
           </div>
 
           {/* Token Savings / Metrics Ribbon */}
-          {markdownResult && (
+          {activeMarkdownDisplay?.kind === "single" && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 px-3.5 py-2">
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white tabular-nums">
-                  -{markdownResult.token_savings_pct}% {pick("tokens", "Token")}
+                  -{activeMarkdownDisplay.single.token_savings_pct}% {pick("tokens", "Token")}
                 </span>
                 <span className="text-xs font-medium text-emerald-950 tabular-nums">
-                  {markdownResult.estimated_raw_tokens.toLocaleString()} →{" "}
-                  {markdownResult.estimated_md_tokens.toLocaleString()} {pick("est. tokens", "預估 Token")}
+                  {activeMarkdownDisplay.single.estimated_raw_tokens.toLocaleString()} →{" "}
+                  {activeMarkdownDisplay.single.estimated_md_tokens.toLocaleString()} {pick("est. tokens", "預估 Token")}
                 </span>
               </div>
               <span className="font-mono text-[11px] text-emerald-800 tabular-nums">
-                {formatBytes(markdownResult.raw_html_bytes)} → {formatBytes(markdownResult.markdown_bytes)}
+                {formatBytes(activeMarkdownDisplay.single.raw_html_bytes)} →{" "}
+                {formatBytes(activeMarkdownDisplay.single.markdown_bytes)}
               </span>
+            </div>
+          )}
+          {activeMarkdownDisplay?.kind === "batch" && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 px-3.5 py-2">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white tabular-nums">
+                  -{activeMarkdownDisplay.batch.token_savings_pct}% {pick("pack savings", "知識包節省")}
+                </span>
+                <span className="text-xs font-medium text-emerald-950 tabular-nums">
+                  {activeMarkdownDisplay.batch.total_raw_tokens.toLocaleString()} →{" "}
+                  {activeMarkdownDisplay.batch.total_md_tokens.toLocaleString()} {pick("tokens", "Token")} ·{" "}
+                  {activeMarkdownDisplay.batch.pages.length} {pick("pages", "頁")}
+                </span>
+              </div>
+              {activeMarkdownDisplay.batch.failed_urls.length > 0 && (
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-900">
+                  {activeMarkdownDisplay.batch.failed_urls.length} {pick("skipped", "跳過")}
+                </span>
+              )}
             </div>
           )}
 
@@ -971,6 +1170,103 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
           {/* OUTPUT TAB: TABLE */}
           {!isPlaygroundBusy && outputTab === "table" && (
             <div className="mt-4 space-y-4">
+              {/* No-CSS Table Extractor Result */}
+              {playgroundMode === "extract" && extractResult && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[#111113]">
+                        {pick("Extracted Table", "智能拎表結果")}
+                      </span>
+                      <span className="rounded-full border border-black/10 bg-[#F5F5F7] px-2 py-0.5 text-[11px] tabular-nums">
+                        {extractResult.row_count} {pick("rows", "筆")}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#6E6E73]">
+                        SHA-256: {extractResult.content_hash.slice(0, 12)}…
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => downloadExtractCsv(extractResult)}
+                        disabled={extractResult.row_count === 0}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#111113] hover:bg-black/[0.08] disabled:opacity-50"
+                      >
+                        <Download className="h-3 w-3" /> CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerFileDownload(
+                            "extracted-table.json",
+                            JSON.stringify(extractResult.rows, null, 2),
+                            "application/json;charset=utf-8"
+                          )
+                        }
+                        disabled={extractResult.row_count === 0}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#111113] hover:bg-black/[0.08] disabled:opacity-50"
+                      >
+                        <Download className="h-3 w-3" /> JSON
+                      </button>
+                    </div>
+                  </div>
+
+                  {extractResult.rows.length > 0 ? (
+                    <div className="max-h-[420px] overflow-auto rounded-2xl border border-black/[0.07]">
+                      <table className="w-full text-left text-xs">
+                        <thead className="sticky top-0 bg-[#F5F5F7] text-[11px] text-[#6E6E73]">
+                          <tr>
+                            {extractResult.fields.map((field) => (
+                              <th key={field} className="px-3 py-2 font-mono font-medium">
+                                {field}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-black/[0.05]">
+                          {extractResult.rows.map((row, rIdx) => (
+                            <tr key={rIdx} className="hover:bg-[#F5F5F7]/60">
+                              {extractResult.fields.map((field) => {
+                                const val = row[field];
+                                const isLink = typeof val === "string" && /^https?:\/\//i.test(val);
+                                return (
+                                  <td
+                                    key={field}
+                                    className="max-w-[220px] truncate px-3 py-2 text-[#111113]"
+                                  >
+                                    {val === null || val === undefined || val === "" ? (
+                                      <span className="text-[#A1A1AA]">—</span>
+                                    ) : isLink ? (
+                                      <a
+                                        href={val}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="font-mono text-[11px] text-sky-700 hover:underline"
+                                      >
+                                        {val}
+                                      </a>
+                                    ) : (
+                                      <span>{val}</span>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-black/10 p-6 text-center text-xs text-[#6E6E73]">
+                      {pick(
+                        "No repeating items matched those fields on this page.",
+                        "此頁面未偵測到符合欄位的重複結構項目。"
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Site Map Tree Table */}
               {playgroundMode === "map" && siteMapResult && (
                 <div className="space-y-3">
@@ -990,62 +1286,104 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                         {siteMapResult.sitemap_found ? "sitemap.xml ✓" : "links only"}
                       </span>
                     </div>
-                    <Input
-                      value={siteMapFilter}
-                      onChange={(e) => setSiteMapFilter(e.target.value)}
-                      placeholder={pick("Filter paths…", "篩選路徑…")}
-                      className="h-8 max-w-[200px] text-xs"
-                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        value={siteMapFilter}
+                        onChange={(e) => setSiteMapFilter(e.target.value)}
+                        placeholder={pick("Filter prefix / path…", "篩選路徑前綴…")}
+                        className="h-8 max-w-[180px] text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleBatchMarkdown()}
+                        disabled={runningBatchMd || selectedMapUrls.length === 0}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#111113] px-3 text-[11px] font-medium text-white transition hover:bg-black/85 disabled:opacity-40"
+                      >
+                        {runningBatchMd ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Layers className="h-3 w-3" />
+                        )}
+                        <span>
+                          {pick(
+                            `Batch Convert to AI Pack (${selectedMapUrls.length})`,
+                            `批次轉為 AI 知識包 (${selectedMapUrls.length})`
+                          )}
+                        </span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="max-h-[420px] overflow-auto rounded-2xl border border-black/[0.07]">
                     <table className="w-full text-left text-xs">
                       <thead className="sticky top-0 bg-[#F5F5F7] text-[11px] text-[#6E6E73]">
                         <tr>
+                          <th className="w-8 px-3 py-2">
+                            <input
+                              type="checkbox"
+                              checked={allVisibleSelected}
+                              onChange={(e) =>
+                                handleSelectAllFilteredMapUrls(e.target.checked, visibleFilteredUrls)
+                              }
+                              aria-label={pick("Select visible URLs", "選取目前顯示網址")}
+                              className="cursor-pointer rounded"
+                            />
+                          </th>
                           <th className="px-3 py-2 font-medium">{pick("Source", "來源")}</th>
                           <th className="px-3 py-2 font-medium">{pick("Path", "路徑")}</th>
                           <th className="px-3 py-2 text-right font-medium">{pick("Action", "操作")}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-black/[0.05]">
-                        {filteredSiteMapUrls.map((item) => (
-                          <tr key={item.url} className="hover:bg-[#F5F5F7]/60">
-                            <td className="px-3 py-2">
-                              <span
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                  item.source === "sitemap"
-                                    ? "bg-sky-50 text-sky-700"
-                                    : "bg-black/[0.05] text-[#6E6E73]"
-                                }`}
-                              >
-                                {item.source}
-                              </span>
-                            </td>
-                            <td className="max-w-[260px] truncate px-3 py-2 font-mono text-[11px] text-[#111113]">
-                              <a
-                                href={item.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="hover:underline"
-                              >
-                                {item.path}
-                              </a>
-                            </td>
-                            <td className="px-3 py-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setCustomUrl(item.url);
-                                  setPlaygroundMode("markdown");
-                                  toast.info(pick("Loaded URL into Markdown mode", "已載入網址至 Markdown 模式"), item.path);
-                                }}
-                                className="cursor-pointer rounded-full border border-black/10 bg-white px-2.5 py-0.5 text-[10px] font-medium text-[#111113] hover:bg-[#111113] hover:text-white"
-                              >
-                                {pick("Scrape", "擷取")}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {filteredSiteMapUrls.map((item) => {
+                          const checked = selectedMapUrls.includes(item.url);
+                          return (
+                            <tr key={item.url} className="hover:bg-[#F5F5F7]/60">
+                              <td className="px-3 py-2">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleMapUrlSelection(item.url)}
+                                  className="cursor-pointer rounded"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                    item.source === "sitemap"
+                                      ? "bg-sky-50 text-sky-700"
+                                      : "bg-black/[0.05] text-[#6E6E73]"
+                                  }`}
+                                >
+                                  {item.source}
+                                </span>
+                              </td>
+                              <td className="max-w-[230px] truncate px-3 py-2 font-mono text-[11px] text-[#111113]">
+                                <a
+                                  href={item.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="hover:underline"
+                                >
+                                  {item.path}
+                                </a>
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCustomUrl(item.url);
+                                    setPlaygroundMode("markdown");
+                                    toast.info(pick("Loaded URL into Markdown mode", "已載入網址至 Markdown 模式"), item.path);
+                                  }}
+                                  className="cursor-pointer rounded-full border border-black/10 bg-white px-2.5 py-0.5 text-[10px] font-medium text-[#111113] hover:bg-[#111113] hover:text-white"
+                                >
+                                  {pick("Scrape", "擷取")}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1139,7 +1477,10 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
               )}
 
               {/* Empty State */}
-              {!previewResult && !autoDetectResult && !(playgroundMode === "map" && siteMapResult) && (
+              {!previewResult &&
+                !autoDetectResult &&
+                !(playgroundMode === "map" && siteMapResult) &&
+                !(playgroundMode === "extract" && extractResult) && (
                 <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-black/[0.1] bg-[#F5F5F7]/50 px-6 py-12 text-center">
                   <Sparkles className="h-7 w-7 text-[#86868B]" />
                   <div className="mt-2.5 text-sm font-medium text-[#111113]">
@@ -1147,8 +1488,8 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
                   </div>
                   <p className="mt-1 max-w-xs text-xs text-[#6E6E73]">
                     {pick(
-                      "Pick a 1-click starter recipe on the left, convert any public URL to LLM Markdown, or map a site tree.",
-                      "點選左側一鍵範例、將公開網頁轉為 LLM Markdown，或掃描同源站點地圖。"
+                      "Pick a 1-click starter recipe on the left, extract a No-CSS table, convert to LLM Markdown, or map a site tree.",
+                      "點選左側一鍵範例、使用人話拎表、將公開網頁轉為 LLM Markdown，或掃描同源站點地圖。"
                     )}
                   </p>
                 </div>
@@ -1159,25 +1500,60 @@ export function PlaygroundTab(props: PlaygroundTabProps) {
           {/* OUTPUT TAB: MARKDOWN */}
           {!isPlaygroundBusy && outputTab === "markdown" && (
             <div className="mt-4 space-y-3">
-              {markdownResult ? (
+              {activeMarkdownDisplay?.kind === "batch" ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-[#111113]">
+                      {pick("Merged AI Knowledge Pack", "合併 AI 知識包")} ({activeMarkdownDisplay.batch.pages.length}{" "}
+                      {pick("pages", "頁")})
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerFileDownload(
+                            "ai-knowledge-pack.md",
+                            activeMarkdownDisplay.batch.merged_markdown,
+                            "text/markdown;charset=utf-8"
+                          )
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#111113] hover:bg-black/[0.08]"
+                      >
+                        <Download className="h-3 w-3" /> .md
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadBatchJsonl(activeMarkdownDisplay.batch)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#111113] hover:bg-black/[0.08]"
+                      >
+                        <Download className="h-3 w-3" /> .jsonl
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-[440px] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-black/[0.08] bg-[#111113] p-4 font-mono text-xs leading-relaxed text-[#F5F5F7]">
+                    {activeMarkdownDisplay.batch.merged_markdown || pick("(Empty pack output)", "（空白輸出）")}
+                  </pre>
+                </>
+              ) : activeMarkdownDisplay?.kind === "single" ? (
                 <>
                   <div className="flex items-center justify-between text-xs">
                     <span className="truncate font-semibold text-[#111113]">
-                      {markdownResult.title || markdownResult.url}
+                      {activeMarkdownDisplay.single.title || activeMarkdownDisplay.single.url}
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-[#6E6E73]">
-                      {markdownResult.render_mode.toUpperCase()} · HTTP {markdownResult.http_status}
+                      {activeMarkdownDisplay.single.render_mode.toUpperCase()} · HTTP{" "}
+                      {activeMarkdownDisplay.single.http_status}
                     </span>
                   </div>
                   <pre className="max-h-[440px] overflow-auto whitespace-pre-wrap break-words rounded-2xl border border-black/[0.08] bg-[#111113] p-4 font-mono text-xs leading-relaxed text-[#F5F5F7]">
-                    {markdownResult.markdown || pick("(Empty markdown output)", "（空白輸出）")}
+                    {activeMarkdownDisplay.single.markdown || pick("(Empty markdown output)", "（空白輸出）")}
                   </pre>
                 </>
               ) : (
                 <div className="rounded-2xl border border-dashed border-black/[0.1] bg-[#F5F5F7]/50 px-6 py-12 text-center text-xs text-[#6E6E73]">
                   {pick(
-                    'Switch to "LLM Markdown" mode on the left and run conversion to see clean Markdown + token savings here.',
-                    "請切換左側至「LLM Markdown」模式並執行轉換，即可在此檢視精簡 Markdown 與 Token 節省比例。"
+                    'Switch to "LLM Markdown" or select pages in "Site Map" to build a clean AI Knowledge Pack.',
+                    "請切換左側至「LLM Markdown」或在「站點地圖」勾選頁面打包為 AI 知識包。"
                   )}
                 </div>
               )}

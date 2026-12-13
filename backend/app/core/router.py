@@ -16,6 +16,7 @@ from app.celery_app import celery_app, reclaim_stale_jobs, run_collection_job_ta
 from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
 from app.core.proxies import ordered_enabled_proxies
 from app.core.scraper import (
+    analyze_job_drift,
     auto_detect_recipes,
     compute_config_hash,
     dispatch_diff_change_webhooks,
@@ -23,15 +24,18 @@ from app.core.scraper import (
     execute_collection_job,
     map_site_urls,
     preview_profile,
+    replay_job_offline,
     same_origin,
     scrape_url_to_markdown,
     validate_target_url,
 )
+from app.core.v8_extract import extract_table_no_css
 from app.db import get_db
 from app.models import (
     TERMINAL_JOB_STATUSES,
     AcceptedRecord,
     CollectionJob,
+    CoreApiKey,
     ExecutionEvent,
     JobStatus,
     ProfileVersion,
@@ -44,6 +48,7 @@ from app.models import (
     WebhookEndpoint,
     utcnow,
 )
+from app.security import create_core_api_key
 
 DbSession = Annotated[Session, Depends(get_db)]
 RAW_HTML_PREVIEW_LIMIT = 8000
@@ -187,6 +192,45 @@ class SiteMapRequest(BaseModel):
     start_url: str = Field(min_length=8, max_length=1024)
     max_urls: int = Field(default=100, ge=1, le=100)
     proxy_mode: str = Field(default="auto", max_length=64)
+
+
+class NoCssExtractRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=1024)
+    fields: list[str] = Field(min_length=1, max_length=12)
+    render_mode: Literal["http", "js"] = "http"
+    proxy_mode: str = Field(default="direct", max_length=64)
+
+
+class BatchMarkdownRequest(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=15)
+    render_mode: Literal["http", "js"] = "http"
+    proxy_mode: str = Field(default="direct", max_length=64)
+
+
+class JobReplayRequest(BaseModel):
+    item_selector: str = Field(min_length=1, max_length=256)
+    title_selector: str = Field(default="", max_length=256)
+    link_selector: str = Field(default="", max_length=256)
+    required_fields: list[str] | None = None
+    extra_selectors: dict[str, str] | None = None
+
+
+class CoreApiKeyCreateRequest(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
+
+
+class CoreApiKeyItem(BaseModel):
+    id: str
+    name: str
+    key_prefix: str
+    usage_count: int
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+
+class CoreApiKeyCreateResponse(CoreApiKeyItem):
+    raw_key: str
 
 
 class WebhookCreateRequest(BaseModel):
@@ -754,6 +798,107 @@ def build_core_router(require_core_user) -> APIRouter:
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    @router.post("/scrape/extract")
+    def extract_no_css_table(
+        payload: NoCssExtractRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        target_url = payload.url.strip()
+        clean_fields = [f.strip() for f in payload.fields if f and f.strip()]
+        if not clean_fields or len(clean_fields) > 12:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide between 1 and 12 non-empty semantic field names",
+            )
+        try:
+            validate_target_url(target_url, allow_fixture=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        try:
+            return extract_table_no_css(
+                target_url,
+                fields=clean_fields,
+                render_mode=payload.render_mode,
+                allow_fixture=False,
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.post("/scrape/batch-markdown")
+    def batch_scrape_markdown_pack(
+        payload: BatchMarkdownRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        clean_urls: list[str] = []
+        seen_urls: set[str] = set()
+        for raw_u in payload.urls:
+            u = raw_u.strip()
+            if not u:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Empty URL in batch request",
+                )
+            try:
+                validate_target_url(u, allow_fixture=False)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+            if u not in seen_urls:
+                seen_urls.add(u)
+                clean_urls.append(u)
+
+        proxy_url = _resolve_proxy_url(db, payload.proxy_mode)
+        pages: list[dict[str, Any]] = []
+        failed_urls: list[dict[str, str]] = []
+        md_sections: list[str] = []
+        total_raw_tokens = 0
+        total_md_tokens = 0
+
+        for u in clean_urls:
+            try:
+                res = scrape_url_to_markdown(
+                    u,
+                    render_mode=payload.render_mode,
+                    allow_fixture=False,
+                    proxy_url=proxy_url,
+                )
+                raw_tok = int(res.get("estimated_raw_tokens") or 0)
+                md_tok = int(res.get("estimated_md_tokens") or 0)
+                total_raw_tokens += raw_tok
+                total_md_tokens += md_tok
+                page_entry = {
+                    "url": str(res.get("url") or u),
+                    "title": str(res.get("title") or ""),
+                    "markdown": str(res.get("markdown") or ""),
+                    "estimated_raw_tokens": raw_tok,
+                    "estimated_md_tokens": md_tok,
+                    "content_hash": str(res.get("content_hash") or ""),
+                    "http_status": int(res.get("http_status") or 200),
+                }
+                pages.append(page_entry)
+                heading = page_entry["title"] or page_entry["url"]
+                md_sections.append(
+                    f"# {heading}\nSource: {page_entry['url']}\n\n{page_entry['markdown']}"
+                )
+            except Exception as exc:
+                failed_urls.append({"url": u, "error": str(exc)})
+
+        if total_raw_tokens > 0:
+            raw_savings = (1.0 - (total_md_tokens / total_raw_tokens)) * 100.0
+            token_savings_pct = round(max(0.0, min(100.0, raw_savings)), 1)
+        else:
+            token_savings_pct = 0.0
+
+        return {
+            "pages": pages,
+            "merged_markdown": "\n\n---\n\n".join(md_sections),
+            "total_raw_tokens": total_raw_tokens,
+            "total_md_tokens": total_md_tokens,
+            "token_savings_pct": token_savings_pct,
+            "failed_urls": failed_urls,
+        }
+
     @router.post("/scrape/custom-preview")
     def custom_url_preview(
         payload: CustomScrapePreviewRequest, _: CoreUser, db: DbSession
@@ -1109,6 +1254,32 @@ def build_core_router(require_core_user) -> APIRouter:
     def trigger_reclaim_stale_jobs(_: CoreUser, db: DbSession) -> dict[str, Any]:
         ids = reclaim_stale_jobs(db, enqueue_async=True)
         return {"reclaimed_count": len(ids), "reclaimed_job_ids": ids}
+
+    @router.get("/jobs/{job_id}/drift")
+    def get_job_drift(job_id: str, _: CoreUser, db: DbSession) -> dict[str, Any]:
+        try:
+            return analyze_job_drift(db, job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @router.post("/jobs/{job_id}/replay")
+    def replay_job(
+        job_id: str, payload: JobReplayRequest, _: CoreUser, db: DbSession
+    ) -> dict[str, Any]:
+        if db.get(CollectionJob, job_id) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        try:
+            return replay_job_offline(
+                db,
+                job_id,
+                item_selector=payload.item_selector,
+                title_selector=payload.title_selector,
+                link_selector=payload.link_selector,
+                required_fields=payload.required_fields,
+                extra_selectors=payload.extra_selectors,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     @router.post("/jobs/{job_id}/{action}", response_model=JobItem)
     def control_job(job_id: str, action: str, _: CoreUser, db: DbSession) -> JobItem:
@@ -1940,5 +2111,57 @@ def build_core_router(require_core_user) -> APIRouter:
             **result,
             "webhook": _serialize_webhook(hook, src.name if src else None).model_dump(mode="json"),
         }
+
+    def _serialize_api_key(key: CoreApiKey) -> CoreApiKeyItem:
+        return CoreApiKeyItem(
+            id=key.id,
+            name=key.name,
+            key_prefix=key.key_prefix,
+            usage_count=key.usage_count,
+            last_used_at=key.last_used_at,
+            revoked_at=key.revoked_at,
+            created_at=key.created_at,
+        )
+
+    @router.get("/api-keys", response_model=list[CoreApiKeyItem])
+    def list_core_api_keys(user: CoreUser, db: DbSession) -> list[CoreApiKeyItem]:
+        stmt = select(CoreApiKey).order_by(CoreApiKey.created_at.desc())
+        if user.role != "admin":
+            stmt = stmt.where(CoreApiKey.created_by_user_id == user.id)
+        keys = list(db.scalars(stmt).all())
+        return [_serialize_api_key(k) for k in keys]
+
+    @router.post(
+        "/api-keys",
+        response_model=CoreApiKeyCreateResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_api_key(
+        payload: CoreApiKeyCreateRequest, user: CoreUser, db: DbSession
+    ) -> CoreApiKeyCreateResponse:
+        raw_key, key_prefix, key_hash = create_core_api_key()
+        key_row = CoreApiKey(
+            name=payload.name,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+            created_by_user_id=user.id,
+        )
+        db.add(key_row)
+        db.commit()
+        db.refresh(key_row)
+        base = _serialize_api_key(key_row)
+        return CoreApiKeyCreateResponse(**base.model_dump(), raw_key=raw_key)
+
+    @router.delete("/api-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def revoke_core_api_key(key_id: str, user: CoreUser, db: DbSession) -> Response:
+        key_row = db.get(CoreApiKey, key_id)
+        if key_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found")
+        if user.role != "admin" and key_row.created_by_user_id != user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not key owner")
+        if key_row.revoked_at is None:
+            key_row.revoked_at = utcnow()
+            db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return router

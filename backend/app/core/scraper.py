@@ -16,7 +16,7 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 from scrapling.parser import Selector
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -744,64 +744,8 @@ def _recipe_label(item_selector: str, fields: dict[str, str], count: int) -> str
     return f"Repeating Group: {item_selector} ({count} items)"
 
 
-def auto_detect_recipes(
-    start_url: str,
-    *,
-    render_mode: str = "http",
-    allow_fixture: bool = False,
-    http_client: httpx.Client | None = None,
-    proxy_url: str | None = None,
-    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
-) -> dict[str, Any]:
-    """Fetch an approved public URL and detect top 2-3 repeating DOM selector recipes (FR02)."""
-    clean_url = start_url.strip()
-    mode = (render_mode or "http").strip().lower()
-    validate_target_url(clean_url, allow_fixture=allow_fixture)
-    parsed = urlparse(clean_url)
-    base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-
-    owns_client = http_client is None
-    client_kwargs: dict[str, Any] = {
-        "headers": DEFAULT_SCRAPER_HEADERS,
-        "follow_redirects": False,
-        "timeout": 15.0,
-    }
-    if proxy_url:
-        client_kwargs["proxy"] = proxy_url
-    client = http_client or httpx.Client(**client_kwargs)
-    try:
-        rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
-        if rp is not None and not rp.can_fetch("*", clean_url):
-            raise ValueError(f"Blocked by robots.txt: {clean_url}")
-        if mode == "js":
-            html, final_url, status_code, content_bytes = render_js_page(
-                clean_url,
-                base_url=base_url,
-                allow_fixture=allow_fixture,
-                proxy_url=proxy_url,
-                js_renderer=js_renderer,
-            )
-            if status_code >= 400:
-                raise ValueError(f"HTTP {status_code} rendering {final_url}")
-        else:
-            response = fetch_with_validated_redirects(
-                client, clean_url, base_url, allow_fixture=allow_fixture
-            )
-            response.raise_for_status()
-            html = response.text
-            final_url = str(response.url)
-            content_bytes = response.content
-            status_code = response.status_code
-    finally:
-        if owns_client:
-            client.close()
-
-    wall = _detect_access_wall(html, final_url, status_code)
-    if wall is not None:
-        raise ValueError(
-            f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
-        )
-
+def detect_recipes_from_html(html: str, final_url: str) -> dict[str, Any]:
+    """Detect top repeating DOM selector recipes purely from HTML without network calls."""
     selector = Selector(html)
     next_page_sel = _detect_next_page_selector(selector)
 
@@ -925,13 +869,78 @@ def auto_detect_recipes(
             break
 
     return {
+        "next_page_selector": next_page_sel,
+        "recipes": top_recipes,
+    }
+
+
+def auto_detect_recipes(
+    start_url: str,
+    *,
+    render_mode: str = "http",
+    allow_fixture: bool = False,
+    http_client: httpx.Client | None = None,
+    proxy_url: str | None = None,
+    js_renderer: Callable[..., tuple[str, str, int]] | None = None,
+) -> dict[str, Any]:
+    """Fetch an approved public URL and detect top 2-3 repeating DOM selector recipes (FR02)."""
+    clean_url = start_url.strip()
+    mode = (render_mode or "http").strip().lower()
+    validate_target_url(clean_url, allow_fixture=allow_fixture)
+    parsed = urlparse(clean_url)
+    base_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    owns_client = http_client is None
+    client_kwargs: dict[str, Any] = {
+        "headers": DEFAULT_SCRAPER_HEADERS,
+        "follow_redirects": False,
+        "timeout": 15.0,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    client = http_client or httpx.Client(**client_kwargs)
+    try:
+        rp = load_robots_parser(client, base_url, allow_fixture=allow_fixture)
+        if rp is not None and not rp.can_fetch("*", clean_url):
+            raise ValueError(f"Blocked by robots.txt: {clean_url}")
+        if mode == "js":
+            html, final_url, status_code, content_bytes = render_js_page(
+                clean_url,
+                base_url=base_url,
+                allow_fixture=allow_fixture,
+                proxy_url=proxy_url,
+                js_renderer=js_renderer,
+            )
+            if status_code >= 400:
+                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+        else:
+            response = fetch_with_validated_redirects(
+                client, clean_url, base_url, allow_fixture=allow_fixture
+            )
+            response.raise_for_status()
+            html = response.text
+            final_url = str(response.url)
+            content_bytes = response.content
+            status_code = response.status_code
+    finally:
+        if owns_client:
+            client.close()
+
+    wall = _detect_access_wall(html, final_url, status_code)
+    if wall is not None:
+        raise ValueError(
+            f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
+        )
+
+    detected = detect_recipes_from_html(html, final_url)
+    return {
         "url": final_url,
         "render_mode": mode,
         "http_status": status_code,
         "byte_size": len(content_bytes),
         "content_hash": hashlib.sha256(content_bytes).hexdigest(),
-        "next_page_selector": next_page_sel,
-        "recipes": top_recipes,
+        "next_page_selector": detected["next_page_selector"],
+        "recipes": detected["recipes"],
     }
 
 
@@ -2058,3 +2067,290 @@ def execute_collection_job(
             client.close()
 
     return job
+
+
+def analyze_job_drift(db: Session, job_id: str) -> dict[str, Any]:
+    """Compare job counts against prior run and suggest CSS repair offline."""
+    job = db.get(CollectionJob, job_id)
+    if job is None:
+        raise ValueError(f"Job not found: {job_id}")
+
+    actual_accepted = (
+        db.scalar(
+            select(func.count()).select_from(AcceptedRecord).where(AcceptedRecord.job_id == job.id)
+        )
+        or 0
+    )
+    actual_quarantined = (
+        db.scalar(
+            select(func.count())
+            .select_from(QuarantinedRecord)
+            .where(QuarantinedRecord.job_id == job.id)
+        )
+        or 0
+    )
+    if actual_accepted > 0 or actual_quarantined > 0:
+        accepted_count = int(actual_accepted)
+        quarantined_count = int(actual_quarantined)
+    else:
+        accepted_count = int(job.accepted_count or 0)
+        quarantined_count = int(job.quarantined_count or 0)
+
+    done_statuses = [JobStatus.COMPLETED.value, JobStatus.PARTIAL.value]
+    prev_job = db.scalar(
+        select(CollectionJob)
+        .where(
+            CollectionJob.source_id == job.source_id,
+            CollectionJob.id != job.id,
+            CollectionJob.status.in_(done_statuses),
+            CollectionJob.created_at <= job.created_at,
+        )
+        .order_by(CollectionJob.created_at.desc())
+    )
+    prev_accepted = int(prev_job.accepted_count) if prev_job is not None else None
+
+    zero_accepted_with_quarantine = accepted_count == 0 and quarantined_count > 0
+    drop_over_50pct_with_quarantine = (
+        prev_accepted is not None
+        and prev_accepted > 0
+        and accepted_count < (prev_accepted * 0.5)
+        and quarantined_count > 0
+    )
+    drift_detected = bool(zero_accepted_with_quarantine or drop_over_50pct_with_quarantine)
+
+    drop_pct: float | None = None
+    if prev_accepted is not None and prev_accepted > 0:
+        drop_pct = round(max(0.0, (1.0 - (accepted_count / prev_accepted)) * 100.0), 1)
+
+    reason: str | None = None
+    if zero_accepted_with_quarantine:
+        reason = (
+            f"0 accepted records with {quarantined_count} quarantined row(s); "
+            "DOM selectors likely drifted."
+        )
+    elif drop_over_50pct_with_quarantine:
+        reason = (
+            f"Accepted count dropped {drop_pct}% ({prev_accepted} -> {accepted_count}) "
+            f"with {quarantined_count} quarantined row(s)."
+        )
+
+    evidences = list(
+        db.scalars(
+            select(RawEvidence)
+            .where(RawEvidence.job_id == job.id)
+            .order_by(RawEvidence.captured_at.asc())
+        ).all()
+    )
+    saved_evidence: RawEvidence | None = None
+    saved_html: str | None = None
+    for ev in evidences:
+        p = Path(ev.storage_path)
+        if p.is_file():
+            saved_evidence = ev
+            saved_html = p.read_text(encoding="utf-8", errors="replace")
+            break
+
+    suggested_recipe: dict[str, Any] | None = None
+    if saved_html is not None and saved_evidence is not None:
+        detected = detect_recipes_from_html(saved_html, saved_evidence.url)
+        recipes = detected.get("recipes") or []
+        if recipes:
+            suggested_recipe = recipes[0]
+
+    profile = db.get(ProfileVersion, job.profile_version_id)
+    return {
+        "job_id": job.id,
+        "source_id": job.source_id,
+        "accepted_count": accepted_count,
+        "quarantined_count": quarantined_count,
+        "previous_job_id": prev_job.id if prev_job else None,
+        "previous_accepted_count": prev_accepted,
+        "drop_pct": drop_pct,
+        "drift_detected": drift_detected,
+        "reason": reason,
+        "has_saved_html": saved_html is not None,
+        "evidence_count": len(evidences),
+        "current_configuration": profile.configuration if profile else {},
+        "suggested_recipe": suggested_recipe,
+    }
+
+
+def replay_job_offline(
+    db: Session,
+    job_id: str,
+    *,
+    item_selector: str,
+    title_selector: str = "",
+    link_selector: str = "",
+    required_fields: list[str] | None = None,
+    extra_selectors: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Re-parse saved RawEvidence HTML files on disk with repaired selectors (0 network calls)."""
+    job = db.get(CollectionJob, job_id)
+    if job is None:
+        raise ValueError(f"Job not found: {job_id}")
+
+    clean_item_sel = item_selector.strip()
+    if not clean_item_sel:
+        raise ValueError("item_selector is required")
+
+    fields: dict[str, str] = {}
+    if title_selector.strip():
+        fields["title"] = title_selector.strip()
+    if link_selector.strip():
+        fields["url"] = link_selector.strip()
+    if extra_selectors:
+        for k, v in extra_selectors.items():
+            ck = str(k).strip()
+            cv = str(v).strip()
+            if ck and cv:
+                fields[ck] = cv
+    if not fields:
+        raise ValueError("At least one field selector is required for offline replay")
+
+    evidences = list(
+        db.scalars(
+            select(RawEvidence)
+            .where(RawEvidence.job_id == job.id)
+            .order_by(RawEvidence.captured_at.asc())
+        ).all()
+    )
+    if not evidences:
+        raise ValueError("No saved RawEvidence snapshots exist for this job")
+
+    seen_dedup_keys: set[str] = set(
+        db.scalars(
+            select(AcceptedRecord.deduplication_key).where(AcceptedRecord.job_id == job.id)
+        ).all()
+    )
+
+    replay_cfg: dict[str, Any] = {
+        "item_selector": clean_item_sel,
+        "fields": fields,
+    }
+    if required_fields:
+        clean_req = [f.strip() for f in required_fields if f and f.strip()]
+        if clean_req:
+            replay_cfg["required_fields"] = clean_req
+
+    replayed_evidence_count = 0
+    newly_accepted_count = 0
+
+    for ev in evidences:
+        path = Path(ev.storage_path)
+        if not path.is_file():
+            continue
+        raw_bytes = path.read_bytes()
+        disk_hash = hashlib.sha256(raw_bytes).hexdigest()
+        if ev.content_hash and disk_hash != ev.content_hash:
+            raise ValueError(f"Saved HTML SHA-256 mismatch for evidence {ev.id}")
+
+        replayed_evidence_count += 1
+        html = raw_bytes.decode("utf-8", errors="replace")
+        items, _ = parse_html_items(html, ev.url, replay_cfg)
+
+        if items:
+            db.execute(
+                delete(QuarantinedRecord).where(
+                    QuarantinedRecord.job_id == job.id,
+                    QuarantinedRecord.raw_evidence_id == ev.id,
+                )
+            )
+
+        for item in items:
+            if not item["valid"]:
+                db.add(
+                    QuarantinedRecord(
+                        job_id=job.id,
+                        raw_evidence_id=ev.id,
+                        config_hash=job.config_hash,
+                        raw_payload=item["raw"],
+                        problems=item["problems"],
+                        captured_at=utcnow(),
+                    )
+                )
+                continue
+
+            normalized = item["normalized"]
+            dedup_basis = (
+                normalized["url"]
+                if normalized.get("url") and normalized["url"] != ev.url
+                else json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+            )
+            dedup_key = hashlib.sha256(dedup_basis.encode("utf-8")).hexdigest()
+            if dedup_key in seen_dedup_keys:
+                continue
+            seen_dedup_keys.add(dedup_key)
+
+            db.add(
+                AcceptedRecord(
+                    job_id=job.id,
+                    raw_evidence_id=ev.id,
+                    source_id=job.source_id,
+                    config_hash=job.config_hash,
+                    deduplication_key=dedup_key,
+                    url=str(normalized.get("url") or ev.url),
+                    payload=normalized,
+                    captured_at=utcnow(),
+                )
+            )
+            newly_accepted_count += 1
+
+    if replayed_evidence_count == 0:
+        raise ValueError("No readable RawEvidence HTML files found on disk")
+
+    db.flush()
+    total_accepted = int(
+        db.scalar(
+            select(func.count()).select_from(AcceptedRecord).where(AcceptedRecord.job_id == job.id)
+        )
+        or 0
+    )
+    total_quarantined = int(
+        db.scalar(
+            select(func.count())
+            .select_from(QuarantinedRecord)
+            .where(QuarantinedRecord.job_id == job.id)
+        )
+        or 0
+    )
+    job.accepted_count = total_accepted
+    job.quarantined_count = total_quarantined
+    if total_accepted > 0 and total_quarantined == 0:
+        job.status = JobStatus.COMPLETED.value
+        job.error_message = None
+    elif total_accepted > 0 and total_quarantined > 0:
+        job.status = JobStatus.PARTIAL.value
+    job.updated_at = datetime.now(UTC)
+
+    db.add(
+        ExecutionEvent(
+            job_id=job.id,
+            stage="offline_replay",
+            level="info",
+            message=(
+                f"Offline quarantine replay ({replayed_evidence_count} snapshot(s), "
+                f"0 network requests): rescued {newly_accepted_count} record(s), "
+                f"{total_quarantined} remaining quarantined"
+            ),
+            details={
+                "replayed_evidence_count": replayed_evidence_count,
+                "newly_accepted_count": newly_accepted_count,
+                "remaining_quarantined_count": total_quarantined,
+                "network_requests_made": 0,
+                "item_selector": clean_item_sel,
+                "fields": fields,
+            },
+            occurred_at=utcnow(),
+        )
+    )
+    db.commit()
+    db.refresh(job)
+
+    return {
+        "job_id": job.id,
+        "replayed_evidence_count": replayed_evidence_count,
+        "newly_accepted_count": newly_accepted_count,
+        "remaining_quarantined_count": total_quarantined,
+        "network_requests_made": 0,
+    }

@@ -26,6 +26,16 @@ import {
   type SiteMapResponse,
   type WebhookEndpointItem,
 } from "../lib/coreV6Api";
+import {
+  coreV8Api,
+  type BatchMarkdownResponse,
+  type CoreApiKeyCreateResponse,
+  type CoreApiKeyItem,
+  type JobDriftResponse,
+  type JobReplayPayload,
+  type JobReplayResponse,
+  type NoCssExtractResponse,
+} from "../lib/coreV8Api";
 import { useI18n } from "../lib/i18n";
 import { classifyAccessWall } from "./CreatorProfileView";
 import { useToast } from "./ToastProvider";
@@ -105,6 +115,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [runningSiteMap, setRunningSiteMap] = useState(false);
   const [siteMapResult, setSiteMapResult] = useState<SiteMapResponse | null>(null);
   const [siteMapFilter, setSiteMapFilter] = useState("");
+  const [selectedMapUrls, setSelectedMapUrls] = useState<string[]>([]);
+  const [runningBatchMd, setRunningBatchMd] = useState(false);
+  const [batchMdResult, setBatchMdResult] = useState<BatchMarkdownResponse | null>(null);
+
+  // No-CSS Table Extractor states
+  const [extractFieldsInput, setExtractFieldsInput] = useState("title, price, rating, url");
+  const [extractRenderMode, setExtractRenderMode] = useState<"http" | "js">("http");
+  const [runningExtract, setRunningExtract] = useState(false);
+  const [extractResult, setExtractResult] = useState<NoCssExtractResponse | null>(null);
 
   // Auto-detect & CSS preview states
   const [autoDetecting, setAutoDetecting] = useState(false);
@@ -145,6 +164,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [creatingWh, setCreatingWh] = useState(false);
   const [busyWhId, setBusyWhId] = useState<string | null>(null);
 
+  // API Keys & Monitor Diff Preview
+  const [apiKeys, setApiKeys] = useState<CoreApiKeyItem[]>([]);
+  const [newApiKeyName, setNewApiKeyName] = useState("Production Scraper Key");
+  const [creatingApiKey, setCreatingApiKey] = useState(false);
+  const [createdRawApiKey, setCreatedRawApiKey] = useState<CoreApiKeyCreateResponse | null>(null);
+  const [busyApiKeyId, setBusyApiKeyId] = useState<string | null>(null);
+  const [monitorPreviewDiff, setMonitorPreviewDiff] = useState<JobDiffResponse | null>(null);
+  const [loadingMonitorDiffId, setLoadingMonitorDiffId] = useState<string | null>(null);
+
   // Source settings editor
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [editReqPerMin, setEditReqPerMin] = useState("60");
@@ -166,25 +194,34 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [recordSortDir, setRecordSortDir] = useState<"asc" | "desc">("desc");
   const [reclaimingLeases, setReclaimingLeases] = useState(false);
   const [aiInsights, setAiInsights] = useState<AIInsightItem[]>([]);
+  const [jobDrift, setJobDrift] = useState<JobDriftResponse | null>(null);
+  const [driftLoading, setDriftLoading] = useState(false);
+  const [replayingJob, setReplayingJob] = useState(false);
+  const [replayResult, setReplayResult] = useState<JobReplayResponse | null>(null);
 
   const loadJobInspection = useCallback(
     async (jobId: string) => {
       setInspectLoading(true);
       setDiffLoading(true);
+      setDriftLoading(true);
+      setReplayResult(null);
       try {
-        const [data, diffData, insights] = await Promise.all([
+        const [data, diffData, insights, driftData] = await Promise.all([
           api.inspectJob(jobId),
           coreV6Api.getJobDiff(jobId).catch(() => null),
           api.listAiInsights().catch(() => [] as AIInsightItem[]),
+          coreV8Api.getJobDrift(jobId).catch(() => null),
         ]);
         setInspected(data);
         setJobDiff(diffData);
         setAiInsights(insights.filter((it) => it.job_id === jobId));
+        setJobDrift(driftData);
       } catch (err) {
         onError(err instanceof ApiError ? err.message : pick("Failed to load job details", "無法載入任務詳情"));
       } finally {
         setInspectLoading(false);
         setDiffLoading(false);
+        setDriftLoading(false);
       }
     },
     [onError, pick]
@@ -193,7 +230,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [jb, srcList, schedList, hookList, wCtrl, prx, ai, tel] = await Promise.all([
+      const [jb, srcList, schedList, hookList, wCtrl, prx, ai, tel, keyList] = await Promise.all([
         api.listJobs(includeFixtures),
         api.listSources(includeFixtures),
         api.listSchedules(includeFixtures),
@@ -202,6 +239,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         api.listProxies(),
         api.aiStatus(),
         api.coreTelemetryOverview(),
+        coreV8Api.listApiKeys().catch(() => [] as CoreApiKeyItem[]),
       ]);
       const visibleJobs = jb.filter((j) => !j.is_fixture);
       const visibleSources = srcList.filter((s) => !s.is_fixture);
@@ -209,6 +247,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       setSources(visibleSources);
       setSchedules(schedList);
       setWebhooks(hookList);
+      setApiKeys(keyList);
       setWorkerCtrl(wCtrl);
       if (wCtrl.total_concurrency >= 1 && wCtrl.total_concurrency <= 8) {
         setTargetConcurrency(wCtrl.total_concurrency);
@@ -249,8 +288,10 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     autoDetecting ||
     previewing ||
     runningCustom ||
+    runningExtract ||
     runningMarkdown ||
     runningSiteMap ||
+    runningBatchMd ||
     runningLive;
 
   useEffect(() => {
@@ -299,7 +340,13 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   };
 
   const activeRenderMode: "http" | "js" =
-    playgroundMode === "js" ? "js" : playgroundMode === "markdown" ? mdRenderMode : "http";
+    playgroundMode === "js"
+      ? "js"
+      : playgroundMode === "markdown"
+        ? mdRenderMode
+        : playgroundMode === "extract"
+          ? extractRenderMode
+          : "http";
 
   const buildCustomFields = useCallback(() => {
     const fields: Record<string, string> = {};
@@ -508,6 +555,8 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         proxy_mode: customProxyMode,
       });
       setSiteMapResult(res);
+      setSelectedMapUrls([]);
+      setBatchMdResult(null);
       setOutputTab("table");
       toast.success(
         pick(`Mapped ${res.total_urls} same-origin URL(s)`, `已掃描 ${res.total_urls} 個同源網址`),
@@ -517,6 +566,94 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       recordPlaygroundError(err, "Site mapping failed", "站點地圖掃描失敗", customUrl.trim());
     } finally {
       setRunningSiteMap(false);
+    }
+  };
+
+  const handleExtractNoCss = async (e: FormEvent) => {
+    e.preventDefault();
+    const fields = extractFieldsInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    if (!customUrl.trim() || fields.length === 0) return;
+    onError(null);
+    setPlaygroundNotice(null);
+    setRunningExtract(true);
+    try {
+      const res = await coreV8Api.extractNoCssTable({
+        url: customUrl.trim(),
+        fields,
+        render_mode: extractRenderMode,
+        proxy_mode: customProxyMode,
+      });
+      setExtractResult(res);
+      if (res.access_wall) {
+        setPlaygroundNotice({
+          kind: res.access_wall,
+          message: pick(
+            `Target stopped cleanly at ${res.access_wall}; no login/CAPTCHA bypass is ever attempted.`,
+            `目標頁面於 ${res.access_wall} 安全停止；系統絕不繞過登入牆或驗證碼。`
+          ),
+          url: res.url,
+        });
+      }
+      setOutputTab("table");
+      toast.success(
+        pick(`Extracted ${res.row_count} structured row(s)`, `已智能提取 ${res.row_count} 筆表格資料`),
+        res.fields.join(", ")
+      );
+    } catch (err) {
+      recordPlaygroundError(err, "No-CSS extraction failed", "人話拎表失敗", customUrl.trim());
+    } finally {
+      setRunningExtract(false);
+    }
+  };
+
+  const toggleMapUrlSelection = (url: string) => {
+    setSelectedMapUrls((prev) => {
+      if (prev.includes(url)) {
+        return prev.filter((u) => u !== url);
+      }
+      if (prev.length >= 15) {
+        toast.info(pick("Max 15 URLs per AI Knowledge Pack", "單次 AI 知識包上限 15 個網址"));
+        return prev;
+      }
+      return [...prev, url];
+    });
+  };
+
+  const handleSelectAllFilteredMapUrls = (checked: boolean, visibleUrls: string[]) => {
+    if (!checked) {
+      const visibleSet = new Set(visibleUrls);
+      setSelectedMapUrls((prev) => prev.filter((u) => !visibleSet.has(u)));
+      return;
+    }
+    const merged = Array.from(new Set([...selectedMapUrls, ...visibleUrls])).slice(0, 15);
+    setSelectedMapUrls(merged);
+  };
+
+  const handleBatchMarkdown = async () => {
+    if (selectedMapUrls.length === 0) return;
+    onError(null);
+    setPlaygroundNotice(null);
+    setRunningBatchMd(true);
+    try {
+      const res = await coreV8Api.batchMarkdownPack({
+        urls: selectedMapUrls.slice(0, 15),
+        render_mode: "http",
+        proxy_mode: customProxyMode,
+      });
+      setBatchMdResult(res);
+      setOutputTab("markdown");
+      toast.success(
+        pick(`Packed ${res.pages.length} page(s) into AI Knowledge Pack`, `已打包 ${res.pages.length} 頁為 AI 知識包`),
+        `-${res.token_savings_pct}% ${pick("tokens saved", "Token 節省")}`
+      );
+    } catch (err) {
+      recordPlaygroundError(err, "Batch markdown failed", "批次 AI 知識包轉換失敗");
+    } finally {
+      setRunningBatchMd(false);
     }
   };
 
@@ -695,6 +832,118 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     }
   };
 
+  const handleCreateApiKey = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newApiKeyName.trim()) return;
+    setCreatingApiKey(true);
+    try {
+      const created = await coreV8Api.createApiKey(newApiKeyName.trim());
+      setCreatedRawApiKey(created);
+      await refreshAll();
+      toast.success(
+        pick(`API key "${created.name}" created`, `已建立 API 金鑰「${created.name}」`),
+        pick("Copy the raw key now — shown once", "請立即複製金鑰，僅顯示一次")
+      );
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Create API key failed", "建立 API 金鑰失敗"));
+    } finally {
+      setCreatingApiKey(false);
+    }
+  };
+
+  const handleRevokeApiKey = async (keyId: string, name: string) => {
+    setBusyApiKeyId(keyId);
+    try {
+      await coreV8Api.revokeApiKey(keyId);
+      await refreshAll();
+      toast.info(pick(`Revoked key "${name}"`, `已撤銷金鑰「${name}」`));
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Revoke failed", "撤銷失敗"));
+    } finally {
+      setBusyApiKeyId(null);
+    }
+  };
+
+  const handleLoadMonitorDiff = async (jobId: string) => {
+    setLoadingMonitorDiffId(jobId);
+    try {
+      const diff = await coreV6Api.getJobDiff(jobId);
+      setMonitorPreviewDiff(diff);
+      if (!diff.has_previous) {
+        toast.info(pick("No prior run to compare yet", "此排程尚無前次紀錄可比對"));
+      }
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Failed to load monitor diff", "無法載入監控差異"));
+    } finally {
+      setLoadingMonitorDiffId(null);
+    }
+  };
+
+  const handleCreateMonitorWizard = async (wizardPayload: {
+    name: string;
+    sourceId: string;
+    intervalMinutes: number;
+    keyword?: string;
+    proxyMode: string;
+    webhookUrl?: string;
+    webhookEvents: string[];
+  }) => {
+    setCreatingSched(true);
+    try {
+      const src = sources.find((s) => s.id === wizardPayload.sourceId);
+      const isLive = src?.name.toLowerCase().includes("live") ?? false;
+      const createdSched = await api.createSchedule({
+        name: wizardPayload.name.trim(),
+        source_id: wizardPayload.sourceId,
+        interval_minutes: Math.max(1, wizardPayload.intervalMinutes || 60),
+        keyword_override: isLive ? wizardPayload.keyword?.trim() || undefined : undefined,
+        proxy_mode: wizardPayload.proxyMode || "auto",
+        max_items: isLive ? SCHED_MAX_ITEMS : 30,
+      });
+      if (wizardPayload.webhookUrl && wizardPayload.webhookUrl.trim()) {
+        await coreV6Api.createWebhook({
+          name: `${wizardPayload.name.trim()} Alert`,
+          target_url: wizardPayload.webhookUrl.trim(),
+          source_id: wizardPayload.sourceId,
+          events: wizardPayload.webhookEvents.length > 0 ? wizardPayload.webhookEvents : ["job.diff.changed"],
+          is_enabled: true,
+        });
+      }
+      await refreshAll();
+      toast.success(
+        pick(`Monitor "${createdSched.name}" armed`, `已啟動監控「${createdSched.name}」`),
+        wizardPayload.webhookUrl?.trim()
+          ? pick("Schedule + Webhook saved", "排程與 Webhook 已同步建立")
+          : pick(`Every ${createdSched.interval_minutes}m`, `每 ${createdSched.interval_minutes} 分鐘執行`)
+      );
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Monitor wizard failed", "監控精靈建立失敗"));
+    } finally {
+      setCreatingSched(false);
+    }
+  };
+
+  const handleReplayJobOffline = async (jobId: string, payload: JobReplayPayload) => {
+    setReplayingJob(true);
+    try {
+      const res = await coreV8Api.replayJobOffline(jobId, payload);
+      setReplayResult(res);
+      await refreshAll();
+      await loadJobInspection(jobId);
+      toast.success(
+        pick(
+          `Offline replay rescued ${res.newly_accepted_count} record(s)`,
+          `離線重放已救回 ${res.newly_accepted_count} 筆資料`
+        ),
+        pick("0 network requests made", "0 次網路請求")
+      );
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Offline replay failed", "離線重放失敗"));
+    } finally {
+      setReplayingJob(false);
+    }
+  };
+
   const handleSaveSourceSettings = async (sourceId: string) => {
     setSavingSource(true);
     try {
@@ -843,16 +1092,37 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
   // Active Playground payload & API snippet
   const activeJsonPayload = useMemo(() => {
+    if (playgroundMode === "extract" && extractResult) return extractResult;
     if (playgroundMode === "markdown" && markdownResult) return markdownResult;
+    if (playgroundMode === "map" && batchMdResult) return batchMdResult;
     if (playgroundMode === "map" && siteMapResult) return siteMapResult;
     if (previewResult) return previewResult;
     if (autoDetectResult) return autoDetectResult;
+    if (extractResult) return extractResult;
     if (markdownResult) return markdownResult;
+    if (batchMdResult) return batchMdResult;
     if (siteMapResult) return siteMapResult;
     return null;
-  }, [playgroundMode, markdownResult, siteMapResult, previewResult, autoDetectResult]);
+  }, [
+    playgroundMode,
+    extractResult,
+    markdownResult,
+    batchMdResult,
+    siteMapResult,
+    previewResult,
+    autoDetectResult,
+  ]);
 
   const activeProof: ActiveProof | null = useMemo(() => {
+    if (playgroundMode === "extract" && extractResult) {
+      return {
+        url: extractResult.url,
+        hash: extractResult.content_hash,
+        renderMode: extractResult.render_mode,
+        bytes: null,
+        status: extractResult.http_status,
+      };
+    }
     if (playgroundMode === "markdown" && markdownResult) {
       return {
         url: markdownResult.url,
@@ -860,6 +1130,16 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         renderMode: markdownResult.render_mode,
         bytes: markdownResult.raw_html_bytes,
         status: markdownResult.http_status,
+      };
+    }
+    if (playgroundMode === "map" && batchMdResult && batchMdResult.pages.length > 0) {
+      const firstPage = batchMdResult.pages[0];
+      return {
+        url: firstPage.url,
+        hash: firstPage.content_hash,
+        renderMode: "http" as const,
+        bytes: null,
+        status: firstPage.http_status,
       };
     }
     if (previewResult) {
@@ -890,10 +1170,36 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       };
     }
     return null;
-  }, [playgroundMode, markdownResult, previewResult, autoDetectResult, siteMapResult, activeRenderMode]);
+  }, [
+    playgroundMode,
+    extractResult,
+    markdownResult,
+    batchMdResult,
+    previewResult,
+    autoDetectResult,
+    siteMapResult,
+    activeRenderMode,
+  ]);
 
   const apiSnippet = useMemo(() => {
     const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8000";
+    if (playgroundMode === "extract") {
+      const fields = extractFieldsInput
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      const body = {
+        url: customUrl.trim(),
+        fields: fields.length > 0 ? fields : ["title", "price", "url"],
+        render_mode: extractRenderMode,
+        proxy_mode: customProxyMode,
+      };
+      if (apiSnippetLang === "curl") {
+        return `curl -X POST "${origin}/api/core/scrape/extract" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: <API_KEY>" \\\n  -d '${JSON.stringify(body, null, 2)}'`;
+      }
+      return `import httpx\n\nres = httpx.post(\n    "${origin}/api/core/scrape/extract",\n    headers={"X-API-Key": "<API_KEY>"},\n    json=${JSON.stringify(body, null, 4)},\n)\nprint(res.json()["rows"])`;
+    }
     if (playgroundMode === "markdown") {
       const body = { start_url: customUrl.trim(), render_mode: mdRenderMode, proxy_mode: customProxyMode };
       if (apiSnippetLang === "curl") {
@@ -902,6 +1208,17 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       return `import httpx\n\nres = httpx.post(\n    "${origin}/api/core/scrape/markdown",\n    headers={"Authorization": "Bearer <TOKEN>"},\n    json=${JSON.stringify(body, null, 4)},\n)\nprint(res.json()["markdown"])`;
     }
     if (playgroundMode === "map") {
+      if (selectedMapUrls.length > 0) {
+        const body = {
+          urls: selectedMapUrls.slice(0, 15),
+          render_mode: "http",
+          proxy_mode: customProxyMode,
+        };
+        if (apiSnippetLang === "curl") {
+          return `curl -X POST "${origin}/api/core/scrape/batch-markdown" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: <API_KEY>" \\\n  -d '${JSON.stringify(body, null, 2)}'`;
+        }
+        return `import httpx\n\nres = httpx.post(\n    "${origin}/api/core/scrape/batch-markdown",\n    headers={"X-API-Key": "<API_KEY>"},\n    json=${JSON.stringify(body, null, 4)},\n)\nprint(res.json()["merged_markdown"])`;
+      }
       const body = {
         start_url: customUrl.trim(),
         max_urls: Math.max(1, Math.min(100, Number(mapMaxUrls) || 50)),
@@ -928,8 +1245,11 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     playgroundMode,
     apiSnippetLang,
     customUrl,
+    extractFieldsInput,
+    extractRenderMode,
     mdRenderMode,
     customProxyMode,
+    selectedMapUrls,
     mapMaxUrls,
     customItemSelector,
     buildCustomFields,
@@ -981,9 +1301,11 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   }, [telemetry]);
 
   const tableItemCount =
-    playgroundMode === "map"
-      ? (siteMapResult?.total_urls ?? 0)
-      : (previewResult?.sample_items.length ?? autoDetectResult?.recipes.length ?? 0);
+    playgroundMode === "extract"
+      ? (extractResult?.row_count ?? 0)
+      : playgroundMode === "map"
+        ? (siteMapResult?.total_urls ?? 0)
+        : (previewResult?.sample_items.length ?? autoDetectResult?.recipes.length ?? 0);
   const aiOfflineFallback = Boolean(
     aiStatus && (!aiStatus.configured || aiStatus.provider.toLowerCase().includes("offline"))
   );
@@ -1005,7 +1327,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               {pick("Collection Core Playground", "Collection Core 開發者與無代碼工作室")}
             </h1>
             <span className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 sm:inline-flex">
-              v7.0
+              v8.0
             </span>
           </div>
           <p className="mt-1 text-xs text-[#6E6E73]">
@@ -1175,6 +1497,19 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           siteMapFilter={siteMapFilter}
           setSiteMapFilter={setSiteMapFilter}
           filteredSiteMapUrls={filteredSiteMapUrls}
+          selectedMapUrls={selectedMapUrls}
+          toggleMapUrlSelection={toggleMapUrlSelection}
+          handleSelectAllFilteredMapUrls={handleSelectAllFilteredMapUrls}
+          runningBatchMd={runningBatchMd}
+          batchMdResult={batchMdResult}
+          handleBatchMarkdown={handleBatchMarkdown}
+          extractFieldsInput={extractFieldsInput}
+          setExtractFieldsInput={setExtractFieldsInput}
+          extractRenderMode={extractRenderMode}
+          setExtractRenderMode={setExtractRenderMode}
+          runningExtract={runningExtract}
+          extractResult={extractResult}
+          handleExtractNoCss={handleExtractNoCss}
           autoDetecting={autoDetecting}
           autoDetectResult={autoDetectResult}
           previewing={previewing}
@@ -1262,6 +1597,21 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           setEditDomainPrompt={setEditDomainPrompt}
           savingSource={savingSource}
           handleSaveSourceSettings={handleSaveSourceSettings}
+          apiKeys={apiKeys}
+          newApiKeyName={newApiKeyName}
+          setNewApiKeyName={setNewApiKeyName}
+          creatingApiKey={creatingApiKey}
+          createdRawApiKey={createdRawApiKey}
+          setCreatedRawApiKey={setCreatedRawApiKey}
+          busyApiKeyId={busyApiKeyId}
+          handleCreateApiKey={handleCreateApiKey}
+          handleRevokeApiKey={handleRevokeApiKey}
+          monitorPreviewDiff={monitorPreviewDiff}
+          loadingMonitorDiffId={loadingMonitorDiffId}
+          handleLoadMonitorDiff={handleLoadMonitorDiff}
+          handleCreateMonitorWizard={handleCreateMonitorWizard}
+          copiedKey={copiedKey}
+          copyText={copyText}
         />
       )}
 
@@ -1309,6 +1659,11 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           statusPieData={statusPieData}
           evidenceModal={evidenceModal}
           setEvidenceModal={setEvidenceModal}
+          jobDrift={jobDrift}
+          driftLoading={driftLoading}
+          replayingJob={replayingJob}
+          replayResult={replayResult}
+          handleReplayJobOffline={handleReplayJobOffline}
         />
       )}
     </div>
