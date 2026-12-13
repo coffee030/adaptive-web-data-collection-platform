@@ -2014,7 +2014,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       {/* Sticky Floating Bottom Action Bar when Creators are Picked */}
       {report && pickedNames.length > 0 && nav === "discover" && !activeKol && (
         <div className="fixed bottom-4 left-1/2 z-40 w-[calc(100%-2rem)] max-w-4xl -translate-x-1/2">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-full border border-black/15 bg-[#141413]/95 px-5 py-3 text-xs text-white shadow-2xl backdrop-blur-xl">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl sm:rounded-full border border-black/15 bg-[#141413]/95 px-5 py-3 text-xs text-white shadow-2xl backdrop-blur-xl">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold">
                 {pick(

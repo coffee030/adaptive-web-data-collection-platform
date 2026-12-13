@@ -207,17 +207,17 @@ export function formatCompactViews(views: number | null | undefined, pick: PickF
   return `${views.toLocaleString("en-HK")} ${pick("views", "次觀看")}`;
 }
 
-/** Format ISO or raw published_at date into short calm label. */
-export function formatVideoDate(raw: string | null | undefined): string {
+/** Format ISO or raw published_at date into short calm localized label. */
+export function formatVideoDate(raw: string | null | undefined, pick?: PickFn): string {
   if (!raw) return "—";
   const parsed = Date.parse(raw);
   if (Number.isNaN(parsed)) {
     return raw.length > 14 ? raw.slice(0, 14) : raw;
   }
   const diffDays = Math.max(0, Math.floor((Date.now() - parsed) / 86_400_000));
-  if (diffDays === 0) return "Today";
-  if (diffDays === 1) return "1d ago";
-  if (diffDays < 30) return `${diffDays}d ago`;
+  if (diffDays === 0) return pick ? pick("Today", "今日") : "Today";
+  if (diffDays === 1) return pick ? pick("1d ago", "1日前") : "1d ago";
+  if (diffDays < 30) return pick ? pick(`${diffDays}d ago`, `${diffDays}日前`) : `${diffDays}d ago`;
   return new Date(parsed).toLocaleDateString("en-HK", { month: "short", day: "numeric" });
 }
 
@@ -337,42 +337,43 @@ function buildMixReason(kol: KolRecommendationV8): { en: string; zh: string } {
   const intel = kol.intel;
 
   if (kol.pricing_basis === "verified_track_b") {
-    partsEn.push("Verified partner quote");
+    partsEn.push("confirmed partner quote");
     partsZh.push("已核實合作報價");
   } else if (intel?.value_tier === "undervalued") {
-    partsEn.push("Below market cost / 1K views");
-    partsZh.push("高性價比（低於市場平均）");
+    partsEn.push("priced below market average");
+    partsZh.push("收費低於同類市場平均");
   } else if (intel?.value_tier === "fair") {
-    partsEn.push("Fair market rate");
+    partsEn.push("fair market pricing");
     partsZh.push("市價合理");
   }
 
   if (intel?.momentum_label === "rising_star") {
     partsEn.push(
-      `rising reach (${intel.momentum_pct != null ? `+${intel.momentum_pct}%` : "up"})`
+      `rising views (${intel.momentum_pct != null ? `+${intel.momentum_pct}%` : "trending up"})`
     );
     partsZh.push(
-      `流量急升（${intel.momentum_pct != null ? `+${intel.momentum_pct}%` : "向上"}）`
+      `近期觀看急升${intel.momentum_pct != null ? ` +${intel.momentum_pct}%` : ""}`
     );
   } else if (kol.view_volatility === "steady") {
-    partsEn.push("consistent views");
+    partsEn.push("steady view performance");
     partsZh.push("觀看表現穩定");
   }
 
   if (intel?.ad_fatigue_tier === "clean") {
     partsEn.push("low sponsored clutter");
-    partsZh.push("低廣告比例");
+    partsZh.push("商業廣告比例低");
   }
 
   const fit = kol.ai_insight?.hk_relevance_score ?? kol.fit_score;
   if (partsEn.length === 0) {
-    partsEn.push(fit != null ? `Strong campaign match (${fit})` : `Active ${kol.platform} creator`);
-    partsZh.push(fit != null ? `高品牌契合度（${fit} 分）` : `${kol.platform} 活躍創作者`);
+    partsEn.push(fit != null ? `strong campaign match (${fit} fit)` : `active ${kol.platform} channel`);
+    partsZh.push(fit != null ? `品牌契合度高（${fit} 分）` : `活躍於 ${kol.platform}`);
   }
 
+  const rawEn = partsEn.slice(0, 3).join(", ");
   return {
-    en: partsEn.slice(0, 3).join(" · "),
-    zh: partsZh.slice(0, 3).join(" · "),
+    en: `${rawEn.charAt(0).toUpperCase()}${rawEn.slice(1)}.`,
+    zh: `${partsZh.slice(0, 3).join("，")}。`,
   };
 }
 
@@ -388,9 +389,19 @@ export function computeRecommendedMix(
 ): RecommendedMixResult | null {
   if (!kols || kols.length === 0 || budgetCap <= 0) return null;
 
-  const eligible = kols
-    .filter((k) => k.quote_hkd > 0 && k.quote_hkd <= budgetCap)
-    .sort((a, b) => scoreCreatorForMix(b, budgetCap) - scoreCreatorForMix(a, budgetCap));
+  const deduped: KolRecommendationV8[] = [];
+  const seen = new Set<string>();
+  for (const k of kols) {
+    const key = k.creator_name.trim().toLowerCase();
+    if (!seen.has(key) && k.quote_hkd > 0 && k.quote_hkd <= budgetCap) {
+      seen.add(key);
+      deduped.push(k);
+    }
+  }
+
+  const eligible = deduped.sort(
+    (a, b) => scoreCreatorForMix(b, budgetCap) - scoreCreatorForMix(a, budgetCap)
+  );
 
   if (eligible.length === 0) return null;
 

@@ -1532,7 +1532,13 @@ export function DiscoverTab({
                           : "border border-[#E7E5E0] bg-[#FAF9F5] text-[#52525B] hover:border-black/30 hover:text-[#141413]"
                       }`}
                     >
-                      <span>{plat === "all" ? pick("All", "全部") : plat}</span>
+                      <span>
+                        {plat === "all"
+                          ? pick("All", "全部")
+                          : plat === "HK Media"
+                            ? pick("HK Media", "香港媒體")
+                            : plat}
+                      </span>
                       <span
                         className={`font-mono text-[10px] ${
                           active ? "text-white/80" : "text-[#8E8E93]"
@@ -2064,7 +2070,7 @@ export function DiscoverTab({
                                 <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-[#6E6E73]">
                                   <span>{formatCompactViews(vid.views, pick)}</span>
                                   <span className="text-[#D6D3CD]">·</span>
-                                  <span>{formatVideoDate(vid.published_at)}</span>
+                                  <span>{formatVideoDate(vid.published_at, pick)}</span>
                                 </div>
                               </li>
                             ))}
@@ -2126,6 +2132,7 @@ export function DiscoverTab({
                         >
                           <MoreHorizontal className="h-3.5 w-3.5" />
                           <span>{pick("More", "更多")}</span>
+                          <ChevronDown className="h-3 w-3 opacity-70" />
                         </button>
 
                         {menuOpen && (
