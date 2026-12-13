@@ -876,7 +876,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                     },
                     { id: "quarantined", label: `${pick("Flagged", "已標記")} (${activeInspected.quarantined.length})` },
                     { id: "events", label: `${pick("Events", "事件")} (${activeInspected.events.length})` },
-                    { id: "evidences", label: `${pick("SHA-256", "存證")} (${activeInspected.evidences.length})` },
+                    { id: "evidences", label: `${pick("Snapshots", "存證快照")} (${activeInspected.evidences.length})` },
                     { id: "ai", label: `AI (${aiInsights.length})` },
                   ] as const
                 ).map((it) => (

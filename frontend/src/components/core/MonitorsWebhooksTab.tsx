@@ -668,7 +668,7 @@ export function MonitorsWebhooksTab(props: MonitorsWebhooksTabProps) {
                     </h2>
                   </div>
                   <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                    {pick("Signed Requests", "HMAC 簽章驗證")}
+                    {pick("Signed Requests", "簽章驗證通知")}
                   </span>
                 </div>
 
@@ -827,14 +827,14 @@ export function MonitorsWebhooksTab(props: MonitorsWebhooksTabProps) {
             <div className="flex items-center gap-2">
               <KeyRound className="h-4 w-4 text-[#111113]" />
               <h2 className="text-sm font-semibold text-[#111113]">
-                {pick("Developer API Keys (X-API-Key)", "開發者 API 金鑰 (sk_core_...)")}
+                {pick("Developer API Keys", "開發者 API 金鑰")}
               </h2>
               <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-medium text-[#6E6E73] tabular-nums">
                 {activeKeyCount} {pick("active", "啟用")}
               </span>
             </div>
             <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
-              sk_core_ · Collection Core
+              X-API-Key · Collection Core
             </span>
           </div>
 
@@ -858,7 +858,7 @@ export function MonitorsWebhooksTab(props: MonitorsWebhooksTabProps) {
                     void copyText(
                       "raw-api-key",
                       createdRawApiKey.raw_key,
-                      "Copied sk_core_ API key",
+                      "Copied API key",
                       "已複製 API 金鑰"
                     )
                   }

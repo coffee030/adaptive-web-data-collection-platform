@@ -616,7 +616,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         res.fields.join(", ")
       );
     } catch (err) {
-      recordPlaygroundError(err, "No-CSS extraction failed", "人話拎表失敗", customUrl.trim());
+      recordPlaygroundError(err, "Table extraction failed", "表格擷取失敗", customUrl.trim());
     } finally {
       setRunningExtract(false);
     }
@@ -998,7 +998,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         toast.error(pick("No healthy proxy route found", "未找到可用代理路由"));
       }
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : pick("Failover demo failed", "容錯演練失敗"));
+      toast.error(err instanceof ApiError ? err.message : pick("Failover test failed", "容錯切換測試失敗"));
     } finally {
       setRunningFailover(false);
     }
