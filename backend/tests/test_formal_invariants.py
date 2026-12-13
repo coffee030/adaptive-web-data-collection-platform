@@ -530,15 +530,12 @@ def test_brief_parser_8000_char_messy_property_fuzz(
 
         # Every parsed brief MUST pass AnalyzeCampaignRequest without ValidationError (zero 422s)
         AnalyzeCampaignRequest(
-            brief_text=parsed["brief_text"],
-            keyword=kw,
             sector=parsed["sector"],
+            keyword=kw,
+            budget_hkd=parsed["mandatory_constraints"]["budget_hkd"],
             goal=parsed["goal"],
             language=parsed["language"],
             platforms=parsed["mandatory_constraints"]["platforms"],
-            market=parsed["mandatory_constraints"]["market"],
-            full_budget_hkd=parsed["mandatory_constraints"]["budget_hkd"],
-            test_budget_hkd=max(3000, parsed["mandatory_constraints"]["budget_hkd"] // 2),
             product_price_hkd=parsed["mandatory_constraints"]["product_price_hkd"],
             target_audience=parsed["preferences"]["target_audience"],
             content_format=parsed["preferences"]["content_format"],

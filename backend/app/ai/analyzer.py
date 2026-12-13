@@ -172,8 +172,28 @@ def _call_gemini_chat(
         if owns:
             client.close()
 
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    return str(text), model
+    candidates = data.get("candidates") if isinstance(data, dict) else None
+    if not isinstance(candidates, list) or not candidates:
+        block_reason = ""
+        if isinstance(data, dict) and isinstance(data.get("promptFeedback"), dict):
+            block_reason = str(data["promptFeedback"].get("blockReason") or "")
+        raise ValueError(
+            f"Gemini response returned no candidates ({block_reason})"
+            if block_reason
+            else "Gemini response returned no candidates"
+        )
+    cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    text_parts = [
+        str(p["text"])
+        for p in parts
+        if isinstance(p, dict) and p.get("text") is not None
+    ]
+    if not text_parts:
+        finish_reason = str(cand0.get("finishReason") or "empty")
+        raise ValueError(f"Gemini candidate returned no text parts (finishReason={finish_reason})")
+    return "".join(text_parts), model
 
 
 def _call_openai_chat(

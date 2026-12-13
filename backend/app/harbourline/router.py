@@ -430,6 +430,53 @@ def _rebuild_run_report(
     return updated_report
 
 
+def _require_company_id(user: User) -> str:
+    if not user.company_id:
+        raise HTTPException(status_code=403, detail="Company scope required")
+    return user.company_id
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _latest_track_b_mutation_ts(db: Session, company_id: str) -> datetime | None:
+    rows = db.execute(
+        select(CommercialEvidence.created_at, CommercialEvidence.withdrawn_at).where(
+            CommercialEvidence.company_id == company_id
+        )
+    ).all()
+    latest: datetime | None = None
+    for created_at, withdrawn_at in rows:
+        for cand in (_as_utc(created_at), _as_utc(withdrawn_at)):
+            if cand is not None and (latest is None or cand > latest):
+                latest = cand
+    return latest
+
+
+def _invalidate_live_run_cache(
+    db: Session,
+    company_id: str,
+    *,
+    exclude_run_id: str | None = None,
+) -> None:
+    runs = db.scalars(
+        select(ResearchRun).where(
+            ResearchRun.company_id == company_id,
+            ResearchRun.mode == "v21_live",
+        )
+    ).all()
+    for r in runs:
+        if exclude_run_id and r.id == exclude_run_id:
+            continue
+        findings = dict(r.findings or {})
+        if not findings.get("cache_invalidated"):
+            findings["cache_invalidated"] = True
+            r.findings = findings
+
+
 def _load_insights_and_track_b(
     db: Session,
     company_id: str,
@@ -703,10 +750,9 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         user: CompanyUser,
         db: DbSession,
     ) -> CommercialEvidenceItem:
-        if not user.company_id:
-            raise HTTPException(status_code=403, detail="Company scope required")
+        company_id = _require_company_id(user)
         row = CommercialEvidence(
-            company_id=user.company_id,
+            company_id=company_id,
             creator_name=payload.creator_name,
             platform=payload.platform,
             deliverable=payload.deliverable,
@@ -721,6 +767,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             source_reference=payload.source_reference,
         )
         db.add(row)
+        _invalidate_live_run_cache(db, company_id)
         db.commit()
         db.refresh(row)
         return serialize_evidence(row)
@@ -878,7 +925,10 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         updated_report: dict[str, Any] | None = None
         if run is not None:
             updated_report = _rebuild_run_report(db, run, user.company_id)
-            db.commit()
+        _invalidate_live_run_cache(
+            db, user.company_id, exclude_run_id=run.id if run is not None else None
+        )
+        db.commit()
 
         return {
             "imported_count": len(valid_entries),
@@ -893,10 +943,12 @@ def build_harbourline_router(require_company_user) -> APIRouter:
     def withdraw_evidence(
         evidence_id: str, user: CompanyUser, db: DbSession
     ) -> CommercialEvidenceItem:
+        company_id = _require_company_id(user)
         row = db.get(CommercialEvidence, evidence_id)
-        if row is None or row.company_id != user.company_id:
+        if row is None or row.company_id != company_id:
             raise HTTPException(status_code=404, detail="Commercial evidence not found")
         row.withdrawn_at = utcnow()
+        _invalidate_live_run_cache(db, company_id)
         db.commit()
         db.refresh(row)
         return serialize_evidence(row)
@@ -1093,15 +1145,15 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         user: CompanyUser,
         db: DbSession,
     ) -> dict[str, Any]:
-        if not user.company_id:
-            raise HTTPException(status_code=403, detail="Company scope required")
+        company_id = _require_company_id(user)
 
         if not payload.force_refresh:
             cutoff = utcnow() - timedelta(minutes=15)
+            latest_tb_ts = _latest_track_b_mutation_ts(db, company_id)
             recent_runs = db.scalars(
                 select(ResearchRun)
                 .where(
-                    ResearchRun.company_id == user.company_id,
+                    ResearchRun.company_id == company_id,
                     ResearchRun.mode == "v21_live",
                     ResearchRun.created_at >= cutoff,
                 )
@@ -1109,6 +1161,15 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                 .limit(10)
             ).all()
             for r in recent_runs:
+                if (r.findings or {}).get("cache_invalidated"):
+                    continue
+                run_created = _as_utc(r.created_at)
+                if (
+                    latest_tb_ts is not None
+                    and run_created is not None
+                    and latest_tb_ts > run_created
+                ):
+                    continue
                 c = r.confirmed_criteria
                 if (
                     c.get("sector") == payload.sector
@@ -1253,6 +1314,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         db.commit()
 
         updated_report = _rebuild_run_report(db, run, user.company_id)
+        _invalidate_live_run_cache(db, user.company_id, exclude_run_id=run.id)
         db.commit()
         return {"run_id": run.id, "report": updated_report}
 
@@ -1443,6 +1505,12 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         run = db.get(ResearchRun, run_id)
         if run is None or run.company_id != user.company_id:
             raise HTTPException(status_code=404, detail="Analysis run not found")
+        if (
+            run.mode != "v21_live"
+            or not isinstance(run.allocation_result, dict)
+            or "query" not in run.allocation_result
+        ):
+            raise HTTPException(status_code=400, detail="Only live analysis runs can be exported")
         if empty:
             selected_names: list[str] | None = []
         elif kol:
@@ -1496,6 +1564,12 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         run = db.get(ResearchRun, run_id)
         if run is None or run.company_id != user.company_id:
             raise HTTPException(status_code=404, detail="Analysis run not found")
+        if (
+            run.mode != "v21_live"
+            or not isinstance(run.allocation_result, dict)
+            or "query" not in run.allocation_result
+        ):
+            raise HTTPException(status_code=400, detail="Only live analysis runs can be exported")
         report_data = run.allocation_result or {}
         if export_format == "json":
             payload_json = build_market_intel_datapack_payload(
@@ -1531,6 +1605,9 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         if rec is None or rec.job_id != run.linked_job_id:
             raise HTTPException(status_code=404, detail="Creator record not found for this run")
         ins = analyze_record(db, rec)
+        if user.company_id and run.mode == "v21_live":
+            _rebuild_run_report(db, run, user.company_id)
+            db.commit()
         return {
             "status": ins.status,
             "provider": ins.provider,

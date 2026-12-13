@@ -10,6 +10,12 @@ from typing import Any
 
 from app.core.live_discovery import parse_published_age_days
 
+
+def canonical_creator_key(name: str | None) -> str:
+    """Normalize a creator display name or handle into a canonical deduplication key."""
+    cleaned = re.sub(r"\s+", " ", (name or "").strip().lstrip("@"))
+    return cleaned.lower()
+
 # Deterministic sponsor marker patterns:
 # - Latin tokens use boundary guards so e.g. "address" or "promotion" don't falsely trigger "#ad".
 # - CJK tokens match directly as substrings.
@@ -517,7 +523,7 @@ def build_market_intelligence(
     Pure deterministic Python — zero LLM calls, never touches `optimize_budget_dp`.
     """
     records_by_id: dict[str, Any] = {}
-    records_by_creator_lower: dict[str, list[Any]] = {}
+    records_by_creator_key: dict[str, list[Any]] = {}
     all_hashes: set[str] = set()
 
     for rec in records:
@@ -526,9 +532,9 @@ def build_market_intelligence(
             records_by_id[str(rec_id)] = rec
         payload = getattr(rec, "payload", None)
         if isinstance(payload, dict):
-            cname = str(payload.get("creator") or "").strip().lower()
+            cname = canonical_creator_key(str(payload.get("creator") or ""))
             if cname:
-                records_by_creator_lower.setdefault(cname, []).append(rec)
+                records_by_creator_key.setdefault(cname, []).append(rec)
         all_hashes.add(_resolve_record_sha256(rec, evidence_hashes_by_id))
 
     cohort_median_cpm = compute_cohort_median_cpm(kol_candidates)
@@ -561,7 +567,9 @@ def build_market_intelligence(
             if isinstance(vlist, list):
                 raw_videos.extend(v for v in vlist if isinstance(v, dict))
 
-        matched_records = list(records_by_creator_lower.get(creator_name.strip().lower(), []))
+        matched_records = list(
+            records_by_creator_key.get(canonical_creator_key(creator_name), [])
+        )
         primary_rec_id = creator.get("record_id")
         if primary_rec_id and str(primary_rec_id) in records_by_id:
             prim = records_by_id[str(primary_rec_id)]

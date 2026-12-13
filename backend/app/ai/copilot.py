@@ -1,4 +1,6 @@
 import json
+import math
+import re
 import time
 from typing import Any
 
@@ -114,6 +116,55 @@ MCP_TOOL_SPECS: list[dict[str, Any]] = [
 
 TOOL_SPEC_BY_NAME = {t["name"]: t for t in MCP_TOOL_SPECS}
 
+_CURRENCY_PREFIX_RE = re.compile(r"^(?:hk\$|hkd|\$|港幣|港元)\s*", re.IGNORECASE)
+
+
+def _parse_numeric_str(val: Any) -> tuple[float, bool] | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid boolean numeric argument: {val!r}")
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite numeric argument: {val!r}")
+        return fval, False
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        is_pct = s.endswith("%")
+        if is_pct:
+            s = s[:-1].strip()
+        s = _CURRENCY_PREFIX_RE.sub("", s).replace(",", "").strip()
+        if not s:
+            raise ValueError(f"Invalid numeric argument: {val!r}")
+        fval = float(s)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite numeric argument: {val!r}")
+        return fval, is_pct
+    raise ValueError(f"Invalid numeric argument type: {type(val).__name__}")
+
+
+def _safe_int(val: Any, default: int, *, min_val: int = 0) -> int:
+    parsed = _parse_numeric_str(val)
+    if parsed is None:
+        return max(min_val, default)
+    num, is_pct = parsed
+    if is_pct:
+        raise ValueError(f"Expected integer, got percentage: {val!r}")
+    return max(min_val, int(round(num)))
+
+
+def _safe_float(val: Any, default: float, *, min_val: float = 0.0) -> float:
+    parsed = _parse_numeric_str(val)
+    if parsed is None:
+        return max(min_val, default)
+    num, is_pct = parsed
+    if is_pct:
+        num = num / 100.0
+    return max(min_val, num)
+
 
 def list_tools_for_user(user: User) -> list[dict[str, Any]]:
     is_core = UserRole(user.role) in CORE_ROLES
@@ -144,31 +195,35 @@ def _execute_mcp_tool(
     params: dict[str, Any] | None = None
     json_body: dict[str, Any] | None = None
 
-    if tool_name in {"harbourline_discover_creators", "core_list_records"}:
-        q = str(arguments.get("query") or arguments.get("q") or "").strip()
-        params = {"q": q} if q else None
-    elif tool_name == "core_list_jobs":
-        inc = bool(arguments.get("include_fixtures", False))
-        params = {"include_fixtures": str(inc).lower()}
-    elif tool_name == "harbourline_analyze_campaign":
-        json_body = {
-            "keyword": str(arguments.get("keyword") or "香港美食").strip(),
-            "sector": str(arguments.get("sector") or "Dining").strip(),
-            "budget_hkd": max(3000, int(arguments.get("budget_hkd") or 20000)),
-            "goal": str(arguments.get("goal") or "conversions"),
-            "language": str(arguments.get("language") or "Cantonese"),
-        }
-    elif tool_name == "harbourline_calculate_scenario":
-        json_body = {
-            "impressions": max(0, int(arguments.get("impressions") or 50000)),
-            "ctr": float(arguments.get("ctr") or 0.018),
-            "cvr": float(arguments.get("cvr") or 0.03),
-            "value_per_conversion_hkd": float(arguments.get("value_per_conversion_hkd") or 300.0),
-            "spend_hkd": float(arguments.get("spend_hkd") or 10000.0),
-            "contribution_margin": float(arguments.get("contribution_margin") or 0.5),
-        }
-
     try:
+        if tool_name in {"harbourline_discover_creators", "core_list_records"}:
+            q = str(arguments.get("query") or arguments.get("q") or "").strip()
+            params = {"q": q} if q else None
+        elif tool_name == "core_list_jobs":
+            inc = bool(arguments.get("include_fixtures", False))
+            params = {"include_fixtures": str(inc).lower()}
+        elif tool_name == "harbourline_analyze_campaign":
+            json_body = {
+                "keyword": str(arguments.get("keyword") or "香港美食").strip(),
+                "sector": str(arguments.get("sector") or "Dining").strip(),
+                "budget_hkd": _safe_int(arguments.get("budget_hkd"), 20000, min_val=3000),
+                "goal": str(arguments.get("goal") or "conversions"),
+                "language": str(arguments.get("language") or "Cantonese"),
+            }
+        elif tool_name == "harbourline_calculate_scenario":
+            json_body = {
+                "impressions": _safe_int(arguments.get("impressions"), 50000, min_val=0),
+                "ctr": _safe_float(arguments.get("ctr"), 0.018, min_val=0.0),
+                "cvr": _safe_float(arguments.get("cvr"), 0.03, min_val=0.0),
+                "value_per_conversion_hkd": _safe_float(
+                    arguments.get("value_per_conversion_hkd"), 300.0, min_val=0.0
+                ),
+                "spend_hkd": _safe_float(arguments.get("spend_hkd"), 10000.0, min_val=0.0),
+                "contribution_margin": _safe_float(
+                    arguments.get("contribution_margin"), 0.5, min_val=0.0
+                ),
+            }
+
         result = client.request(method, path, params=params, json_body=json_body)
         elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
         if isinstance(result, list):
