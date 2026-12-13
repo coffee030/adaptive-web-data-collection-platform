@@ -228,6 +228,52 @@ _YT_INITIAL_DATA_ASSIGN_RE = re.compile(
 )
 
 
+def _decode_js_single_quoted_string(raw_escaped: str) -> str:
+    """Decode JS single-quoted escapes (\\xNN, \\uXXXX, \\') without corrupting UTF-8 CJK."""
+    out = bytearray()
+    i = 0
+    n = len(raw_escaped)
+    simple_escapes = {
+        "'": b"'",
+        '"': b'"',
+        "\\": b"\\",
+        "/": b"/",
+        "n": b"\n",
+        "r": b"\r",
+        "t": b"\t",
+        "b": b"\b",
+        "f": b"\f",
+    }
+    while i < n:
+        ch = raw_escaped[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw_escaped[i + 1]
+            if nxt == "x" and i + 3 < n:
+                try:
+                    out.append(int(raw_escaped[i + 2 : i + 4], 16))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+            if nxt == "u" and i + 5 < n:
+                try:
+                    out.extend(chr(int(raw_escaped[i + 2 : i + 6], 16)).encode("utf-8"))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            if nxt in simple_escapes:
+                out.extend(simple_escapes[nxt])
+                i += 2
+                continue
+            out.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
 def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
     if not html or not html.strip():
         return None
@@ -275,7 +321,7 @@ def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
                         end_idx += 1
                     raw_escaped = text[inner_pos + 1 : end_idx]
                     try:
-                        unescaped = bytes(raw_escaped, "utf-8").decode("unicode_escape")
+                        unescaped = _decode_js_single_quoted_string(raw_escaped)
                         obj = json.loads(unescaped)
                         if isinstance(obj, dict):
                             return obj
@@ -1770,6 +1816,7 @@ def run_live_keyword_scrape(
         status=JobStatus.RUNNING.value,
         execution_attempt=1,
         worker_instance_id="scrapling-live-discovery",
+        lease_expires_at=utcnow() + timedelta(minutes=5),
     )
     db.add(job)
     db.commit()
@@ -1833,7 +1880,7 @@ def run_live_keyword_scrape(
     }
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
-    client = http_client or httpx.Client(**client_kwargs)
+    client: httpx.Client | None = None
     accepted_rows: list[AcceptedRecord] = []
     seen_keys: set[str] = set()
     yt_cap = max(1, min(max_youtube_items, 80))
@@ -1895,7 +1942,15 @@ def run_live_keyword_scrape(
     ) -> tuple[int, str, str, int, bytes, list[dict[str, Any]], int, Exception | None]:
         t0 = time.perf_counter()
         try:
-            resp = client.get(yt_url, timeout=per_wave_timeout)
+            if http_client is not None:
+                resp = http_client.get(yt_url, timeout=per_wave_timeout)
+            else:
+                wave_kwargs = {**client_kwargs, "timeout": per_wave_timeout}
+                wave_client = httpx.Client(**wave_kwargs)
+                try:
+                    resp = wave_client.get(yt_url, timeout=per_wave_timeout)
+                finally:
+                    wave_client.close()
             yt_ms = int((time.perf_counter() - t0) * 1000)
             if resp.status_code != 200:
                 return wave_idx, wave_query, str(resp.url), resp.status_code, b"", [], yt_ms, None
@@ -1920,6 +1975,7 @@ def run_live_keyword_scrape(
             return wave_idx, wave_query, yt_url, 0, b"", [], yt_ms, exc
 
     try:
+        client = http_client or httpx.Client(**client_kwargs)
         # 1a. Optional YouTube Data API v3 when YOUTUBE_API_KEY is configured
         used_yt_api = False
         if api_key:
@@ -2199,6 +2255,7 @@ def run_live_keyword_scrape(
         job.status = (
             JobStatus.COMPLETED.value if job.accepted_count > 0 else JobStatus.PARTIAL.value
         )
+        job.lease_expires_at = None
         job.updated_at = utcnow()
         db.commit()
         log_event(
@@ -2208,8 +2265,27 @@ def run_live_keyword_scrape(
             f"Completed live capture: {job.accepted_count} records with SHA-256 provenance",
             details={"accepted": job.accepted_count, "pages": job.pages_fetched},
         )
+    except Exception as exc:
+        db.rollback()
+        failed_job = db.get(CollectionJob, job.id) or job
+        failed_job.status = JobStatus.FAILED.value
+        failed_job.error_message = str(exc)[:1000]
+        failed_job.lease_expires_at = None
+        failed_job.updated_at = utcnow()
+        db.add(
+            ExecutionEvent(
+                job_id=failed_job.id,
+                stage="failed",
+                level="error",
+                message=f"Live keyword discovery failed: {exc}",
+                details={"error": str(exc)[:500]},
+                occurred_at=utcnow(),
+            )
+        )
+        db.commit()
+        raise
     finally:
-        if owns_client:
+        if owns_client and client is not None:
             client.close()
 
     return job, accepted_rows

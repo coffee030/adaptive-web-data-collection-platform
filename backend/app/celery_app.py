@@ -94,6 +94,7 @@ def run_collection_job_task(self, job_id: str) -> dict[str, str | int]:
 
 def dispatch_due_scheduled_jobs(db, *, enqueue_async: bool = True) -> int:
     from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
+    from app.core.proxies import resolve_proxy_url, resolve_schedule_profile
 
     now = utcnow()
     due_rows = db.scalars(
@@ -105,48 +106,56 @@ def dispatch_due_scheduled_jobs(db, *, enqueue_async: bool = True) -> int:
     ).all()
     dispatched = 0
     for sched in due_rows:
-        source = db.get(Source, sched.source_id)
-        if source is None or source.approval_status != "approved":
-            continue
-        if source.name == LIVE_DISCOVERY_SOURCE_NAME:
-            yt_cap = max(5, min(int(sched.max_items or 30), 80))
-            job, _ = run_live_keyword_scrape(
-                db,
-                keyword=(sched.keyword_override or sched.name or "香港熱門").strip(),
-                sector="General",
-                language="Cantonese",
-                max_youtube_items=yt_cap,
-                max_rss_items=8,
+        try:
+            source = db.get(Source, sched.source_id)
+            if source is None or source.approval_status != "approved":
+                continue
+            if source.name == LIVE_DISCOVERY_SOURCE_NAME:
+                proxy_url = resolve_proxy_url(db, sched.proxy_mode or "direct")
+                yt_cap = max(5, min(int(sched.max_items or 30), 80))
+                job, _ = run_live_keyword_scrape(
+                    db,
+                    keyword=(sched.keyword_override or sched.name or "香港熱門").strip(),
+                    sector="General",
+                    language="Cantonese",
+                    max_youtube_items=yt_cap,
+                    max_rss_items=8,
+                    proxy_url=proxy_url,
+                )
+                sched.last_run_at = now
+                sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
+                sched.last_job_id = job.id
+                db.commit()
+                dispatched += 1
+                continue
+
+            profile = db.scalar(
+                select(ProfileVersion)
+                .where(ProfileVersion.source_id == source.id, ProfileVersion.is_active.is_(True))
+                .order_by(ProfileVersion.version.desc())
             )
+            if profile is None:
+                continue
+            target_profile = resolve_schedule_profile(
+                db, source, profile, sched.proxy_mode or ""
+            )
+            job = CollectionJob(
+                source_id=source.id,
+                profile_version_id=target_profile.id,
+                config_hash=target_profile.config_hash,
+                status=JobStatus.QUEUED.value,
+            )
+            db.add(job)
+            db.flush()
             sched.last_run_at = now
             sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
             sched.last_job_id = job.id
             db.commit()
+            if enqueue_async:
+                run_collection_job_task.delay(job.id)
             dispatched += 1
-            continue
-
-        profile = db.scalar(
-            select(ProfileVersion)
-            .where(ProfileVersion.source_id == source.id, ProfileVersion.is_active.is_(True))
-            .order_by(ProfileVersion.version.desc())
-        )
-        if profile is None:
-            continue
-        job = CollectionJob(
-            source_id=source.id,
-            profile_version_id=profile.id,
-            config_hash=profile.config_hash,
-            status=JobStatus.QUEUED.value,
-        )
-        db.add(job)
-        db.flush()
-        sched.last_run_at = now
-        sched.next_run_at = now + timedelta(minutes=sched.interval_minutes)
-        sched.last_job_id = job.id
-        db.commit()
-        if enqueue_async:
-            run_collection_job_task.delay(job.id)
-        dispatched += 1
+        except Exception:
+            db.rollback()
     return dispatched
 
 

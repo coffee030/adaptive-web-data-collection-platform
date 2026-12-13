@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -127,14 +128,30 @@ def fetch_with_validated_redirects(
 
 
 def load_robots_parser(
-    client: httpx.Client, base_url: str, *, allow_fixture: bool = False
+    client: httpx.Client,
+    base_url: str,
+    *,
+    allow_fixture: bool = False,
+    db: Session | None = None,
+    proxy_mode: str = "direct",
 ) -> RobotFileParser | None:
     parsed = urlparse(base_url)
     robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
     try:
-        res = fetch_with_validated_redirects(
-            client, robots_url, base_url, allow_fixture=allow_fixture
-        )
+        if db is not None and proxy_mode not in {"", "direct"}:
+            from app.core.proxies import fetch_with_proxy_failover
+
+            res, _ = fetch_with_proxy_failover(
+                db,
+                robots_url,
+                base_url,
+                allow_fixture=allow_fixture,
+                proxy_mode=proxy_mode,
+            )
+        else:
+            res = fetch_with_validated_redirects(
+                client, robots_url, base_url, allow_fixture=allow_fixture
+            )
         if res.status_code != 200:
             return None
         rp = RobotFileParser()
@@ -283,6 +300,38 @@ def parse_html_items(
     return extracted, next_url
 
 
+def _build_playwright_route_guard(
+    *,
+    base_url: str,
+    allow_fixture: bool,
+    main_frame: Any,
+    blocked_errors: list[str],
+) -> Callable[..., None]:
+    def _guard(route: Any, *_args: Any) -> None:
+        req = route.request
+        req_url = str(getattr(req, "url", "") or "").strip()
+        lowered = req_url.lower()
+        if lowered in {"about:blank", "about:srcdoc"} or lowered.startswith(("data:", "blob:")):
+            route.continue_()
+            return
+        try:
+            validate_target_url(req_url, allow_fixture=allow_fixture)
+            is_nav = bool(
+                getattr(req, "is_navigation_request", lambda: False)()
+                and getattr(req, "frame", None) is main_frame
+            )
+            if is_nav and not same_origin(req_url, base_url):
+                raise ValueError(f"Blocked cross-origin JS navigation to {req_url}")
+        except ValueError as exc:
+            if getattr(req, "frame", None) is main_frame:
+                blocked_errors.append(str(exc))
+            route.abort("blockedbyclient")
+            return
+        route.continue_()
+
+    return _guard
+
+
 def render_js_page(
     target_url: str,
     *,
@@ -324,7 +373,24 @@ def render_js_page(
                 )
                 page = context.new_page()
                 page.set_default_timeout(bounded_timeout)
-                resp = page.goto(target_url, wait_until="networkidle", timeout=bounded_timeout)
+                blocked_errors: list[str] = []
+                page.route(
+                    "**/*",
+                    _build_playwright_route_guard(
+                        base_url=base_url,
+                        allow_fixture=allow_fixture,
+                        main_frame=page.main_frame,
+                        blocked_errors=blocked_errors,
+                    ),
+                )
+                try:
+                    resp = page.goto(target_url, wait_until="networkidle", timeout=bounded_timeout)
+                except Exception as exc:
+                    if blocked_errors:
+                        raise ValueError(blocked_errors[0]) from exc
+                    raise
+                if blocked_errors and not same_origin(page.url, base_url):
+                    raise ValueError(blocked_errors[0])
                 status_code = resp.status if resp is not None else 200
                 final_url = page.url
                 html = page.content()
@@ -403,17 +469,17 @@ SEMANTIC_GROUP_HINTS = (
 def _detect_access_wall(html: str, final_url: str, status_code: int) -> str | None:
     lowered = html.lower()
     path = urlparse(final_url).path.lower()
+    if any(
+        marker in lowered
+        for marker in ("cf-turnstile", "g-recaptcha", "h-captcha", "captcha-delivery")
+    ):
+        return "captcha_blocked"
     if status_code in {401, 403}:
         return "login_walled"
     if (
         '<input type="password"' in lowered or "<input type='password'" in lowered
     ) and any(tok in path for tok in ("login", "signin", "sign-in", "auth", "accounts")):
         return "login_walled"
-    if any(
-        marker in lowered
-        for marker in ("cf-turnstile", "g-recaptcha", "h-captcha", "captcha-delivery")
-    ):
-        return "captcha_blocked"
     return None
 
 
@@ -911,13 +977,11 @@ def auto_detect_recipes(
                 proxy_url=proxy_url,
                 js_renderer=js_renderer,
             )
-            if status_code >= 400:
-                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+            response = None
         else:
             response = fetch_with_validated_redirects(
                 client, clean_url, base_url, allow_fixture=allow_fixture
             )
-            response.raise_for_status()
             html = response.text
             final_url = str(response.url)
             content_bytes = response.content
@@ -931,6 +995,10 @@ def auto_detect_recipes(
         raise ValueError(
             f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
         )
+    if response is not None:
+        response.raise_for_status()
+    elif status_code >= 400:
+        raise ValueError(f"HTTP {status_code} rendering {final_url}")
 
     detected = detect_recipes_from_html(html, final_url)
     return {
@@ -981,13 +1049,11 @@ def preview_profile(
                 proxy_url=proxy_url,
                 js_renderer=js_renderer,
             )
-            if status_code >= 400:
-                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+            response = None
         else:
             response = fetch_with_validated_redirects(
                 client, start_url, base_url, allow_fixture=allow_fixture
             )
-            response.raise_for_status()
             html = response.text
             final_url = str(response.url)
             content_bytes = response.content
@@ -996,8 +1062,17 @@ def preview_profile(
         if owns_client:
             client.close()
 
-    items, next_url = parse_html_items(html, final_url, configuration)
     wall = _detect_access_wall(html, final_url, status_code)
+    if wall is not None and status_code in {401, 403}:
+        raise ValueError(
+            f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
+        )
+    if response is not None:
+        response.raise_for_status()
+    elif status_code >= 400:
+        raise ValueError(f"HTTP {status_code} rendering {final_url}")
+
+    items, next_url = parse_html_items(html, final_url, configuration)
     if wall is not None and not items:
         raise ValueError(
             f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
@@ -1039,7 +1114,6 @@ _PRE_STRIP_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _SITEMAP_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
-DEFAULT_WEBHOOK_SIGNING_SECRET = "harbourline-core-v7-webhook-secret"
 
 
 class _LLMMarkdownParser(HTMLParser):
@@ -1273,13 +1347,11 @@ def scrape_url_to_markdown(
                 proxy_url=proxy_url,
                 js_renderer=js_renderer,
             )
-            if status_code >= 400:
-                raise ValueError(f"HTTP {status_code} rendering {final_url}")
+            response = None
         else:
             response = fetch_with_validated_redirects(
                 client, clean_url, base_url, allow_fixture=allow_fixture
             )
-            response.raise_for_status()
             html = response.text
             final_url = str(response.url)
             content_bytes = response.content
@@ -1293,6 +1365,10 @@ def scrape_url_to_markdown(
         raise ValueError(
             f"Target URL stopped cleanly at {wall}; login walls and CAPTCHAs are never bypassed."
         )
+    if response is not None:
+        response.raise_for_status()
+    elif status_code >= 400:
+        raise ValueError(f"HTTP {status_code} rendering {final_url}")
 
     title, markdown = html_to_llm_markdown(html, final_url)
     raw_html_bytes = len(content_bytes)
@@ -1398,7 +1474,6 @@ def map_site_urls(
         response = fetch_with_validated_redirects(
             client, clean_url, origin, allow_fixture=allow_fixture
         )
-        response.raise_for_status()
         html = response.text
         final_url = str(response.url)
         wall = _detect_access_wall(html, final_url, response.status_code)
@@ -1407,6 +1482,7 @@ def map_site_urls(
                 f"Target URL stopped cleanly at {wall}; "
                 "login walls and CAPTCHAs are never bypassed."
             )
+        response.raise_for_status()
 
         _add_url(final_url, "page", origin)
         for link in extract_follow_links(
@@ -1429,9 +1505,10 @@ def map_site_urls(
 
 
 def sign_webhook_payload(
-    body_bytes: bytes, secret: str = DEFAULT_WEBHOOK_SIGNING_SECRET
+    body_bytes: bytes, secret: str | None = None
 ) -> str:
-    digest = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+    active_secret = secret if secret is not None else settings.webhook_signing_secret
+    digest = hmac.new(active_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
 
 
@@ -1454,7 +1531,7 @@ def dispatch_webhook_event(
     }
     body_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     signature = sign_webhook_payload(
-        body_bytes, signing_secret or DEFAULT_WEBHOOK_SIGNING_SECRET
+        body_bytes, signing_secret or settings.webhook_signing_secret
     )
     headers = {
         "Content-Type": "application/json",
@@ -1499,6 +1576,23 @@ def dispatch_webhook_event(
     }
 
 
+def _matching_enabled_webhooks(
+    db: Session, source_id: str, event_name: str
+) -> list[WebhookEndpoint]:
+    hooks = list(
+        db.scalars(select(WebhookEndpoint).where(WebhookEndpoint.is_enabled.is_(True))).all()
+    )
+    matched: list[WebhookEndpoint] = []
+    for hook in hooks:
+        if hook.source_id is not None and hook.source_id != source_id:
+            continue
+        subscribed = hook.events or []
+        if subscribed and event_name not in subscribed and "*" not in subscribed:
+            continue
+        matched.append(hook)
+    return matched
+
+
 def dispatch_diff_change_webhooks(
     db: Session,
     source_id: str,
@@ -1513,20 +1607,8 @@ def dispatch_diff_change_webhooks(
     if (diff_summary.get("added_count", 0) <= 0) and (diff_summary.get("changed_count", 0) <= 0):
         return []
 
-    hooks = list(
-        db.scalars(
-            select(WebhookEndpoint).where(
-                WebhookEndpoint.is_enabled.is_(True),
-            )
-        ).all()
-    )
     results: list[dict[str, Any]] = []
-    for hook in hooks:
-        if hook.source_id is not None and hook.source_id != source_id:
-            continue
-        subscribed = hook.events or []
-        if subscribed and "job.diff.changed" not in subscribed and "*" not in subscribed:
-            continue
+    for hook in _matching_enabled_webhooks(db, source_id, "job.diff.changed"):
         try:
             res = dispatch_webhook_event(
                 db,
@@ -1553,6 +1635,26 @@ def dispatch_diff_change_webhooks(
                 }
             )
     return results
+
+
+def _dispatch_job_completed_webhooks(db: Session, job: CollectionJob) -> None:
+    """Non-fatally fire `job.completed` webhooks when a job finishes completed or partial."""
+    for hook in _matching_enabled_webhooks(db, job.source_id, "job.completed"):
+        with contextlib.suppress(Exception):
+            dispatch_webhook_event(
+                db,
+                hook,
+                "job.completed",
+                {
+                    "job_id": job.id,
+                    "source_id": job.source_id,
+                    "status": job.status,
+                    "accepted_count": job.accepted_count,
+                    "quarantined_count": job.quarantined_count,
+                    "duplicate_count": job.duplicate_count,
+                    "pages_fetched": job.pages_fetched,
+                },
+            )
 
 
 def save_capture_bytes(job_id: str, evidence_id: str, content: bytes) -> str:
@@ -1662,9 +1764,12 @@ def execute_collection_job(
     render_mode = str(config.get("render_mode") or "http").strip().lower()
     start_url = str(config.get("start_url") or source.base_url).strip()
     initial_url = job.next_url or start_url
-    visited: set[str] = set(
-        db.scalars(select(RawEvidence.url).where(RawEvidence.job_id == job.id)).all()
-    )
+    visited: set[str] = set()
+    for ev_url in db.scalars(select(RawEvidence.url).where(RawEvidence.job_id == job.id)).all():
+        try:
+            visited.add(canonicalize_url(ev_url, source.base_url))
+        except ValueError:
+            visited.add(ev_url)
     url_queue: deque[tuple[str, int]] = deque([(initial_url, 1)]) if initial_url else deque()
     queued_urls: set[str] = (
         {canonicalize_url(initial_url, source.base_url)} if initial_url else set()
@@ -1705,7 +1810,13 @@ def execute_collection_job(
     try:
         from app.core.proxies import fetch_with_proxy_failover
 
-        rp = load_robots_parser(client, source.base_url, allow_fixture=source.is_fixture)
+        rp = load_robots_parser(
+            client,
+            source.base_url,
+            allow_fixture=source.is_fixture,
+            db=db if http_client is None else None,
+            proxy_mode=proxy_mode,
+        )
 
         while url_queue and job.pages_fetched < max_pages:
             if not _is_attempt_still_owner(db, job.id, attempt):
@@ -1733,18 +1844,21 @@ def execute_collection_job(
                 continue
 
             if rp is not None and not rp.can_fetch("*", canonical_page):
-                had_page_error = True
-                job.error_message = f"Blocked by robots.txt: {canonical_page}"
+                msg = f"Blocked by robots.txt: {canonical_page}"
                 db.add(
                     ExecutionEvent(
                         job_id=job.id,
                         stage="fetching",
                         level="warning",
-                        message=job.error_message,
+                        message=msg,
                         details={"url": canonical_page, "depth": current_depth},
                         occurred_at=utcnow(),
                     )
                 )
+                if current_depth > 1:
+                    continue
+                had_page_error = True
+                job.error_message = msg
                 break
 
             visited.add(canonical_page)
@@ -1783,22 +1897,44 @@ def execute_collection_job(
                 if rendered_status >= 400:
                     had_page_error = True
                     job.next_url = canonical_page
-                    job.error_message = f"HTTP {rendered_status} rendering {canonical_page}"
-                    db.add(
-                        ExecutionEvent(
-                            job_id=job.id,
-                            stage="fetching",
-                            level="error",
-                            message=job.error_message,
-                            details={
-                                "url": canonical_page,
-                                "status": rendered_status,
-                                "render_mode": "js",
-                                "depth": current_depth,
-                            },
-                            occurred_at=utcnow(),
+                    wall = _detect_access_wall(rendered_html, rendered_url, rendered_status)
+                    if wall is not None:
+                        job.error_message = (
+                            f"Stopped cleanly at {wall} ({rendered_url}); no bypass attempted"
                         )
-                    )
+                        db.add(
+                            ExecutionEvent(
+                                job_id=job.id,
+                                stage=wall,
+                                level="warning",
+                                message=job.error_message,
+                                details={
+                                    "url": rendered_url,
+                                    "status": rendered_status,
+                                    "wall": wall,
+                                    "render_mode": "js",
+                                    "depth": current_depth,
+                                },
+                                occurred_at=utcnow(),
+                            )
+                        )
+                    else:
+                        job.error_message = f"HTTP {rendered_status} rendering {canonical_page}"
+                        db.add(
+                            ExecutionEvent(
+                                job_id=job.id,
+                                stage="fetching",
+                                level="error",
+                                message=job.error_message,
+                                details={
+                                    "url": canonical_page,
+                                    "status": rendered_status,
+                                    "render_mode": "js",
+                                    "depth": current_depth,
+                                },
+                                occurred_at=utcnow(),
+                            )
+                        )
                     break
             else:
                 response, used_proxy = fetch_with_proxy_failover(
@@ -1809,8 +1945,37 @@ def execute_collection_job(
                     http_client=http_client,
                     proxy_mode=proxy_mode,
                 )
+                wall = _detect_access_wall(
+                    response.text, str(response.url), response.status_code
+                )
+                if wall is not None and (
+                    response.status_code in {401, 403} or wall == "captcha_blocked"
+                ):
+                    had_page_error = True
+                    job.next_url = canonical_page
+                    job.error_message = (
+                        f"Stopped cleanly at {wall} ({response.url}); no bypass attempted"
+                    )
+                    db.add(
+                        ExecutionEvent(
+                            job_id=job.id,
+                            stage=wall,
+                            level="warning",
+                            message=job.error_message,
+                            details={
+                                "url": str(response.url),
+                                "status": response.status_code,
+                                "wall": wall,
+                                "depth": current_depth,
+                            },
+                            occurred_at=utcnow(),
+                        )
+                    )
+                    db.commit()
+                    break
+
                 backoff_retries = 0
-                while response.status_code in {429, 403} and backoff_retries < 2:
+                while response.status_code == 429 and backoff_retries < 2:
                     backoff_retries += 1
                     retry_after_hdr = response.headers.get("retry-after", "")
                     try:
@@ -1851,27 +2016,50 @@ def execute_collection_job(
                 if response.status_code >= 400:
                     had_page_error = True
                     job.next_url = canonical_page
-                    is_anti_flag = response.status_code in {429, 403}
-                    job.error_message = (
-                        f"Circuit breaker tripped on HTTP {response.status_code} at "
-                        f"{canonical_page} (checkpoint saved for resume)"
-                        if is_anti_flag
-                        else f"HTTP {response.status_code} at {canonical_page}"
+                    wall = _detect_access_wall(
+                        response.text, str(response.url), response.status_code
                     )
-                    db.add(
-                        ExecutionEvent(
-                            job_id=job.id,
-                            stage="circuit_breaker" if is_anti_flag else "fetching",
-                            level="error",
-                            message=job.error_message,
-                            details={
-                                "url": canonical_page,
-                                "status": response.status_code,
-                                "checkpoint_next_url": canonical_page,
-                            },
-                            occurred_at=utcnow(),
+                    if wall is not None:
+                        job.error_message = (
+                            f"Stopped cleanly at {wall} ({response.url}); no bypass attempted"
                         )
-                    )
+                        db.add(
+                            ExecutionEvent(
+                                job_id=job.id,
+                                stage=wall,
+                                level="warning",
+                                message=job.error_message,
+                                details={
+                                    "url": str(response.url),
+                                    "status": response.status_code,
+                                    "wall": wall,
+                                    "depth": current_depth,
+                                },
+                                occurred_at=utcnow(),
+                            )
+                        )
+                    else:
+                        is_anti_flag = response.status_code == 429
+                        job.error_message = (
+                            f"Circuit breaker tripped on HTTP {response.status_code} at "
+                            f"{canonical_page} (checkpoint saved for resume)"
+                            if is_anti_flag
+                            else f"HTTP {response.status_code} at {canonical_page}"
+                        )
+                        db.add(
+                            ExecutionEvent(
+                                job_id=job.id,
+                                stage="circuit_breaker" if is_anti_flag else "fetching",
+                                level="error",
+                                message=job.error_message,
+                                details={
+                                    "url": canonical_page,
+                                    "status": response.status_code,
+                                    "checkpoint_next_url": canonical_page,
+                                },
+                                occurred_at=utcnow(),
+                            )
+                        )
                     break
 
                 content_bytes = response.content
@@ -2053,6 +2241,8 @@ def execute_collection_job(
             )
         )
         db.commit()
+        if job.status in {JobStatus.COMPLETED.value, JobStatus.PARTIAL.value}:
+            _dispatch_job_completed_webhooks(db, job)
     except Exception as exc:
         db.rollback()
         refreshed = db.get(CollectionJob, job_id)
@@ -2175,6 +2365,10 @@ def analyze_job_drift(db: Session, job_id: str) -> dict[str, Any]:
     }
 
 
+class JobConflictError(ValueError):
+    """Raised when a state-mutating or diff operation conflicts with job status."""
+
+
 def replay_job_offline(
     db: Session,
     job_id: str,
@@ -2189,6 +2383,8 @@ def replay_job_offline(
     job = db.get(CollectionJob, job_id)
     if job is None:
         raise ValueError(f"Job not found: {job_id}")
+    if job.status == JobStatus.RUNNING.value:
+        raise JobConflictError("Cannot replay a job while it is running")
 
     clean_item_sel = item_selector.strip()
     if not clean_item_sel:
@@ -2232,6 +2428,28 @@ def replay_job_offline(
         clean_req = [f.strip() for f in required_fields if f and f.strip()]
         if clean_req:
             replay_cfg["required_fields"] = clean_req
+    replay_config_hash = compute_config_hash(replay_cfg)
+    replay_profile = db.scalar(
+        select(ProfileVersion).where(
+            ProfileVersion.source_id == job.source_id,
+            ProfileVersion.config_hash == replay_config_hash,
+        )
+    )
+    if replay_profile is None:
+        latest_ver = db.scalar(
+            select(ProfileVersion)
+            .where(ProfileVersion.source_id == job.source_id)
+            .order_by(ProfileVersion.version.desc())
+        )
+        replay_profile = ProfileVersion(
+            source_id=job.source_id,
+            version=(latest_ver.version + 1) if latest_ver else 1,
+            config_hash=replay_config_hash,
+            configuration=replay_cfg,
+            is_active=False,
+        )
+        db.add(replay_profile)
+        db.flush()
 
     replayed_evidence_count = 0
     newly_accepted_count = 0
@@ -2263,7 +2481,7 @@ def replay_job_offline(
                     QuarantinedRecord(
                         job_id=job.id,
                         raw_evidence_id=ev.id,
-                        config_hash=job.config_hash,
+                        config_hash=replay_config_hash,
                         raw_payload=item["raw"],
                         problems=item["problems"],
                         captured_at=utcnow(),
@@ -2287,7 +2505,7 @@ def replay_job_offline(
                     job_id=job.id,
                     raw_evidence_id=ev.id,
                     source_id=job.source_id,
-                    config_hash=job.config_hash,
+                    config_hash=replay_config_hash,
                     deduplication_key=dedup_key,
                     url=str(normalized.get("url") or ev.url),
                     payload=normalized,
@@ -2314,6 +2532,8 @@ def replay_job_offline(
         )
         or 0
     )
+    job.profile_version_id = replay_profile.id
+    job.config_hash = replay_config_hash
     job.accepted_count = total_accepted
     job.quarantined_count = total_quarantined
     if total_accepted > 0 and total_quarantined == 0:

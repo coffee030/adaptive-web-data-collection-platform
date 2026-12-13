@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-2.5-flash"
     llm_base_url: str = "https://api.openai.com/v1"
     youtube_api_key: str = ""
+    webhook_signing_secret: str = "harbourline-core-v7-webhook-secret"
 
 
 settings = Settings()

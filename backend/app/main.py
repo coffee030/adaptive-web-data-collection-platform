@@ -5,7 +5,6 @@ import httpx
 import redis
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -399,8 +398,8 @@ class CopilotChatRequest(BaseModel):
 
 
 class _InternalAsgiTransport(httpx.BaseTransport):
-    def __init__(self, target_app: FastAPI) -> None:
-        self._client = TestClient(target_app)
+    def __init__(self, target_app: FastAPI, test_client_cls: Any) -> None:
+        self._client = test_client_cls(target_app)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.raw_path.decode("ascii")
@@ -444,8 +443,15 @@ def copilot_chat(
 
     raw_token = extract_token(request, authorization) or ""
     is_testclient = (request.url.hostname or "") == "testserver"
-    transport = _InternalAsgiTransport(app) if is_testclient else None
-    base_url = "http://internal-mcp" if is_testclient else "http://127.0.0.1:8000"
+    transport = None
+    if is_testclient:
+        from fastapi.testclient import TestClient
+
+        transport = _InternalAsgiTransport(app, TestClient)
+        base_url = "http://internal-mcp"
+    else:
+        derived_base = str(request.base_url).rstrip("/") if request.base_url else ""
+        base_url = derived_base or "http://127.0.0.1:8000"
     try:
         scoped = ScopedPlatformClient(
             base_url=base_url,
