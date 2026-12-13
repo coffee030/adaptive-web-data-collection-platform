@@ -505,6 +505,7 @@ def test_optional_youtube_api_key_and_seamless_fallback(
 
     # API key must never leak in RawEvidence.url
     evs = db_session.query(RawEvidence).filter(RawEvidence.job_id == job1.id).all()
+    assert len(evs) > 0, "Expected at least one RawEvidence row for job1"
     assert all(secret_yt_key not in ev.url for ev in evs)
 
     # Seamless fallback to public scraper when YouTube Data API returns 403 quotaExceeded

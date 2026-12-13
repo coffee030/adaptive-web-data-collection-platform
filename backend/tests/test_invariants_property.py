@@ -132,6 +132,7 @@ def test_qualify_commercial_evidence_strict_track_b_gate() -> None:
     assert eligible_ids == expected_eligible_ids
     assert eligible_ids.isdisjoint(excluded_ids)
     assert len(eligible_ids) + len(excluded_ids) == len(rows)
+    assert len(excluded) > 0, "Expected at least one excluded commercial evidence item"
     assert all(item["reasons"] for item in excluded)
 
 

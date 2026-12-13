@@ -438,7 +438,9 @@ def test_v23_regression_comma_in_kol_name_negative_hkd_and_fixture_exclusion(
         # Core jobs & telemetry exclude fixture jobs when include_fixtures=false
         jobs_res = op_client.get("/api/core/jobs", params={"include_fixtures": "false"})
         assert jobs_res.status_code == 200
-        assert all(j["is_fixture"] is False for j in jobs_res.json())
+        non_fixture_jobs = jobs_res.json()
+        assert len(non_fixture_jobs) > 0, "Expected at least one non-fixture job"
+        assert all(j["is_fixture"] is False for j in non_fixture_jobs)
 
         tel_res = op_client.get("/api/core/telemetry/overview")
         assert tel_res.status_code == 200

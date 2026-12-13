@@ -389,6 +389,7 @@ def test_track_b_bulk_csv_import_validation_isolation_and_dp_integration(
         )
         assert cross_res.status_code == 404
         skincare_ev = client.get("/api/harbourline/evidence").json()
+        assert len(skincare_ev) > 0, "Expected seeded skincare commercial evidence rows"
         assert all(ev["creator_name"] != "TST Bakery Guide" for ev in skincare_ev)
 
         # Operator denied (403)
