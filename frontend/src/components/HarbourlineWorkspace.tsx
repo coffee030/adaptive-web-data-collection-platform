@@ -183,6 +183,14 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [lookalikeSeed, setLookalikeSeed] = useState<string>("");
   const [lookalikeLoading, setLookalikeLoading] = useState(false);
   const [lookalikeResults, setLookalikeResults] = useState<LookalikeCreator[]>([]);
+  const [showStickyPickBar, setShowStickyPickBar] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => setShowStickyPickBar(window.scrollY > 260);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   useEffect(() => {
     const timersMap = pendingUndoRef.current;
@@ -2011,8 +2019,8 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         />
       )}
 
-      {/* Sticky Floating Bottom Action Bar when Creators are Picked */}
-      {report && pickedNames.length > 0 && nav === "discover" && !activeKol && (
+      {/* Sticky Floating Bottom Action Bar (appears once scrolled into cards) */}
+      {report && pickedNames.length > 0 && nav === "discover" && !activeKol && showStickyPickBar && (
         <div className="fixed bottom-4 left-1/2 z-40 w-[calc(100%-2rem)] max-w-4xl -translate-x-1/2">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl sm:rounded-full border border-black/15 bg-[#141413]/95 px-5 py-3 text-xs text-white shadow-2xl backdrop-blur-xl">
             <div className="flex flex-wrap items-center gap-2">

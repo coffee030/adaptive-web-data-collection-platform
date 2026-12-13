@@ -1716,10 +1716,10 @@ export function DiscoverTab({
                 <span className="mr-1 font-medium text-[#6E6E73]">{pick("Size:", "規模:")}</span>
                 {[
                   { id: "all" as const, en: "All Sizes", zh: "全部" },
-                  { id: "nano" as const, en: "Nano", zh: "Nano" },
-                  { id: "micro" as const, en: "Micro", zh: "Micro" },
-                  { id: "mid" as const, en: "Mid", zh: "Mid" },
-                  { id: "macro" as const, en: "Macro", zh: "Macro" },
+                  { id: "nano" as const, en: "Nano", zh: "奈米" },
+                  { id: "micro" as const, en: "Micro", zh: "微網紅" },
+                  { id: "mid" as const, en: "Mid", zh: "中型" },
+                  { id: "macro" as const, en: "Macro", zh: "大型" },
                 ].map((opt) => (
                   <button
                     key={opt.id}

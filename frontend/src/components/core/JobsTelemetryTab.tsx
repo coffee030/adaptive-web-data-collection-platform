@@ -131,16 +131,36 @@ function isNeedsAttention(j: JobItem): boolean {
   return j.status === "failed" || j.status === "partial" || j.quarantined_count > 0;
 }
 
+function formatJobStatusLabel(status: string, pick: (en: string, zh: string) => string): string {
+  const s = status.trim().toLowerCase();
+  if (s === "completed") return pick("Completed", "已完成");
+  if (s === "partial") return pick("Partial", "部分完成");
+  if (s === "running") return pick("Running", "進行中");
+  if (s === "queued") return pick("Queued", "排隊中");
+  if (s === "paused") return pick("Paused", "已暫停");
+  if (s === "failed") return pick("Failed", "失敗");
+  if (s === "cancelled") return pick("Cancelled", "已取消");
+  return status;
+}
+
 function buildReadableJobLabel(j: JobItem | undefined, fallbackId: string): string {
   if (!j) return fallbackId;
   const target = (j.target_label || "").trim();
   if (target && /^https?:\/\//i.test(target)) {
     const { host } = formatDisplayUrl(target);
-    return host.length > 18 ? `${host.slice(0, 16)}…` : host;
+    return host.length > 16 ? `${host.slice(0, 14)}…` : host;
+  }
+  const kwMatch = /(?:關鍵字|keyword)[：:]\s*([^\(（]+)/i.exec(target);
+  if (kwMatch && kwMatch[1]) {
+    const kw = kwMatch[1].trim();
+    return kw.length > 12 ? `${kw.slice(0, 11)}…` : kw;
+  }
+  if (target) {
+    return target.length > 14 ? `${target.slice(0, 12)}…` : target;
   }
   const src = (j.source_name || "").replace(/^Custom:\s*/i, "").trim();
   if (src) {
-    return src.length > 16 ? `${src.slice(0, 14)}…` : src;
+    return src.length > 14 ? `${src.slice(0, 12)}…` : src;
   }
   return fallbackId;
 }
@@ -524,7 +544,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                       {j.source_name || j.id.slice(0, 8)}
                     </span>
                     <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusPillTone(j.status)}`}>
-                      {j.status}
+                      {formatJobStatusLabel(j.status, pick)}
                     </span>
                   </div>
                   <div className="mt-1 truncate text-[11px] text-[#6E6E73]">{j.target_label || "—"}</div>
@@ -914,7 +934,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                         }}
                         className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 text-[11px] font-medium"
                       >
-                        <ArrowUpDown className="h-3 w-3" /> {recordSortKey}
+                        <ArrowUpDown className="h-3 w-3" />{" "}
+                        {recordSortKey === "title" ? pick("Title", "標題") : pick("Time", "時間")}
                       </button>
                       <button
                         type="button"
@@ -1252,8 +1273,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                               className="h-2.5 w-2.5 shrink-0 rounded-full"
                               style={{ backgroundColor: statusChartColor(entry.name, i) }}
                             />
-                            <span className="truncate font-medium capitalize text-[#111113]">
-                              {entry.name}
+                            <span className="truncate font-medium text-[#111113]">
+                              {formatJobStatusLabel(entry.name, pick)}
                             </span>
                           </div>
                           <span className="shrink-0 font-mono text-[11px] text-[#6E6E73] tabular-nums">

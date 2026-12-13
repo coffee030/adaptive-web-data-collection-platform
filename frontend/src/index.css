@@ -1,13 +1,61 @@
 @import "tailwindcss";
 
+:root {
+  /* Refero Editorial Studio Tokens (Harbourline) */
+  --ref-alabaster: #faf9f5;
+  --ref-surface: rgba(255, 255, 255, 0.96);
+  --ref-surface-muted: #f5f3ec;
+  --ref-ink: #141413;
+  --ref-ink-secondary: #52524e;
+  --ref-ink-muted: #6e6e73;
+  --ref-hairline: #e7e5e0;
+  --ref-hairline-strong: #d6d3cc;
+  --ref-shadow-card:
+    0 1px 2px rgba(20, 20, 19, 0.03),
+    0 12px 32px -18px rgba(20, 20, 19, 0.09);
+  --ref-shadow-card-hover:
+    0 4px 12px rgba(20, 20, 19, 0.05),
+    0 20px 44px -20px rgba(20, 20, 19, 0.14);
+
+  /* Apple Light Ceramic Bento Tokens (Collection Core) */
+  --cer-canvas: #f5f5f7;
+  --cer-surface: rgba(255, 255, 255, 0.92);
+  --cer-surface-muted: #f0f0f5;
+  --cer-ink: #1d1d1f;
+  --cer-ink-muted: #6e6e73;
+  --cer-border: rgba(15, 23, 42, 0.08);
+  --cer-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 18px 42px -24px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
 @layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
   body {
     font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: var(--ref-alabaster);
+    color: var(--ref-ink);
   }
+
   code,
   pre,
   .font-mono {
     font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid rgba(37, 99, 235, 0.45);
+    outline-offset: 2px;
   }
 }
 
@@ -15,37 +63,71 @@
   font-family: "Instrument Serif", Georgia, "Times New Roman", serif;
 }
 
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
 /* Harbourline Editorial Studio + Bento Craft */
 .editorial-canvas {
-  background-color: #faf9f5;
+  background-color: var(--ref-alabaster);
   background-image:
-    radial-gradient(at 15% 5%, rgba(217, 119, 6, 0.05) 0px, transparent 50%),
-    radial-gradient(at 85% 0%, rgba(37, 99, 235, 0.05) 0px, transparent 48%);
-  color: #141413;
+    radial-gradient(at 12% 4%, rgba(217, 119, 6, 0.05) 0px, transparent 48%),
+    radial-gradient(at 88% 0%, rgba(37, 99, 235, 0.05) 0px, transparent 46%);
+  color: var(--ref-ink);
 }
 
 .editorial-card {
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid #e7e5e0;
+  background: var(--ref-surface);
+  border: 1px solid var(--ref-hairline);
   border-radius: 24px;
-  box-shadow: 0 10px 30px -16px rgba(20, 20, 19, 0.08);
+  box-shadow: var(--ref-shadow-card);
+  transition:
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease,
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.editorial-card-interactive:hover {
+  border-color: var(--ref-hairline-strong);
+  box-shadow: var(--ref-shadow-card-hover);
+  transform: translateY(-1px);
+}
+
+.editorial-inset {
+  background: var(--ref-surface-muted);
+  border: 1px solid var(--ref-hairline);
+  border-radius: 16px;
+}
+
+.editorial-shell-header {
+  background: rgba(250, 249, 245, 0.84);
+  backdrop-filter: blur(20px) saturate(1.4);
+  border-bottom: 1px solid rgba(20, 20, 19, 0.07);
 }
 
 /* Collection Core: Apple Light Ceramic Bento Craft */
 .core-bento-canvas {
-  background-color: #f5f5f7;
+  background-color: var(--cer-canvas);
   background-image:
     radial-gradient(at 12% 4%, rgba(56, 189, 248, 0.07) 0px, transparent 45%),
     radial-gradient(at 88% 8%, rgba(16, 185, 129, 0.06) 0px, transparent 42%);
-  color: #1d1d1f;
+  color: var(--cer-ink);
+}
+
+.ceramic-shell-header {
+  background: rgba(245, 245, 247, 0.84);
+  backdrop-filter: blur(22px) saturate(1.5);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
 }
 
 .apple-bento {
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--cer-surface);
   backdrop-filter: blur(20px);
-  border: 1px solid rgba(15, 23, 42, 0.07);
+  border: 1px solid var(--cer-border);
   border-radius: 28px;
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.04),
-    0 18px 40px -24px rgba(15, 23, 42, 0.14);
+  box-shadow: var(--cer-shadow);
+  transition:
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease,
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }

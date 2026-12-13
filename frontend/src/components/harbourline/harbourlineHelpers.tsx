@@ -210,9 +210,28 @@ export function formatCompactViews(views: number | null | undefined, pick: PickF
 /** Format ISO or raw published_at date into short calm localized label. */
 export function formatVideoDate(raw: string | null | undefined, pick?: PickFn): string {
   if (!raw) return "—";
-  const parsed = Date.parse(raw);
+  const trimmed = raw.trim();
+  const zhRelMatch = /^(\d+)\s*(年|個月|月|週|星期|日|天|小時|分鐘)前$/.exec(trimmed);
+  if (zhRelMatch) {
+    const n = zhRelMatch[1];
+    const unit = zhRelMatch[2];
+    const enUnit =
+      unit === "年"
+        ? "y"
+        : unit === "個月" || unit === "月"
+          ? "mo"
+          : unit === "週" || unit === "星期"
+            ? "w"
+            : unit === "日" || unit === "天"
+              ? "d"
+              : unit === "小時"
+                ? "h"
+                : "m";
+    return pick ? pick(`${n}${enUnit} ago`, trimmed) : `${n}${enUnit} ago`;
+  }
+  const parsed = Date.parse(trimmed);
   if (Number.isNaN(parsed)) {
-    return raw.length > 14 ? raw.slice(0, 14) : raw;
+    return trimmed.length > 14 ? trimmed.slice(0, 14) : trimmed;
   }
   const diffDays = Math.max(0, Math.floor((Date.now() - parsed) / 86_400_000));
   if (diffDays === 0) return pick ? pick("Today", "今日") : "Today";

@@ -1375,8 +1375,9 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
               }`}
             />
             <span className="tabular-nums">
-              {workerCtrl ? onlineWorkerCount : "—"} {pick("Workers", "Workers")} · {healthyProxyCount}/{proxies.length}{" "}
-              {pick("Proxies Online", "代理線上")}
+              {workerCtrl ? onlineWorkerCount : "—"}{" "}
+              {onlineWorkerCount === 1 ? pick("Worker", "個執行器") : pick("Workers", "個執行器")} ·{" "}
+              {healthyProxyCount}/{proxies.length} {pick("Proxies Online", "代理線上")}
             </span>
           </button>
 
