@@ -152,6 +152,13 @@ def _extract_value_from_element(el: Any, kind: str, page_url: str) -> str | None
                 return t_attr
         return text or None
 
+    if kind == "price":
+        if text:
+            match = _PRICE_RE.search(text)
+            if match:
+                return match.group(0).strip()
+        return text or None
+
     return text or None
 
 
@@ -246,6 +253,8 @@ def _score_candidate_for_field(
 
     if score > 0 and is_leaf_like:
         score += 5.0
+    if score > 0 and len(el_children) == 0:
+        score += 18.0
     return score, val
 
 
