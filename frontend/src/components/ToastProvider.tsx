@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 
@@ -37,11 +37,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [dismiss]
   );
 
-  const api: ToastApi = {
-    success: (title, detail) => push("success", title, detail),
-    info: (title, detail) => push("info", title, detail),
-    error: (title, detail) => push("error", title, detail),
-  };
+  const api = useMemo<ToastApi>(
+    () => ({
+      success: (title, detail) => push("success", title, detail),
+      info: (title, detail) => push("info", title, detail),
+      error: (title, detail) => push("error", title, detail),
+    }),
+    [push]
+  );
 
   return (
     <ToastContext.Provider value={api}>

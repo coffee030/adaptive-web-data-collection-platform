@@ -87,7 +87,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
                 className="flex w-full items-center justify-between rounded-2xl px-3 py-2.5 text-left text-xs transition hover:bg-black/[0.04] cursor-pointer"
               >
                 <div className="flex items-center gap-2.5">
-                  {act.group === "AI Agent" ? (
+                  {act.group === "AI Copilot" || act.group === "AI Agent" ? (
                     <Bot className="h-3.5 w-3.5 text-[#141413]" />
                   ) : act.group === "Collection Core" ? (
                     <Terminal className="h-3.5 w-3.5 text-sky-600" />

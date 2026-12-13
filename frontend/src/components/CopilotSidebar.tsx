@@ -90,6 +90,7 @@ export function CopilotSidebar({ open, onClose, user }: CopilotSidebarProps) {
   const { pick } = useI18n();
   const isCore = user.allowed_workspaces.includes("core");
   const [tools, setTools] = useState<CopilotToolSpec[]>([]);
+  const [toolsError, setToolsError] = useState<string | null>(null);
   const [llmMeta, setLlmMeta] = useState<{
     configured: boolean;
     provider: string;
@@ -99,9 +100,27 @@ export function CopilotSidebar({ open, onClose, user }: CopilotSidebarProps) {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+
+  useEffect(() => {
+    setTurns([]);
+    setInput("");
+    setToolsError(null);
+  }, [user.username]);
 
   useEffect(() => {
     if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    setToolsError(null);
     api
       .copilotTools()
       .then((res) => {
@@ -112,7 +131,13 @@ export function CopilotSidebar({ open, onClose, user }: CopilotSidebarProps) {
           model: res.model,
         });
       })
-      .catch(() => {});
+      .catch((err) => {
+        setToolsError(
+          err instanceof Error
+            ? err.message
+            : pickRef.current("Failed to load AI Copilot tools", "無法載入 AI 助手工具")
+        );
+      });
   }, [open]);
 
   useEffect(() => {
@@ -195,8 +220,14 @@ export function CopilotSidebar({ open, onClose, user }: CopilotSidebarProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[2px]">
-      <div className="flex h-full w-full max-w-md flex-col border-l border-black/10 bg-white/95 text-[#141413] shadow-2xl backdrop-blur-xl">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-md flex-col border-l border-black/10 bg-white/95 text-[#141413] shadow-2xl backdrop-blur-xl"
+      >
         <div className="flex items-center justify-between border-b border-black/[0.07] px-5 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-[#141413] text-white">
@@ -205,7 +236,11 @@ export function CopilotSidebar({ open, onClose, user }: CopilotSidebarProps) {
             <div>
               <div className="flex items-center gap-1.5 text-sm font-semibold">
                 {pick("AI Agent", "AI 智能代理")}
-                <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
+                <span
+                  className={`inline-block h-2 w-2 rounded-full ${
+                    llmMeta?.configured ? "bg-emerald-500" : "bg-amber-500"
+                  }`}
+                />
               </div>
               <div className="text-[11px] text-[#6E6E73]">
                 {llmMeta?.configured
@@ -227,6 +262,11 @@ export function CopilotSidebar({ open, onClose, user }: CopilotSidebarProps) {
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {toolsError && (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+              {toolsError}
+            </div>
+          )}
           {turns.length === 0 && (
             <div className="space-y-4 pt-4">
               <div className="text-center">

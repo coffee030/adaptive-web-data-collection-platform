@@ -6,28 +6,14 @@
   --ref-surface: rgba(255, 255, 255, 0.96);
   --ref-surface-muted: #f5f3ec;
   --ref-ink: #141413;
-  --ref-ink-secondary: #52524e;
-  --ref-ink-muted: #6e6e73;
   --ref-hairline: #e7e5e0;
-  --ref-hairline-strong: #d6d3cc;
   --ref-shadow-card:
     0 1px 2px rgba(20, 20, 19, 0.03),
     0 12px 32px -18px rgba(20, 20, 19, 0.09);
-  --ref-shadow-card-hover:
-    0 4px 12px rgba(20, 20, 19, 0.05),
-    0 20px 44px -20px rgba(20, 20, 19, 0.14);
 
   /* Apple Light Ceramic Bento Tokens (Collection Core) */
   --cer-canvas: #f5f5f7;
-  --cer-surface: rgba(255, 255, 255, 0.92);
-  --cer-surface-muted: #f0f0f5;
   --cer-ink: #1d1d1f;
-  --cer-ink-muted: #6e6e73;
-  --cer-border: rgba(15, 23, 42, 0.08);
-  --cer-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.04),
-    0 18px 42px -24px rgba(15, 23, 42, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
 @layer base {
@@ -87,12 +73,6 @@
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.editorial-card-interactive:hover {
-  border-color: var(--ref-hairline-strong);
-  box-shadow: var(--ref-shadow-card-hover);
-  transform: translateY(-1px);
-}
-
 .editorial-inset {
   background: var(--ref-surface-muted);
   border: 1px solid var(--ref-hairline);
@@ -118,16 +98,4 @@
   background: rgba(245, 245, 247, 0.84);
   backdrop-filter: blur(22px) saturate(1.5);
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
-}
-
-.apple-bento {
-  background: var(--cer-surface);
-  backdrop-filter: blur(20px);
-  border: 1px solid var(--cer-border);
-  border-radius: 28px;
-  box-shadow: var(--cer-shadow);
-  transition:
-    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 200ms ease,
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }

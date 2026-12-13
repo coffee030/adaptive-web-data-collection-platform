@@ -1,10 +1,10 @@
 import {
-  ApiError,
   type CommercialEvidenceItem,
   type DecisionReport,
   type KolRecommendationItem,
   type SimulatedPlanResponse,
 } from "./api";
+import { ApiError, requestJson } from "./request";
 
 export interface KolRecommendationV6 extends KolRecommendationItem {
   fit_score?: number;
@@ -122,31 +122,19 @@ export class CsvImportApiError extends ApiError {
   }
 }
 
-async function v6Request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+function v6Request<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestJson<T>(path, init, (status, data) => {
     const detail = data?.detail;
     if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-      throw new CsvImportApiError(
-        res.status,
-        String(detail.message || `Request failed (${res.status})`),
-        Array.isArray(detail.errors) ? (detail.errors as TrackBCsvImportError[]) : []
+      const obj = detail as Record<string, unknown>;
+      return new CsvImportApiError(
+        status,
+        String(obj.message || `Request failed (${status})`),
+        Array.isArray(obj.errors) ? (obj.errors as TrackBCsvImportError[]) : []
       );
     }
-    throw new ApiError(res.status, typeof detail === "string" ? detail : `Request failed (${res.status})`);
-  }
-  return data as T;
+    return null;
+  });
 }
 
 export const harbourlineV6Api = {
@@ -260,20 +248,97 @@ export interface OutreachContext {
   campaignBudgetHkd: number;
 }
 
-function formatGoalLabel(goal: string, lang: OutreachLanguage): string {
-  const g = goal.trim().toLowerCase();
-  if (lang === "yue") {
-    if (g === "conversions") return "帶動產品銷售轉化";
-    if (g === "awareness") return "提升香港品牌曝光與口碑";
-    if (g === "store_visits") return "吸引客人親臨門市體驗";
-    if (g === "product_launch") return "新品登場搶先試用宣傳";
-    return goal.trim() || "品牌合作推廣";
+export type GoalLabelStyle = "label" | "phrase";
+
+const GOAL_LABELS: Record<
+  string,
+  { labelEn: string; labelZh: string; phraseEn: string; phraseYue: string }
+> = {
+  conversions: {
+    labelEn: "Sales / Conversions",
+    labelZh: "銷售轉化",
+    phraseEn: "drive direct sales & conversions",
+    phraseYue: "帶動產品銷售轉化",
+  },
+  conversion: {
+    labelEn: "Sales / Conversions",
+    labelZh: "銷售轉化",
+    phraseEn: "drive direct sales & conversions",
+    phraseYue: "帶動產品銷售轉化",
+  },
+  awareness: {
+    labelEn: "Brand Awareness",
+    labelZh: "品牌曝光",
+    phraseEn: "build HK brand awareness & reach",
+    phraseYue: "提升香港品牌曝光與口碑",
+  },
+  brand_awareness: {
+    labelEn: "Brand Awareness",
+    labelZh: "品牌曝光",
+    phraseEn: "build HK brand awareness & reach",
+    phraseYue: "提升香港品牌曝光與口碑",
+  },
+  leads: {
+    labelEn: "Inquiries / Leads",
+    labelZh: "查詢 / 潛在客戶",
+    phraseEn: "generate qualified HK inquiries & leads",
+    phraseYue: "吸納香港潛在客戶及查詢",
+  },
+  lead_generation: {
+    labelEn: "Inquiries / Leads",
+    labelZh: "查詢 / 潛在客戶",
+    phraseEn: "generate qualified HK inquiries & leads",
+    phraseYue: "吸納香港潛在客戶及查詢",
+  },
+  traffic: {
+    labelEn: "Store / Site Visits",
+    labelZh: "門市 / 網站訪客",
+    phraseEn: "drive local HK store & website visits",
+    phraseYue: "吸引香港客人親臨門市及瀏覽網站",
+  },
+  store_visits: {
+    labelEn: "Store / Site Visits",
+    labelZh: "門市 / 網站訪客",
+    phraseEn: "drive local HK store footfall",
+    phraseYue: "吸引客人親臨門市體驗",
+  },
+  site_visits: {
+    labelEn: "Store / Site Visits",
+    labelZh: "門市 / 網站訪客",
+    phraseEn: "drive local HK site & store visits",
+    phraseYue: "吸引客人瀏覽網站及親臨門市",
+  },
+  product_launch: {
+    labelEn: "Product Launch",
+    labelZh: "新品發佈",
+    phraseEn: "launch our new product in Hong Kong",
+    phraseYue: "新品登場搶先試用宣傳",
+  },
+};
+
+/** Map raw objective slugs into plain advertiser labels or outreach copy phrases. */
+export function formatGoalLabel(
+  goal: string | null | undefined,
+  pickOrLang: ((en: string, zh: string) => string) | OutreachLanguage,
+  style: GoalLabelStyle = "label"
+): string {
+  const key = (goal ?? "").trim().toLowerCase();
+  const entry = GOAL_LABELS[key];
+  const choose =
+    typeof pickOrLang === "function"
+      ? pickOrLang
+      : (en: string, zh: string) => (pickOrLang === "yue" ? zh : en);
+
+  if (entry) {
+    return style === "phrase"
+      ? choose(entry.phraseEn, entry.phraseYue)
+      : choose(entry.labelEn, entry.labelZh);
   }
-  if (g === "conversions") return "drive direct sales & conversions";
-  if (g === "awareness") return "build HK brand awareness & reach";
-  if (g === "store_visits") return "drive local HK store footfall";
-  if (g === "product_launch") return "launch our new product in Hong Kong";
-  return goal.trim() || "collaborate on a brand campaign";
+  const raw = (goal ?? "").trim();
+  if (raw) return raw;
+  return style === "phrase"
+    ? choose("collaborate on a brand campaign", "品牌合作推廣")
+    : choose("Sales / Conversions", "銷售轉化");
 }
 
 export function buildOutreachDraft(
@@ -289,7 +354,7 @@ export function buildOutreachDraft(
         ? "優惠定價"
         : "competitive HK pricing";
   const videoTitle = ctx.recentVideoTitle?.trim() || (lang === "yue" ? "你近期的分享" : "your recent video");
-  const goalText = formatGoalLabel(ctx.campaignGoal, lang);
+  const goalText = formatGoalLabel(ctx.campaignGoal, lang, "phrase");
   const creatorFee = `HK$${Math.round(ctx.creatorQuoteHkd).toLocaleString("en-HK")}`;
   const campaignBudget = `HK$${Math.round(ctx.campaignBudgetHkd).toLocaleString("en-HK")}`;
 

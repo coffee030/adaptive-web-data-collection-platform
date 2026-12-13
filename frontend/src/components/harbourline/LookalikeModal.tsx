@@ -137,6 +137,7 @@ export function LookalikeModal({
                   <Button
                     size="sm"
                     variant={inCrm ? "secondary" : "primary"}
+                    disabled={inCrm}
                     onClick={() => void onAddToPipeline(peer)}
                     className="rounded-full"
                   >

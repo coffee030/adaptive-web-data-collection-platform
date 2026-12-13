@@ -1,4 +1,4 @@
-import { FormEvent, Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { FormEvent, Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -19,7 +19,6 @@ import { Button, Card, Input } from "./components/ui";
 import {
   api,
   ApiError,
-  type CampaignItem,
   type CoreOverview,
   type HealthStatus,
   type UserProfile,
@@ -155,15 +154,18 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [coreOverview, setCoreOverview] = useState<CoreOverview | null>(null);
   const [accessDeniedMessage, setAccessDeniedMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [agentOpen, setAgentOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!user) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -171,7 +173,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [user]);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -187,25 +189,19 @@ export default function App() {
       setActionError(null);
       if (target === "harbourline") {
         if (!profile.allowed_workspaces.includes("harbourline")) {
-          setCampaigns([]);
           setAccessDeniedMessage(
-            pick(
+            pickRef.current(
               "Harbourline is scoped to brand company accounts.",
               "Harbourline 僅限品牌公司帳戶存取。"
             )
           );
           return;
         }
-        try {
-          setCampaigns(await api.listCampaigns());
-        } catch (err) {
-          setActionError(err instanceof ApiError ? err.message : "Failed to load campaigns");
-        }
       } else {
         if (!profile.allowed_workspaces.includes("core")) {
           setCoreOverview(null);
           setAccessDeniedMessage(
-            pick(
+            pickRef.current(
               "Collection Core is scoped to operators and administrators.",
               "Collection Core 僅限數據採集操作員及管理員存取。"
             )
@@ -219,7 +215,7 @@ export default function App() {
         }
       }
     },
-    [pick]
+    []
   );
 
   useEffect(() => {
@@ -260,10 +256,11 @@ export default function App() {
   const handleLogout = async () => {
     await api.logout().catch(() => {});
     setUser(null);
-    setCampaigns([]);
     setCoreOverview(null);
     setAccessDeniedMessage(null);
     setActionError(null);
+    setAgentOpen(false);
+    setPaletteOpen(false);
     toast.info(pick("Signed out", "已登出帳號"));
   };
 
@@ -659,12 +656,7 @@ export default function App() {
         ) : (
           <Suspense fallback={<WorkspaceSkeleton />}>
             {activeWorkspace === "harbourline" ? (
-              <HarbourlineWorkspace
-                user={user}
-                campaigns={campaigns}
-                onCampaignCreated={(created) => setCampaigns((prev) => [created, ...prev])}
-                onError={setActionError}
-              />
+              <HarbourlineWorkspace user={user} onError={setActionError} />
             ) : (
               <CollectionCoreWorkspace overview={coreOverview} onError={setActionError} />
             )}

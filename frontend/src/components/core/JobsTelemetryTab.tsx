@@ -100,6 +100,7 @@ export interface JobsTelemetryTabProps {
   setRecordSearch: (val: string) => void;
   recordSortKey: "captured_at" | "title";
   setRecordSortKey: Dispatch<SetStateAction<"captured_at" | "title">>;
+  recordSortDir: "asc" | "desc";
   setRecordSortDir: Dispatch<SetStateAction<"asc" | "desc">>;
   recordsViewMode: "table" | "cards";
   setRecordsViewMode: Dispatch<SetStateAction<"table" | "cards">>;
@@ -198,6 +199,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
     setRecordSearch,
     recordSortKey,
     setRecordSortKey,
+    recordSortDir,
     setRecordSortDir,
     recordsViewMode,
     setRecordsViewMode,
@@ -235,6 +237,15 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
     setShowHealthyReplay(false);
     setShowTechMeta(false);
   }, [selectedJobId]);
+
+  useEffect(() => {
+    if (!evidenceModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setEvidenceModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [evidenceModal, setEvidenceModal]);
 
   useEffect(() => {
     const suggested = jobDrift?.suggested_recipe;
@@ -322,6 +333,12 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
   );
 
   const activeInspected = inspected && inspected.job.id === selectedJobId ? inspected : null;
+  const activeJobDiff =
+    jobDiff && activeInspected && jobDiff.job_id === activeInspected.job.id ? jobDiff : null;
+  const activeReplayResult =
+    replayResult && activeInspected && replayResult.job_id === activeInspected.job.id
+      ? replayResult
+      : null;
 
   return (
     <div className="space-y-5">
@@ -631,7 +648,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                     <span
                       className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${statusPillTone(activeInspected.job.status)}`}
                     >
-                      {activeInspected.job.status}
+                      {formatJobStatusLabel(activeInspected.job.status, pick)}
                     </span>
                     <button
                       type="button"
@@ -867,16 +884,16 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                   );
                 })()}
 
-              {replayResult && (
+              {activeReplayResult && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
                   <span className="font-medium">
                     {pick(
-                      `Offline replay finished: +${replayResult.newly_accepted_count} rescued, ${replayResult.remaining_quarantined_count} remaining quarantined.`,
-                      `離線重放完成：救回 +${replayResult.newly_accepted_count} 筆，剩餘隔離 ${replayResult.remaining_quarantined_count} 筆。`
+                      `Offline replay finished: +${activeReplayResult.newly_accepted_count} rescued, ${activeReplayResult.remaining_quarantined_count} remaining quarantined.`,
+                      `離線重放完成：救回 +${activeReplayResult.newly_accepted_count} 筆，剩餘隔離 ${activeReplayResult.remaining_quarantined_count} 筆。`
                     )}
                   </span>
                   <span className="rounded-full bg-emerald-700 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-white">
-                    network_requests_made: {replayResult.network_requests_made}
+                    network_requests_made: {activeReplayResult.network_requests_made}
                   </span>
                 </div>
               )}
@@ -889,8 +906,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                     {
                       id: "diff",
                       label: `${pick("Diff", "差異比對")}${
-                        jobDiff?.has_previous
-                          ? ` (+${jobDiff.summary.added_count}/~${jobDiff.summary.changed_count})`
+                        activeJobDiff?.has_previous
+                          ? ` (+${activeJobDiff.summary.added_count}/~${activeJobDiff.summary.changed_count}/-${activeJobDiff.summary.removed_count})`
                           : ""
                       }`,
                     },
@@ -930,12 +947,20 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                         type="button"
                         onClick={() => {
                           setRecordSortKey((k) => (k === "title" ? "captured_at" : "title"));
-                          setRecordSortDir((d) => (d === "asc" ? "desc" : "asc"));
                         }}
                         className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 text-[11px] font-medium"
+                        title={pick("Switch sort field", "切換排序欄位")}
                       >
                         <ArrowUpDown className="h-3 w-3" />{" "}
                         {recordSortKey === "title" ? pick("Title", "標題") : pick("Time", "時間")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRecordSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 font-mono text-[11px] font-medium"
+                        title={pick("Toggle sort direction", "切換升冪/降冪")}
+                      >
+                        {recordSortDir === "asc" ? "↑" : "↓"}
                       </button>
                       <button
                         type="button"
@@ -1008,21 +1033,21 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                     <div className="py-8 text-center text-xs text-[#6E6E73]">
                       <Loader2 className="mx-auto h-4 w-4 animate-spin" />
                     </div>
-                  ) : jobDiff?.has_previous ? (
+                  ) : activeJobDiff?.has_previous ? (
                     <>
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/70 p-3 text-xs">
                         <div className="flex flex-wrap items-center gap-2 tabular-nums">
                           <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 font-medium text-emerald-700">
-                            +{jobDiff.summary.added_count} {pick("Added", "新增")}
+                            +{activeJobDiff.summary.added_count} {pick("Added", "新增")}
                           </span>
                           <span className="rounded-full bg-amber-50 px-2.5 py-0.5 font-medium text-amber-700">
-                            ~{jobDiff.summary.changed_count} {pick("Changed", "異動")}
+                            ~{activeJobDiff.summary.changed_count} {pick("Changed", "異動")}
                           </span>
                           <span className="rounded-full bg-rose-50 px-2.5 py-0.5 font-medium text-rose-700">
-                            -{jobDiff.summary.removed_count} {pick("Removed", "移除")}
+                            -{activeJobDiff.summary.removed_count} {pick("Removed", "移除")}
                           </span>
                         </div>
-                        {(jobDiff.summary.added_count > 0 || jobDiff.summary.changed_count > 0) && (
+                        {(activeJobDiff.summary.added_count > 0 || activeJobDiff.summary.changed_count > 0) && (
                           <button
                             type="button"
                             onClick={() => void handleDispatchDiffAlert()}
@@ -1034,7 +1059,18 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                           </button>
                         )}
                       </div>
-                      {jobDiff.changed.map((ch) => (
+                      {activeJobDiff.added.map((ad) => (
+                        <div key={`add-${ad.record_id}`} className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-semibold text-[#111113]">{ad.title || ad.url}</span>
+                            <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
+                              +{pick("Added", "新增")}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-[#6E6E73]">{ad.url}</div>
+                        </div>
+                      ))}
+                      {activeJobDiff.changed.map((ch) => (
                         <div key={ch.record_id} className="rounded-2xl border border-amber-200 bg-amber-50/50 p-3 text-xs">
                           <div className="font-semibold text-[#111113]">{ch.title || ch.url}</div>
                           <div className="mt-1 space-y-0.5 font-mono text-[11px]">
@@ -1048,6 +1084,24 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                           </div>
                         </div>
                       ))}
+                      {activeJobDiff.removed.map((rm) => (
+                        <div key={`rm-${rm.record_id}`} className="rounded-2xl border border-rose-200 bg-rose-50/50 p-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-semibold text-[#111113] line-through">{rm.title || rm.url}</span>
+                            <span className="shrink-0 rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-medium text-rose-800">
+                              -{pick("Removed", "移除")}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-[#6E6E73]">{rm.url}</div>
+                        </div>
+                      ))}
+                      {activeJobDiff.added.length === 0 &&
+                        activeJobDiff.changed.length === 0 &&
+                        activeJobDiff.removed.length === 0 && (
+                          <div className="rounded-2xl border border-dashed border-black/10 p-6 text-center text-xs text-[#6E6E73]">
+                            {pick("No changes compared to the previous run.", "與前次執行相比無差異。")}
+                          </div>
+                        )}
                     </>
                   ) : (
                     <div className="rounded-2xl border border-dashed border-black/10 p-8 text-center text-xs text-[#6E6E73]">
@@ -1296,10 +1350,14 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
 
       {/* Raw HTML Evidence Modal */}
       {evidenceModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm">
+        <div
+          onClick={() => setEvidenceModal(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm"
+        >
           <motion.div
             initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
+            onClick={(e) => e.stopPropagation()}
             className="max-h-[85vh] w-full max-w-3xl overflow-hidden rounded-[28px] border border-black/10 bg-white shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-black/[0.06] px-5 py-4">

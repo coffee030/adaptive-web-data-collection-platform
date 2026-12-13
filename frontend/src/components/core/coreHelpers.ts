@@ -11,7 +11,6 @@ export type MonitorsSubTab = "monitors" | "keys" | "sources";
 export type JobQueueFilter = "all" | "attention" | "running" | "completed";
 export type PlaygroundMode = "css" | "extract" | "markdown" | "map" | "js" | "live";
 export type PlaygroundOutputTab = "table" | "markdown" | "json" | "proof";
-export type OutputTab = PlaygroundOutputTab;
 export type InspectorTab = "records" | "diff" | "quarantined" | "events" | "evidences" | "ai";
 export type PickFn = (e: string, z: string) => string;
 
@@ -136,14 +135,6 @@ export const DOMAIN_STARTER_RECIPES: StarterRecipe[] = [
     linkSelector: "",
   },
 ];
-
-export const PIPELINE_STAGES = [
-  { key: "fetch", en: "1. Fetch & Robots", zh: "1. 抓取與 Robots" },
-  { key: "capture", en: "2. SHA-256 Capture", zh: "2. SHA-256 存證" },
-  { key: "validate", en: "3. Schema Validate", zh: "3. 結構驗證" },
-  { key: "dedup", en: "4. Dedup & Diff", zh: "4. 去重與比對" },
-  { key: "done", en: "5. Ready / Export", zh: "5. 完成與匯出" },
-] as const;
 
 export const PLAYGROUND_STAGES_EN = [
   "Fetching targets & checking robots.txt…",

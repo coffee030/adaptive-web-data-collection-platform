@@ -155,7 +155,9 @@ export function SavedPlansTab({
                   <div>
                     {pick("Est. Return", "預計回報")}:{" "}
                     <strong className="font-mono text-blue-700">
-                      {p.predicted_summary.expected_roas ?? "—"}×
+                      {p.predicted_summary.expected_roas != null
+                        ? `${p.predicted_summary.expected_roas}×`
+                        : "—"}
                     </strong>
                   </div>
                   <div>
@@ -274,7 +276,7 @@ export function SavedPlansTab({
                       },
                       {
                         label: pick("Est. Return", "預計回報"),
-                        val: `${predRoas ?? "—"}×`,
+                        val: predRoas != null ? `${predRoas}×` : "—",
                         cls: "text-blue-700",
                       },
                       {

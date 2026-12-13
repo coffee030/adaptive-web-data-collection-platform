@@ -1,4 +1,5 @@
-import { ApiError, type JobItem, type PreviewResponse } from "./api";
+import { type JobItem, type PreviewResponse } from "./api";
+import { requestJson } from "./request";
 
 export interface AutoDetectRecipe {
   label: string;
@@ -146,44 +147,25 @@ export interface WebhookTestResponse {
   webhook: WebhookEndpointItem;
 }
 
-async function v6Request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(res.status, data.detail || `Request failed (${res.status})`);
-  }
-  return data as T;
-}
-
 export const coreV6Api = {
   autoDetectSelectors: (payload: {
     start_url: string;
     render_mode?: "http" | "js";
     proxy_mode?: string;
   }) =>
-    v6Request<AutoDetectResponse>("/api/core/scrape/auto-detect", {
+    requestJson<AutoDetectResponse>("/api/core/scrape/auto-detect", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   customScrapePreview: (payload: CustomScrapeV6PreviewPayload) =>
-    v6Request<CorePreviewV6Response>("/api/core/scrape/custom-preview", {
+    requestJson<CorePreviewV6Response>("/api/core/scrape/custom-preview", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   customScrapeRun: (payload: CustomScrapeV6RunPayload) =>
-    v6Request<JobItem>("/api/core/scrape/custom-run", {
+    requestJson<JobItem>("/api/core/scrape/custom-run", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -193,13 +175,13 @@ export const coreV6Api = {
     if (previousJobId) params.set("previous_job_id", previousJobId);
     if (notifyWebhooks) params.set("notify_webhooks", "true");
     const qs = params.toString();
-    return v6Request<JobDiffResponse>(
+    return requestJson<JobDiffResponse>(
       qs ? `/api/core/jobs/${jobId}/diff?${qs}` : `/api/core/jobs/${jobId}/diff`
     );
   },
 
   reclaimStaleLeases: () =>
-    v6Request<ReclaimStaleResponse>("/api/core/jobs/reclaim-stale", {
+    requestJson<ReclaimStaleResponse>("/api/core/jobs/reclaim-stale", {
       method: "POST",
     }),
 
@@ -208,7 +190,7 @@ export const coreV6Api = {
     render_mode?: "http" | "js";
     proxy_mode?: string;
   }) =>
-    v6Request<MarkdownScrapeResponse>("/api/core/scrape/markdown", {
+    requestJson<MarkdownScrapeResponse>("/api/core/scrape/markdown", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -218,26 +200,26 @@ export const coreV6Api = {
     max_urls?: number;
     proxy_mode?: string;
   }) =>
-    v6Request<SiteMapResponse>("/api/core/scrape/map", {
+    requestJson<SiteMapResponse>("/api/core/scrape/map", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  listWebhooks: () => v6Request<WebhookEndpointItem[]>("/api/core/webhooks"),
+  listWebhooks: () => requestJson<WebhookEndpointItem[]>("/api/core/webhooks"),
 
   createWebhook: (payload: WebhookCreatePayload) =>
-    v6Request<WebhookEndpointItem>("/api/core/webhooks", {
+    requestJson<WebhookEndpointItem>("/api/core/webhooks", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   deleteWebhook: (webhookId: string) =>
-    v6Request<void>(`/api/core/webhooks/${webhookId}`, {
+    requestJson<void>(`/api/core/webhooks/${webhookId}`, {
       method: "DELETE",
     }),
 
   testWebhook: (webhookId: string) =>
-    v6Request<WebhookTestResponse>(`/api/core/webhooks/${webhookId}/test`, {
+    requestJson<WebhookTestResponse>(`/api/core/webhooks/${webhookId}/test`, {
       method: "POST",
     }),
 };

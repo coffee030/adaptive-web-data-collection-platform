@@ -1,5 +1,5 @@
-import { ApiError } from "./api";
 import type { DecisionReportV6, KolRecommendationV6 } from "./harbourlineV6Api";
+import { requestJson } from "./request";
 
 export type ValueTier = "undervalued" | "fair" | "overpriced" | "unknown";
 export type AdFatigueTier = "clean" | "moderate" | "saturated";
@@ -122,31 +122,8 @@ export function computeDiversificationSummary(
   };
 }
 
-async function v8Request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const detail = data?.detail;
-    throw new ApiError(
-      res.status,
-      typeof detail === "string" ? detail : `Request failed (${res.status})`
-    );
-  }
-  return data as T;
-}
-
 export const harbourlineV8Api = {
-  listWatchlists: () => v8Request<MarketWatchlistItem[]>("/api/harbourline/watchlists"),
+  listWatchlists: () => requestJson<MarketWatchlistItem[]>("/api/harbourline/watchlists"),
 
   createWatchlist: (payload: {
     keyword: string;
@@ -154,13 +131,13 @@ export const harbourlineV8Api = {
     interval_minutes?: number;
     webhook_url?: string | null;
   }) =>
-    v8Request<MarketWatchlistItem>("/api/harbourline/watchlists", {
+    requestJson<MarketWatchlistItem>("/api/harbourline/watchlists", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   deleteWatchlist: (watchlistId: string) =>
-    v8Request<void>(`/api/harbourline/watchlists/${encodeURIComponent(watchlistId)}`, {
+    requestJson<void>(`/api/harbourline/watchlists/${encodeURIComponent(watchlistId)}`, {
       method: "DELETE",
     }),
 

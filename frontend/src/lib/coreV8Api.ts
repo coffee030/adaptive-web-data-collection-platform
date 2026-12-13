@@ -1,5 +1,5 @@
-import { ApiError } from "./api";
 import type { AutoDetectRecipe } from "./coreV6Api";
+import { requestJson } from "./request";
 
 export interface NoCssExtractResponse {
   url: string;
@@ -77,25 +77,6 @@ export interface CoreApiKeyCreateResponse extends CoreApiKeyItem {
   raw_key: string;
 }
 
-async function v8Request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(res.status, data.detail || `Request failed (${res.status})`);
-  }
-  return data as T;
-}
-
 export const coreV8Api = {
   extractNoCssTable: (payload: {
     url: string;
@@ -103,7 +84,7 @@ export const coreV8Api = {
     render_mode?: "http" | "js";
     proxy_mode?: string;
   }) =>
-    v8Request<NoCssExtractResponse>("/api/core/scrape/extract", {
+    requestJson<NoCssExtractResponse>("/api/core/scrape/extract", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -113,30 +94,30 @@ export const coreV8Api = {
     render_mode?: "http" | "js";
     proxy_mode?: string;
   }) =>
-    v8Request<BatchMarkdownResponse>("/api/core/scrape/batch-markdown", {
+    requestJson<BatchMarkdownResponse>("/api/core/scrape/batch-markdown", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   getJobDrift: (jobId: string) =>
-    v8Request<JobDriftResponse>(`/api/core/jobs/${jobId}/drift`),
+    requestJson<JobDriftResponse>(`/api/core/jobs/${jobId}/drift`),
 
   replayJobOffline: (jobId: string, payload: JobReplayPayload) =>
-    v8Request<JobReplayResponse>(`/api/core/jobs/${jobId}/replay`, {
+    requestJson<JobReplayResponse>(`/api/core/jobs/${jobId}/replay`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  listApiKeys: () => v8Request<CoreApiKeyItem[]>("/api/core/api-keys"),
+  listApiKeys: () => requestJson<CoreApiKeyItem[]>("/api/core/api-keys"),
 
   createApiKey: (name: string) =>
-    v8Request<CoreApiKeyCreateResponse>("/api/core/api-keys", {
+    requestJson<CoreApiKeyCreateResponse>("/api/core/api-keys", {
       method: "POST",
       body: JSON.stringify({ name }),
     }),
 
   revokeApiKey: (keyId: string) =>
-    v8Request<void>(`/api/core/api-keys/${keyId}`, {
+    requestJson<void>(`/api/core/api-keys/${keyId}`, {
       method: "DELETE",
     }),
 };

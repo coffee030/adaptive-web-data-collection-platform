@@ -194,8 +194,14 @@ export function CrmPipelineTab({
                     </div>
                   ) : (
                     colItems.map((item) => {
+                      const isTemp = item.id.startsWith("temp-");
                       const isEditing = editingPipelineId === item.id;
                       const isBusy = pipelineSavingId === item.id;
+                      const matchedKol = report?.kol_recommendations.find(
+                        (k) =>
+                          k.creator_name.trim().toLowerCase() ===
+                          item.creator_name.trim().toLowerCase()
+                      );
                       return (
                         <div
                           key={item.id}
@@ -213,8 +219,9 @@ export function CrmPipelineTab({
                             </div>
                             <button
                               type="button"
+                              disabled={isTemp}
                               onClick={() => handleDeletePipelineItem(item.id)}
-                              className="rounded-full p-1 text-[#8E8E93] hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              className="rounded-full p-1 text-[#8E8E93] hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                               title={pick("Remove (5s Undo)", "移除（5秒內可復原）")}
                             >
                               <Trash2 className="h-3 w-3" />
@@ -244,12 +251,14 @@ export function CrmPipelineTab({
                           <div className="flex flex-wrap items-center gap-1">
                             <button
                               type="button"
+                              disabled={isTemp}
                               onClick={() => {
+                                if (isTemp) return;
                                 void copyTextToClipboard(item.promo_code).then((ok) => {
                                   if (ok) toast.success(pick(`Copied ${item.promo_code}`, `已複製優惠碼 ${item.promo_code}`));
                                 });
                               }}
-                              className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 font-mono text-[10px] font-medium text-[#141413] hover:bg-black/[0.06] cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 font-mono text-[10px] font-medium text-[#141413] hover:bg-black/[0.06] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               title={pick("Copy Promo Code", "複製優惠碼")}
                             >
                               <Tag className="h-2.5 w-2.5 text-indigo-600" />
@@ -257,12 +266,14 @@ export function CrmPipelineTab({
                             </button>
                             <button
                               type="button"
+                              disabled={isTemp}
                               onClick={() => {
+                                if (isTemp) return;
                                 void copyTextToClipboard(item.tracking_url).then((ok) => {
                                   if (ok) toast.success(pick("Copied Tracking Link", "已複製追蹤連結"));
                                 });
                               }}
-                              className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               title={item.tracking_url}
                             >
                               <Link2 className="h-2.5 w-2.5" />
@@ -270,17 +281,22 @@ export function CrmPipelineTab({
                             </button>
                             <button
                               type="button"
+                              disabled={isTemp}
                               onClick={() => {
+                                if (isTemp) return;
+                                const priceVal = Number(productPriceHkd);
                                 const draft = buildOutreachDraft(
                                   {
                                     creatorName: item.creator_name,
                                     platform: item.platform,
-                                    recentVideoTitle: item.deliverables[0] || "your recent video",
+                                    recentVideoTitle: matchedKol?.sample_title ?? "",
                                     recommendedFormat: item.deliverables[0] || "Dedicated Integration",
                                     creatorQuoteHkd: item.agreed_hkd ?? item.quoted_hkd ?? 8000,
                                     brandName: companyName,
                                     productKeyword: report?.query.keyword || keyword,
-                                    productPriceHkd: report?.query.product_price_hkd ?? Number(productPriceHkd) ?? null,
+                                    productPriceHkd:
+                                      report?.query.product_price_hkd ??
+                                      (Number.isFinite(priceVal) && priceVal > 0 ? priceVal : null),
                                     campaignGoal: report?.query.goal || goal,
                                     campaignBudgetHkd: report?.query.budget_hkd ?? (Number(budgetHkd) || 20000),
                                   },
@@ -292,7 +308,7 @@ export function CrmPipelineTab({
                                   if (ok) toast.success(pick("Copied Outreach DM + Tracking Link", "已複製邀約 DM 及追蹤連結"));
                                 });
                               }}
-                              className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#52525B] hover:text-[#141413] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                             >
                               <Copy className="h-2.5 w-2.5" />
                               DM
@@ -303,7 +319,7 @@ export function CrmPipelineTab({
                             <p className="line-clamp-2 text-[11px] text-[#6E6E73]">{item.notes}</p>
                           )}
 
-                          {isEditing ? (
+                          {isEditing && !isTemp ? (
                             <div className="space-y-1.5 rounded-xl border border-[#E7E5E0] bg-[#FAF9F5] p-2">
                               <Input
                                 type="number"
@@ -341,7 +357,9 @@ export function CrmPipelineTab({
                             <div className="flex items-center justify-between gap-1 border-t border-[#E7E5E0] pt-2">
                               <button
                                 type="button"
+                                disabled={isTemp}
                                 onClick={() => {
+                                  if (isTemp) return;
                                   setEditingPipelineId(item.id);
                                   setEditAgreedHkd(
                                     item.agreed_hkd != null
@@ -352,7 +370,7 @@ export function CrmPipelineTab({
                                   );
                                   setEditPipelineNotes(item.notes ?? "");
                                 }}
-                                className="text-[10px] font-medium text-[#6E6E73] underline hover:text-[#141413] cursor-pointer"
+                                className="text-[10px] font-medium text-[#6E6E73] underline hover:text-[#141413] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 {pick("Edit Fee/Notes", "編輯價錢/備註")}
                               </button>
@@ -360,9 +378,9 @@ export function CrmPipelineTab({
                                 {prevCol && (
                                   <button
                                     type="button"
-                                    disabled={isBusy}
+                                    disabled={isBusy || isTemp}
                                     onClick={() => void handleAdvancePipelineStage(item, prevCol.id)}
-                                    className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] text-[#52525B] hover:text-[#141413] cursor-pointer"
+                                    className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[10px] text-[#52525B] hover:text-[#141413] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                                     title={pick(`Back to ${prevCol.en}`, `退回 ${prevCol.zh}`)}
                                   >
                                     ←
@@ -371,9 +389,9 @@ export function CrmPipelineTab({
                                 {nextCol && (
                                   <button
                                     type="button"
-                                    disabled={isBusy}
+                                    disabled={isBusy || isTemp}
                                     onClick={() => void handleAdvancePipelineStage(item, nextCol.id)}
-                                    className="inline-flex items-center gap-0.5 rounded-full bg-[#141413] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#272725] cursor-pointer"
+                                    className="inline-flex items-center gap-0.5 rounded-full bg-[#141413] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#272725] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                                   >
                                     {pick(nextCol.en, nextCol.zh)}
                                     <ArrowRight className="h-2.5 w-2.5" />
