@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from math import gcd
 from typing import Any
 
 from app.models import CommercialEvidence
@@ -129,45 +128,56 @@ def optimize_budget_dp(
             "selected": [],
         }
 
-    unit = budget_hkd
-    for item in affordable:
-        unit = gcd(unit, item.quote_hkd)
-    unit = max(1, unit)
-    cap = budget_hkd // unit
-    if cap > 5000:
-        unit = max(1, (budget_hkd + 4999) // 5000)
-        cap = budget_hkd // unit
+    if max_creators <= 0:
+        return {
+            "status": "infeasible",
+            "budget_hkd": budget_hkd,
+            "total_allocated_hkd": 0,
+            "unallocated_hkd": budget_hkd,
+            "total_utility": 0.0,
+            "estimated_impressions": 0,
+            "selected": [],
+        }
 
-    # dp[(count, spent_units)] = (best_utility, actual_hkd, chosen_indices)
-    dp: dict[tuple[int, int], tuple[float, int, list[int]]] = {(0, 0): (0.0, 0, [])}
+    # Exact sparse Pareto-pruned DP keyed by actual_hkd per creator count 0..max_creators.
+    # Within each count bucket, states dominated by cheaper-or-equal spend with >= utility
+    # can never beat the dominating state on (max utility, min spend) after future additions.
+    dp_by_cnt: list[dict[int, tuple[float, list[int]]]] = [{} for _ in range(max_creators + 1)]
+    dp_by_cnt[0][0] = (0.0, [])
 
     for idx, item in enumerate(affordable):
-        cost_u = (item.quote_hkd + unit - 1) // unit
-        next_dp = dict(dp)
-        for (cnt, spent_u), (util, actual_hkd, chosen) in dp.items():
-            if cnt + 1 > max_creators:
+        for cnt in range(min(max_creators - 1, idx), -1, -1):
+            src_bucket = dp_by_cnt[cnt]
+            if not src_bucket:
                 continue
-            new_actual = actual_hkd + item.quote_hkd
-            if new_actual > budget_hkd:
-                continue
-            new_spent = spent_u + cost_u
-            if new_spent > cap:
-                continue
-            new_util = util + item.utility
-            key = (cnt + 1, new_spent)
-            prev = next_dp.get(key)
-            if prev is None or new_util > prev[0] or (new_util == prev[0] and new_actual < prev[1]):
-                next_dp[key] = (new_util, new_actual, [*chosen, idx])
-        dp = next_dp
+            dst_bucket = dp_by_cnt[cnt + 1]
+            for actual_hkd, (util, chosen) in src_bucket.items():
+                new_actual = actual_hkd + item.quote_hkd
+                if new_actual > budget_hkd:
+                    continue
+                new_util = util + item.utility
+                prev = dst_bucket.get(new_actual)
+                if prev is None or new_util > prev[0]:
+                    dst_bucket[new_actual] = (new_util, [*chosen, idx])
+            if len(dst_bucket) > 1:
+                pruned: dict[int, tuple[float, list[int]]] = {}
+                max_util = float("-inf")
+                for spend in sorted(dst_bucket):
+                    u, ch = dst_bucket[spend]
+                    if u > max_util:
+                        pruned[spend] = (u, ch)
+                        max_util = u
+                dp_by_cnt[cnt + 1] = pruned
 
-    best_util = -1.0
+    best_util = float("-inf")
     best_actual = budget_hkd + 1
     best_indices: list[int] = []
-    for (cnt, _spent), (util, actual_hkd, chosen) in dp.items():
-        if cnt > 0 and (util > best_util or (util == best_util and actual_hkd < best_actual)):
-            best_util = util
-            best_actual = actual_hkd
-            best_indices = chosen
+    for cnt in range(1, max_creators + 1):
+        for actual_hkd, (util, chosen) in dp_by_cnt[cnt].items():
+            if util > best_util or (util == best_util and actual_hkd < best_actual):
+                best_util = util
+                best_actual = actual_hkd
+                best_indices = chosen
 
     selected_items = [affordable[i] for i in best_indices]
     allocated = sum(i.quote_hkd for i in selected_items)

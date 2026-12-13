@@ -13,7 +13,7 @@ import httpx
 
 from app.config import settings
 from app.core.live_discovery import parse_published_age_days
-from app.harbourline.market_intel import build_market_intelligence
+from app.harbourline.market_intel import build_market_intelligence, canonical_creator_key
 from app.harbourline.optimizer import (
     EligiblePlacement,
     compute_scenario_metrics,
@@ -1021,6 +1021,16 @@ def estimate_kol_quote_hkd(views: int | None, cpm_hkd: int) -> int:
     return max(3_000, min(rounded, 80_000))
 
 
+def _effective_kol_views(k: dict[str, Any]) -> int:
+    """Resolve expected views, honoring verified Track B median_views when available."""
+    raw = (
+        k.get("median_views")
+        if k.get("pricing_basis") == "verified_track_b" and k.get("median_views")
+        else (k.get("observed_views") or k.get("median_views"))
+    )
+    return max(8_000, int(raw or 18_000))
+
+
 def build_kol_money_breakdown(
     *,
     selected_kols: list[dict[str, Any]],
@@ -1036,7 +1046,7 @@ def build_kol_money_breakdown(
     rows: list[dict[str, Any]] = []
     for k in selected_kols:
         quote_hkd = max(0, int(k.get("quote_hkd") or 0))
-        views = max(8_000, int(k.get("observed_views") or k.get("median_views") or 18_000))
+        views = _effective_kol_views(k)
         primary_platform = str(k.get("platform") or "YouTube")
         media_channels = [primary_platform]
         social_links = k.get("social_links")
@@ -1224,10 +1234,7 @@ def simulate_custom_plan(
     effective_aov = aov * ltv
 
     total_spend = sum(max(0, int(k.get("quote_hkd") or 0)) for k in selected_kols)
-    total_impressions = sum(
-        max(8_000, int(k.get("observed_views") or k.get("median_views") or 18_000))
-        for k in selected_kols
-    )
+    total_impressions = sum(_effective_kol_views(k) for k in selected_kols)
     remaining = max(0, budget_hkd - total_spend)
     over_budget = max(0, total_spend - budget_hkd)
     utilization_pct = round((total_spend / budget_hkd) * 100.0, 1) if budget_hkd > 0 else 0.0
@@ -1308,20 +1315,15 @@ def simulate_custom_plan(
 
 
 def _classify_creator_tier(views: int | None) -> str:
-    v = views or 0
-    if v >= 500_000:
+    if views is None:
+        return "unknown"
+    if views >= 500_000:
         return "macro"
-    if v >= 100_000:
+    if views >= 100_000:
         return "mid"
-    if v >= 10_000:
+    if views >= 10_000:
         return "micro"
     return "nano"
-
-
-def canonical_creator_key(name: str | None) -> str:
-    """Normalize a creator display name or handle into a canonical deduplication key."""
-    cleaned = re.sub(r"\s+", " ", (name or "").strip().lstrip("@"))
-    return cleaned.lower()
 
 
 def compute_freshness(
@@ -1382,8 +1384,17 @@ def _parse_number_token(raw_num: str, unit: str = "") -> float | None:
         val = float(_CHINESE_DIGITS[token])
     elif token == "十":
         val = 10.0
-    elif token.startswith("十") and len(token) == 2 and token[1] in _CHINESE_DIGITS:
+    elif len(token) == 2 and token[0] == "十" and token[1] in _CHINESE_DIGITS:
         val = float(10 + _CHINESE_DIGITS[token[1]])
+    elif len(token) == 2 and token[0] in _CHINESE_DIGITS and token[1] == "十":
+        val = float(_CHINESE_DIGITS[token[0]] * 10)
+    elif (
+        len(token) == 3
+        and token[0] in _CHINESE_DIGITS
+        and token[1] == "十"
+        and token[2] in _CHINESE_DIGITS
+    ):
+        val = float(_CHINESE_DIGITS[token[0]] * 10 + _CHINESE_DIGITS[token[2]])
     elif len(token) == 2 and token[0] in _CHINESE_DIGITS and token[1] in _CHINESE_DIGITS:
         val = float(_CHINESE_DIGITS[token[0]] * 10 + _CHINESE_DIGITS[token[1]])
     if val is None:
@@ -1786,13 +1797,16 @@ def find_lookalike_creators(
         reasons: list[str] = []
 
         # 1. Tier proximity (0-30)
-        tier_dist = abs(tier_order.get(seed_tier, 1) - tier_order.get(c_tier, 1))
-        if tier_dist == 0:
-            tier_pts = 30.0
-            reasons.append(f"Same {c_tier} tier")
-        elif tier_dist == 1:
-            tier_pts = 18.0
-            reasons.append(f"Adjacent {c_tier} tier")
+        if seed_tier in tier_order and c_tier in tier_order:
+            tier_dist = abs(tier_order[seed_tier] - tier_order[c_tier])
+            if tier_dist == 0:
+                tier_pts = 30.0
+                reasons.append(f"Same {c_tier} tier")
+            elif tier_dist == 1:
+                tier_pts = 18.0
+                reasons.append(f"Adjacent {c_tier} tier")
+            else:
+                tier_pts = 6.0
         else:
             tier_pts = 6.0
 
@@ -2713,6 +2727,8 @@ def build_decision_report(
             and valid_until > now
             and tb.verified_linkage
             and tb.quote_type == "firm"
+            and tb.quote_hkd is not None
+            and tb.quote_hkd > 0
         ):
             valid_track_b_by_creator.setdefault(canonical_creator_key(tb.creator_name), tb)
 
@@ -2765,11 +2781,16 @@ def build_decision_report(
             tb = valid_track_b_by_creator.get(canonical_creator_key(creator_name))
             best_views = views_int if views_int is not None else median_int
             quote_hkd = (
-                tb.quote_hkd
-                if (tb and tb.quote_hkd)
+                int(tb.quote_hkd)
+                if (tb is not None and tb.quote_hkd is not None)
                 else estimate_kol_quote_hkd(best_views, cpm_hkd)
             )
             pricing_basis = "verified_track_b" if tb else "market_estimate"
+            verified_median_views = (
+                int(tb.median_views)
+                if (tb is not None and tb.median_views is not None and tb.median_views > 0)
+                else None
+            )
             hk_share = tb.hk_audience_share if (tb and tb.hk_audience_share) else 0.80
             ir = tb.interaction_rate if (tb and tb.interaction_rate) else 0.045
             risk_flags = list(ins.risk_flags) if (ins and ins.risk_flags) else []
@@ -2819,6 +2840,7 @@ def build_decision_report(
                 "sample_url": rec.url,
                 "published_at": rec.payload.get("published_at"),
                 "observed_views": best_views,
+                "median_views": verified_median_views,
                 "videos_found": len(merged_videos),
                 "all_videos": merged_videos,
                 "quote_hkd": quote_hkd,
@@ -2912,19 +2934,19 @@ def build_decision_report(
     for entry in creator_map.values():
         entry.pop("_latest_captured_at", None)
         quote_val = int(entry["quote_hkd"])
-        est_views = max(8_000, int(entry["observed_views"] or 18_000))
+        est_views = _effective_kol_views(entry)
         est_clicks = est_views * base_ctr
         est_orders = est_clicks * base_cvr
         est_revenue = est_orders * base_aov
         est_net = est_revenue * base_margin - quote_val
         est_roas = round(est_revenue / quote_val, 2) if quote_val > 0 else 0.0
         fits_budget = quote_val <= budget_hkd
-        c_tier = str(entry.get("creator_tier") or "nano")
+        c_tier = str(entry.get("creator_tier") or "unknown")
         tier_match = (not requested_tier) or (c_tier == requested_tier)
         tier_dist = (
-            abs(tier_order.get(c_tier, 1) - tier_order.get(requested_tier, 1))
-            if requested_tier
-            else 0
+            abs(tier_order[c_tier] - tier_order[requested_tier])
+            if (requested_tier and c_tier in tier_order and requested_tier in tier_order)
+            else 2
         )
 
         score = 44
@@ -3024,11 +3046,11 @@ def build_decision_report(
             platform=c["platform"],
             deliverable=c["recommended_format"],
             quote_hkd=int(c["quote_hkd"]),
-            median_views=max(8_000, c["observed_views"] or 18_000),
+            median_views=_effective_kol_views(c),
             hk_audience_share=float(c["hk_audience_share"]),
             interaction_rate=float(c["interaction_rate"]),
             utility=round(
-                max(8_000, c["observed_views"] or 18_000)
+                _effective_kol_views(c)
                 * float(c["hk_audience_share"])
                 * (1.0 + float(c["interaction_rate"]))
                 * (1.35 if (requested_tier and c.get("tier_match")) else 1.0)
@@ -3072,7 +3094,7 @@ def build_decision_report(
     selected_names = {s["creator_name"] for s in full_plan["selected"]}
     selected_candidate_rows = [
         c for c in kol_candidates if c["creator_name"] in selected_names
-    ] or kol_candidates[:2]
+    ]
     kol_breakdown = build_kol_money_breakdown(
         selected_kols=selected_candidate_rows,
         base_ctr=float(bench["base_ctr"]),
@@ -3209,8 +3231,6 @@ def resolve_export_simulation(
         full_selected = report.get("full_plan", {}).get("selected", [])
         full_sel = {s["creator_name"].lower() for s in full_selected}
         chosen = [c for c in candidates if str(c.get("creator_name", "")).lower() in full_sel]
-        if not chosen:
-            chosen = candidates[:3]
 
     eff_aov = aov_override
     if eff_aov is None:
@@ -3222,10 +3242,10 @@ def resolve_export_simulation(
     if eff_margin is None and assump.get("margin_pct"):
         eff_margin = float(assump["margin_pct"]) / 100.0
     eff_ctr = ctr_override
-    if eff_ctr is None and assump.get("ctr_pct"):
+    if eff_ctr is None and assump.get("ctr_pct") is not None:
         eff_ctr = float(assump["ctr_pct"]) / 100.0
     eff_cvr = cvr_override
-    if eff_cvr is None and assump.get("cvr_pct"):
+    if eff_cvr is None and assump.get("cvr_pct") is not None:
         eff_cvr = float(assump["cvr_pct"]) / 100.0
 
     return simulate_custom_plan(
@@ -3442,7 +3462,8 @@ def render_printable_html_report(
   <div class="kpi">
     <span>預計帶動營業額 (Revenue)</span>
     <strong>HK${base["attributed_revenue_hkd"]:,.0f}</strong>
-    <small>預期 ROAS {base["roas"] or "—"}× · 回本需 {break_even_txt}</small>
+    <small>預期 ROAS {f"{base['roas']:.2f}×" if base.get("roas") is not None else "—"}
+      · 回本需 {break_even_txt}</small>
   </div>
   <div class="kpi">
     <span>扣除廣告費後淨利潤 (Net Profit)</span>
