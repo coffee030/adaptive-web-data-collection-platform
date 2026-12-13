@@ -371,3 +371,32 @@ def test_harbourline_optimizer_deterministic_no_llm_or_http_imports() -> None:
             assert not overlap, (
                 f"Forbidden non-deterministic import '{node.module}' in optimizer.py"
             )
+
+
+def test_mcp_server_ast_quotes_dynamic_path_params() -> None:
+    """Every dynamic f-string segment in MCP URL paths must use `quote(..., safe='')`."""
+    mcp_file = BACKEND_DIR / "mcp_server" / "server.py"
+    tree = ast.parse(mcp_file.read_text(encoding="utf-8"), filename=str(mcp_file))
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "request"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.JoinedStr)
+        ):
+            for part in node.args[1].values:
+                if isinstance(part, ast.FormattedValue):
+                    is_quoted = (
+                        isinstance(part.value, ast.Call)
+                        and isinstance(part.value.func, ast.Name)
+                        and part.value.func.id == "quote"
+                    )
+                    if not is_quoted:
+                        violations.append(f"server.py:{part.lineno} unquoted f-string path arg")
+
+    assert not violations, (
+        f"MCP URL path parameters must use urllib.parse.quote(..., safe=''): {violations}"
+    )

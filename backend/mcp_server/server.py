@@ -1,5 +1,6 @@
 import os
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -199,7 +200,7 @@ def core_list_records(query: str = "") -> list[dict[str, Any]]:
 @mcp.tool()
 def core_inspect_evidence(evidence_id: str) -> dict[str, Any]:
     """Inspect original capture SHA-256 digest, config hash, and raw HTML preview (FR15)."""
-    return _default_client.request("GET", f"/api/core/evidence/{evidence_id}")
+    return _default_client.request("GET", f"/api/core/evidence/{quote(evidence_id, safe='')}")
 
 
 @mcp.tool()

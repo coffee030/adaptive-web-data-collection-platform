@@ -860,3 +860,49 @@ def test_youtube_recency_window_zero_multi_year_leaks_property() -> None:
         rss_ids = [r["video_id"] for r in rss_items]
         assert "rssOld01" not in rss_ids
         assert "rssNew02" in rss_ids
+
+
+def test_qualify_commercial_evidence_naive_and_aware_now_invariant() -> None:
+    """Naive or tz-aware `now` and `valid_until` combinations must never raise TypeError."""
+    from app.harbourline.optimizer import qualify_commercial_evidence
+    from app.models import CommercialEvidence
+
+    naive_now = datetime(2026, 6, 1, 12, 0, 0)
+    aware_now = naive_now.replace(tzinfo=UTC)
+
+    for now_val in (naive_now, aware_now):
+        for valid_until in (
+            naive_now + timedelta(days=5),
+            aware_now + timedelta(days=5),
+            naive_now - timedelta(days=5),
+            aware_now - timedelta(days=5),
+        ):
+            row = CommercialEvidence(
+                id="ev-tz",
+                company_id="harbour_dining_hk",
+                creator_name="TZ Creator",
+                platform="YouTube",
+                deliverable="1x Video",
+                market="Hong Kong",
+                verified_linkage=True,
+                median_views=40_000,
+                interaction_rate=0.05,
+                hk_audience_share=0.75,
+                quote_hkd=8000,
+                quote_type="firm",
+                valid_until=valid_until,
+                source_reference="tz:test",
+            )
+            eligible, excluded = qualify_commercial_evidence(
+                [row],
+                market="Hong Kong",
+                platform="YouTube",
+                deliverable="1x Video",
+                now=now_val,
+            )
+            assert len(eligible) + len(excluded) == 1
+            if valid_until.replace(tzinfo=None) > naive_now:
+                assert len(eligible) == 1
+            else:
+                assert len(excluded) == 1
+                assert "Quote expired" in excluded[0]["reasons"]

@@ -29,7 +29,7 @@ flowchart LR
 
 ---
 
-## Key Capabilities (`v4.0`)
+## Key Capabilities (`v7.0`)
 
 ### 1. Harbourline — Creator ROI Studio (`Editorial Studio + Bento Craft`)
 - **Bilingual UI (`EN` Default / `繁中` Toggle):** Instant language switch persisted locally across all views.
@@ -63,7 +63,7 @@ flowchart LR
 ## Tech Stack (8-Container Docker Compose)
 
 - **Frontend (`:3000`):** React 19, TypeScript, Vite, Tailwind CSS v4, Framer Motion, Recharts, Lucide Icons (`nginx` proxy in Docker)
-- **Backend API (`:8000`):** Python 3.13, FastAPI, Pydantic v2, SQLAlchemy 2.x, Alembic (`0001`–`0008`), `Scrapling`
+- **Backend API (`:8000`):** Python 3.13, FastAPI, Pydantic v2, SQLAlchemy 2.x, Alembic (`0001`–`0009`), `Scrapling`, Playwright Chromium
 - **Workers & Broker:** Celery worker with embedded Beat (`-B`), Redis 7 (`:6379`)
 - **Database:** PostgreSQL 16 (`:5432`)
 - **Simulation & Routing Fixtures:** `proxy_a`, `proxy_b`, `benchmark_site` (`:8090`, internal NFR repeatability only; excluded from primary UI via `include_fixtures=false`)
@@ -97,6 +97,6 @@ flowchart LR
 
 ## Repository Structure & Branching
 
-- **`main`:** Clean `v4.0` production trunk (default branch on both fork and upstream).
+- **`main`:** Clean `v7.0` production trunk (default branch on both fork and upstream).
 - **`archive/v1-legacy`:** Preserved snapshot of legacy `v1` history for reference.
-- Workflow specs & design docs: [`AGENTS.md`](./AGENTS.md), [`DESIGN.md`](./DESIGN.md), [`FEATURE_MAP.md`](./FEATURE_MAP.md), [`SPEC.md`](./SPEC.md).
+- Agent rules & executable guardrails: [`AGENTS.md`](./AGENTS.md) and `backend/tests/test_repo_guardrails.py`.

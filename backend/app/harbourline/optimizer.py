@@ -29,6 +29,8 @@ def qualify_commercial_evidence(
     now: datetime | None = None,
 ) -> tuple[list[EligiblePlacement], list[dict[str, Any]]]:
     current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
     eligible: list[EligiblePlacement] = []
     excluded: list[dict[str, Any]] = []
 
