@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable
@@ -12,6 +13,9 @@ from app.config import settings
 _LOCK = threading.Lock()
 _LOCAL_NEXT_ALLOWED_MS: dict[str, int] = {}
 _LOCAL_ETAG_CACHE: dict[str, tuple[str, float]] = {}
+_REDIS_CLIENT: redis.Redis | None = None
+_REDIS_RETRY_AT: float = 0.0
+_REDIS_FAILURE_BACKOFF_S = 5.0
 
 _RATE_LIMIT_LUA = """
 local key = KEYS[1]
@@ -26,17 +30,39 @@ return reserved - now_ms
 
 
 def _get_redis_client() -> redis.Redis | None:
-    try:
-        client = redis.Redis.from_url(
-            settings.redis_url,
-            socket_connect_timeout=0.5,
-            socket_timeout=0.5,
-            decode_responses=True,
-        )
-        client.ping()
-        return client
-    except Exception:
-        return None
+    global _REDIS_CLIENT, _REDIS_RETRY_AT
+    with _LOCK:
+        if _REDIS_CLIENT is not None:
+            return _REDIS_CLIENT
+        if time.monotonic() < _REDIS_RETRY_AT:
+            return None
+        client: redis.Redis | None = None
+        try:
+            client = redis.Redis.from_url(
+                settings.redis_url,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+                decode_responses=True,
+            )
+            client.ping()
+            _REDIS_CLIENT = client
+            return _REDIS_CLIENT
+        except Exception:
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.close()
+            _REDIS_RETRY_AT = time.monotonic() + _REDIS_FAILURE_BACKOFF_S
+            return None
+
+
+def _reset_redis_client(failed_client: Any) -> None:
+    global _REDIS_CLIENT, _REDIS_RETRY_AT
+    with _LOCK:
+        if _REDIS_CLIENT is failed_client:
+            _REDIS_CLIENT = None
+            _REDIS_RETRY_AT = time.monotonic() + _REDIS_FAILURE_BACKOFF_S
+            with contextlib.suppress(Exception):
+                failed_client.close()
 
 
 def acquire_origin_rate_slot(
@@ -55,7 +81,7 @@ def acquire_origin_rate_slot(
     if rate_limit_ms <= 0:
         return 0.0
 
-    clock = now_ms_fn or (lambda: int(time.monotonic() * 1000))
+    clock = now_ms_fn or (lambda: int(time.time() * 1000))
     now_ms = clock()
     wait_ms = 0
 
@@ -65,6 +91,8 @@ def acquire_origin_rate_slot(
             key = f"platform:ratelimit:{origin.lower()}"
             wait_ms = int(client.eval(_RATE_LIMIT_LUA, 1, key, now_ms, rate_limit_ms))
         except Exception:
+            if redis_client is None:
+                _reset_redis_client(client)
             client = None
 
     if client is None:
@@ -82,9 +110,15 @@ def acquire_origin_rate_slot(
 
 
 def reset_local_rate_limits() -> None:
+    global _REDIS_CLIENT, _REDIS_RETRY_AT
     with _LOCK:
         _LOCAL_NEXT_ALLOWED_MS.clear()
         _LOCAL_ETAG_CACHE.clear()
+        if _REDIS_CLIENT is not None:
+            with contextlib.suppress(Exception):
+                _REDIS_CLIENT.close()
+            _REDIS_CLIENT = None
+        _REDIS_RETRY_AT = 0.0
 
 
 def get_cached_etag(url: str, *, redis_client: Any | None = None) -> str | None:
@@ -95,7 +129,8 @@ def get_cached_etag(url: str, *, redis_client: Any | None = None) -> str | None:
             val = client.get(key)
             return str(val) if val else None
         except Exception:
-            pass
+            if redis_client is None:
+                _reset_redis_client(client)
     with _LOCK:
         entry = _LOCAL_ETAG_CACHE.get(url)
         if entry is None:
@@ -124,6 +159,7 @@ def set_cached_etag(
             client.set(key, cleaned, ex=max(60, ttl_seconds))
             return
         except Exception:
-            pass
+            if redis_client is None:
+                _reset_redis_client(client)
     with _LOCK:
         _LOCAL_ETAG_CACHE[url] = (cleaned, time.time() + max(60, ttl_seconds))

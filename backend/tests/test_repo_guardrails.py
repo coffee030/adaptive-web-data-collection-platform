@@ -400,3 +400,49 @@ def test_mcp_server_ast_quotes_dynamic_path_params() -> None:
     assert not violations, (
         f"MCP URL path parameters must use urllib.parse.quote(..., safe=''): {violations}"
     )
+
+
+def test_mcp_catalog_and_copilot_tools_match_mcp_server_ast() -> None:
+    """Every tool in /api/core/mcp/catalog and Copilot MCP_TOOL_SPECS must exist in server.py."""
+    mcp_file = BACKEND_DIR / "mcp_server" / "server.py"
+    tree = ast.parse(mcp_file.read_text(encoding="utf-8"), filename=str(mcp_file))
+
+    server_tools: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            if (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr == "tool"
+                and isinstance(dec.func.value, ast.Name)
+                and dec.func.value.id == "mcp"
+            ):
+                server_tools.add(node.name)
+
+    assert len(server_tools) >= 13, f"Expected >= 13 @mcp.tool() functions, got {server_tools}"
+
+    core_router = build_core_router(lambda: None)
+    catalog_endpoint = None
+    for route in core_router.routes:
+        if isinstance(route, APIRoute) and route.path == "/api/core/mcp/catalog":
+            catalog_endpoint = route.endpoint
+            break
+    assert catalog_endpoint is not None
+    catalog_payload = catalog_endpoint(None)
+    catalog_names = {str(t["name"]) for t in catalog_payload["tools"]}
+    assert len(catalog_names) > 0
+    assert catalog_names == server_tools, (
+        f"MCP catalog drifted from server.py: extra={catalog_names - server_tools}, "
+        f"missing={server_tools - catalog_names}"
+    )
+
+    from app.ai.copilot import MCP_TOOL_SPECS
+
+    copilot_names = {str(t["name"]) for t in MCP_TOOL_SPECS}
+    assert len(copilot_names) > 0
+    missing_in_server = copilot_names - server_tools
+    assert not missing_in_server, (
+        f"Copilot MCP_TOOL_SPECS references unknown MCP tools: {missing_in_server}"
+    )

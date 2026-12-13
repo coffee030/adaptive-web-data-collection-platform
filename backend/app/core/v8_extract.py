@@ -72,10 +72,19 @@ def _normalize_field_token(field_name: str) -> str:
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", field_name.strip().lower()).strip("_")
 
 
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 def _classify_semantic_kind(field_name: str) -> str:
     tok = _normalize_field_token(field_name)
+    parts = [p for p in tok.split("_") if p]
     for kind, aliases in _SEMANTIC_FIELD_SPECS.items():
-        if tok in aliases or any(alias in tok for alias in aliases):
+        if (
+            tok in aliases
+            or any(part in aliases for part in parts)
+            or any(_has_cjk(alias) and alias in tok for alias in aliases)
+        ):
             return kind
     return tok
 
@@ -297,10 +306,16 @@ def _extract_from_html_tables(
                     if ci in used_cols:
                         continue
                     h_norm = _normalize_field_token(h_text)
-                    if h_norm == norm_f or (norm_f and norm_f in h_norm):
+                    h_parts = [p for p in h_norm.split("_") if p]
+                    if h_norm == norm_f or (
+                        norm_f and (norm_f in h_parts or (_has_cjk(norm_f) and norm_f in h_norm))
+                    ):
                         matched_idx = ci
                         break
-                    if any(a in h_norm for a in aliases):
+                    if any(
+                        a == h_norm or a in h_parts or (_has_cjk(a) and a in h_norm)
+                        for a in aliases
+                    ):
                         matched_idx = ci
                         break
                 if matched_idx is not None:

@@ -13,9 +13,15 @@ from sqlalchemy import Text, cast, or_, select
 from sqlalchemy.orm import Session
 
 from app.celery_app import celery_app, reclaim_stale_jobs, run_collection_job_task
+from app.config import settings
 from app.core.live_discovery import LIVE_DISCOVERY_SOURCE_NAME, run_live_keyword_scrape
-from app.core.proxies import ordered_enabled_proxies
+from app.core.proxies import (
+    resolve_proxy_endpoint,
+    resolve_proxy_url,
+    resolve_schedule_profile,
+)
 from app.core.scraper import (
+    JobConflictError,
     analyze_job_drift,
     auto_detect_recipes,
     compute_config_hash,
@@ -88,7 +94,6 @@ class ScheduledJobCreateRequest(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
     source_id: str
     interval_minutes: int = Field(default=60, ge=1, le=10_080)
-    cron_expr: str | None = Field(default=None, max_length=64)
     keyword_override: str | None = Field(default=None, max_length=200)
     proxy_mode: str = Field(default="direct", max_length=32)
     max_items: int = Field(default=30, ge=5, le=80)
@@ -100,7 +105,6 @@ class ScheduledJobItem(BaseModel):
     source_id: str
     source_name: str
     interval_minutes: int
-    cron_expr: str | None
     keyword_override: str | None = None
     proxy_mode: str = "direct"
     max_items: int = 30
@@ -411,32 +415,17 @@ def _enrich_jobs(db: Session, jobs: list[CollectionJob]) -> list[JobItem]:
 
 
 def _resolve_proxy_endpoint(db: Session, proxy_mode: str) -> ProxyEndpoint | None:
-    if proxy_mode in {"direct", "", "auto"}:
-        return None
-    proxies = ordered_enabled_proxies(db)
-    pm_low = proxy_mode.lower()
-    matched = [
-        p
-        for p in proxies
-        if p.id == proxy_mode or p.name == proxy_mode or pm_low in p.proxy_url.lower()
-    ]
-    if not matched:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Proxy route '{proxy_mode}' is not enabled or not found",
-        )
-    return matched[0]
+    try:
+        return resolve_proxy_endpoint(db, proxy_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 def _resolve_proxy_url(db: Session, proxy_mode: str) -> str | None:
-    if proxy_mode in {"direct", ""}:
-        return None
-    if proxy_mode == "auto":
-        proxies = ordered_enabled_proxies(db)
-        healthy = [p for p in proxies if p.health_status == "healthy"]
-        return healthy[0].proxy_url if healthy else None
-    ep = _resolve_proxy_endpoint(db, proxy_mode)
-    return ep.proxy_url if ep else None
+    try:
+        return resolve_proxy_url(db, proxy_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 def _validate_source_and_start_url(base_url: str, start_url: str, *, allow_fixture: bool) -> None:
@@ -639,6 +628,11 @@ def build_core_router(require_core_user) -> APIRouter:
         job = db.get(CollectionJob, job_id)
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot compute diff while job is {job.status}",
+            )
         enriched = _enrich_jobs(db, [job])[0]
         profile = db.get(ProfileVersion, job.profile_version_id)
         records = db.scalars(
@@ -1093,6 +1087,11 @@ def build_core_router(require_core_user) -> APIRouter:
         job = db.get(CollectionJob, job_id)
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot compute diff while job is {job.status}",
+            )
 
         done_statuses = [JobStatus.COMPLETED.value, JobStatus.PARTIAL.value]
         if previous_job_id:
@@ -1266,8 +1265,14 @@ def build_core_router(require_core_user) -> APIRouter:
     def replay_job(
         job_id: str, payload: JobReplayRequest, _: CoreUser, db: DbSession
     ) -> dict[str, Any]:
-        if db.get(CollectionJob, job_id) is None:
+        job = db.get(CollectionJob, job_id)
+        if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        if job.status == JobStatus.RUNNING.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot replay a job while it is running",
+            )
         try:
             return replay_job_offline(
                 db,
@@ -1278,6 +1283,8 @@ def build_core_router(require_core_user) -> APIRouter:
                 required_fields=payload.required_fields,
                 extra_selectors=payload.extra_selectors,
             )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -1286,6 +1293,11 @@ def build_core_router(require_core_user) -> APIRouter:
         job = db.get(CollectionJob, job_id)
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot compute diff while job is {job.status}",
+            )
 
         current = JobStatus(job.status)
         if action == "pause":
@@ -1470,11 +1482,21 @@ def build_core_router(require_core_user) -> APIRouter:
         job = db.get(CollectionJob, ev.job_id)
         raw_html = ""
         is_truncated = False
-        path = Path(ev.storage_path)
-        if path.is_file():
-            full_text = path.read_text(encoding="utf-8", errors="replace")
-            is_truncated = len(full_text) > RAW_HTML_PREVIEW_LIMIT
-            raw_html = full_text[:RAW_HTML_PREVIEW_LIMIT]
+        capture_root = Path(settings.capture_dir).resolve()
+        resolved_path = Path(ev.storage_path).resolve()
+        if not resolved_path.is_relative_to(capture_root):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Evidence storage path is outside allowed capture directory",
+            )
+        if resolved_path.is_file():
+            file_size = resolved_path.stat().st_size
+            max_read_bytes = RAW_HTML_PREVIEW_LIMIT * 4 + 1
+            with resolved_path.open("rb") as fh:
+                chunk = fh.read(max_read_bytes)
+            decoded = chunk.decode("utf-8", errors="replace")
+            is_truncated = len(decoded) > RAW_HTML_PREVIEW_LIMIT or file_size > len(chunk)
+            raw_html = decoded[:RAW_HTML_PREVIEW_LIMIT]
         return EvidenceDetailItem(
             id=ev.id,
             job_id=ev.job_id,
@@ -1576,6 +1598,15 @@ def build_core_router(require_core_user) -> APIRouter:
     def mcp_tool_catalog(_: CoreUser) -> dict[str, Any]:
         tools = [
             {
+                "name": "platform_whoami",
+                "group": "Shared Auth",
+                "scope": "operator / advertiser",
+                "http_endpoint": "GET /api/auth/me",
+                "description": (
+                    "Return the authenticated user's role, company scope, and allowed workspaces."
+                ),
+            },
+            {
                 "name": "harbourline_analyze_campaign",
                 "group": "Harbourline Advertiser",
                 "scope": "company_id",
@@ -1603,7 +1634,7 @@ def build_core_router(require_core_user) -> APIRouter:
                 ),
             },
             {
-                "name": "harbourline_run_budget_optimization",
+                "name": "harbourline_run_research",
                 "group": "Harbourline Advertiser",
                 "scope": "company_id",
                 "http_endpoint": "POST /api/harbourline/research/run",
@@ -1637,13 +1668,6 @@ def build_core_router(require_core_user) -> APIRouter:
                 ),
             },
             {
-                "name": "core_trigger_collection_job",
-                "group": "Collection Core Operator",
-                "scope": "operator / admin",
-                "http_endpoint": "POST /api/core/jobs",
-                "description": "Enqueue an asynchronous Celery Scrapling collection job via Redis.",
-            },
-            {
                 "name": "core_list_jobs",
                 "group": "Collection Core Operator",
                 "scope": "operator / admin",
@@ -1651,7 +1675,7 @@ def build_core_router(require_core_user) -> APIRouter:
                 "description": "Inspect running, completed, and failed collection jobs and counts.",
             },
             {
-                "name": "core_list_accepted_records",
+                "name": "core_list_records",
                 "group": "Collection Core Operator",
                 "scope": "operator / admin",
                 "http_endpoint": "GET /api/core/records",
@@ -1660,21 +1684,21 @@ def build_core_router(require_core_user) -> APIRouter:
                 ),
             },
             {
-                "name": "core_list_quarantined_records",
-                "group": "Collection Core Operator",
-                "scope": "operator / admin",
-                "http_endpoint": "GET /api/core/quarantine",
-                "description": (
-                    "Inspect schema-violating scraped rows quarantined with field errors."
-                ),
-            },
-            {
-                "name": "core_get_raw_evidence",
+                "name": "core_inspect_evidence",
                 "group": "Collection Core Operator",
                 "scope": "operator / admin",
                 "http_endpoint": "GET /api/core/evidence/{evidence_id}",
                 "description": (
                     "Retrieve SHA-256 verified raw HTML capture snapshot for auditability."
+                ),
+            },
+            {
+                "name": "core_check_proxies",
+                "group": "Collection Core Operator",
+                "scope": "operator / admin",
+                "http_endpoint": "POST /api/core/proxies/check-all",
+                "description": (
+                    "Run live health and latency checks across authorised proxy endpoints."
                 ),
             },
             {
@@ -1798,7 +1822,6 @@ def build_core_router(require_core_user) -> APIRouter:
             source_id=s.source_id,
             source_name=source_name,
             interval_minutes=s.interval_minutes,
-            cron_expr=s.cron_expr,
             keyword_override=s.keyword_override,
             proxy_mode=s.proxy_mode,
             max_items=s.max_items,
@@ -1863,7 +1886,6 @@ def build_core_router(require_core_user) -> APIRouter:
             name=payload.name,
             source_id=source.id,
             interval_minutes=payload.interval_minutes,
-            cron_expr=(payload.cron_expr or "").strip() or None,
             keyword_override=(payload.keyword_override or "").strip() or None,
             proxy_mode=(payload.proxy_mode or "direct").strip() or "direct",
             max_items=payload.max_items,
@@ -1932,38 +1954,12 @@ def build_core_router(require_core_user) -> APIRouter:
             db.refresh(job)
             return _enrich_jobs(db, [job])[0]
 
-        sched_proxy = (sched.proxy_mode or "").strip()
-        target_profile = profile
-        if sched_proxy:
-            if sched_proxy not in {"auto", "direct"}:
-                resolved_ep = _resolve_proxy_endpoint(db, sched_proxy)
-                if resolved_ep is not None:
-                    sched_proxy = resolved_ep.name
-            if profile.configuration.get("proxy_mode") != sched_proxy:
-                updated_cfg = {**profile.configuration, "proxy_mode": sched_proxy}
-                cfg_hash = compute_config_hash(updated_cfg)
-                matched_prof = db.scalar(
-                    select(ProfileVersion).where(
-                        ProfileVersion.source_id == source.id,
-                        ProfileVersion.config_hash == cfg_hash,
-                    )
-                )
-                if matched_prof is None:
-                    latest_ver = db.scalar(
-                        select(ProfileVersion)
-                        .where(ProfileVersion.source_id == source.id)
-                        .order_by(ProfileVersion.version.desc())
-                    )
-                    matched_prof = ProfileVersion(
-                        source_id=source.id,
-                        version=(latest_ver.version + 1) if latest_ver else 1,
-                        config_hash=cfg_hash,
-                        configuration=updated_cfg,
-                        is_active=True,
-                    )
-                    db.add(matched_prof)
-                    db.flush()
-                target_profile = matched_prof
+        try:
+            target_profile = resolve_schedule_profile(
+                db, source, profile, sched.proxy_mode or ""
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
         job = CollectionJob(
             source_id=source.id,
