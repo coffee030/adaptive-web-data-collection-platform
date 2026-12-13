@@ -1162,6 +1162,46 @@ def compute_unit_economics_diagnostics(
     }
 
 
+def _build_three_scenarios(
+    *,
+    impressions: int,
+    base_ctr: float,
+    base_cvr: float,
+    value_per_conversion_hkd: float,
+    spend_hkd: float,
+    contribution_margin: float,
+) -> dict[str, dict[str, Any]]:
+    return {
+        "conservative": compute_payback_scenario(
+            label="保守底線 (Conservative)",
+            impressions=impressions,
+            ctr=base_ctr * 0.7,
+            cvr=base_cvr * 0.75,
+            value_per_conversion_hkd=value_per_conversion_hkd,
+            spend_hkd=spend_hkd,
+            contribution_margin=contribution_margin,
+        ),
+        "base": compute_payback_scenario(
+            label="基準預測 (Base)",
+            impressions=impressions,
+            ctr=base_ctr,
+            cvr=base_cvr,
+            value_per_conversion_hkd=value_per_conversion_hkd,
+            spend_hkd=spend_hkd,
+            contribution_margin=contribution_margin,
+        ),
+        "optimistic": compute_payback_scenario(
+            label="樂觀潛力 (Optimistic)",
+            impressions=impressions,
+            ctr=base_ctr * 1.35,
+            cvr=base_cvr * 1.25,
+            value_per_conversion_hkd=value_per_conversion_hkd,
+            spend_hkd=spend_hkd,
+            contribution_margin=contribution_margin,
+        ),
+    }
+
+
 def simulate_custom_plan(
     *,
     selected_kols: list[dict[str, Any]],
@@ -1191,35 +1231,14 @@ def simulate_custom_plan(
     over_budget = max(0, total_spend - budget_hkd)
     utilization_pct = round((total_spend / budget_hkd) * 100.0, 1) if budget_hkd > 0 else 0.0
 
-    scenarios = {
-        "conservative": compute_payback_scenario(
-            label="保守底線 (Conservative)",
-            impressions=total_impressions,
-            ctr=base_ctr * 0.7,
-            cvr=base_cvr * 0.75,
-            value_per_conversion_hkd=effective_aov,
-            spend_hkd=float(total_spend),
-            contribution_margin=margin,
-        ),
-        "base": compute_payback_scenario(
-            label="基準預測 (Base)",
-            impressions=total_impressions,
-            ctr=base_ctr,
-            cvr=base_cvr,
-            value_per_conversion_hkd=effective_aov,
-            spend_hkd=float(total_spend),
-            contribution_margin=margin,
-        ),
-        "optimistic": compute_payback_scenario(
-            label="樂觀潛力 (Optimistic)",
-            impressions=total_impressions,
-            ctr=base_ctr * 1.35,
-            cvr=base_cvr * 1.25,
-            value_per_conversion_hkd=effective_aov,
-            spend_hkd=float(total_spend),
-            contribution_margin=margin,
-        ),
-    }
+    scenarios = _build_three_scenarios(
+        impressions=total_impressions,
+        base_ctr=base_ctr,
+        base_cvr=base_cvr,
+        value_per_conversion_hkd=effective_aov,
+        spend_hkd=float(total_spend),
+        contribution_margin=margin,
+    )
 
     payback_curve = compute_payback_curve(
         spend_hkd=float(total_spend),
@@ -1523,6 +1542,17 @@ def _infer_sector_from_text(text: str) -> tuple[str, bool]:
     return "Dining", False
 
 
+def _as_positive_int(raw_v: Any) -> int | None:
+    if (
+        isinstance(raw_v, (int, float))
+        and not isinstance(raw_v, bool)
+        and math.isfinite(raw_v)
+        and raw_v > 0
+    ):
+        return int(raw_v)
+    return None
+
+
 def compute_creator_aqs(
     video_history: list[dict[str, Any]] | None = None,
     observed_views: int | None = None,
@@ -1536,24 +1566,11 @@ def compute_creator_aqs(
     cross-platform verifiability, and brand safety without fabricating any metrics.
     """
     videos = [v for v in (video_history or []) if isinstance(v, dict)]
-    valid_views: list[int] = []
-    for v in videos:
-        raw_v = v.get("views")
-        if (
-            isinstance(raw_v, (int, float))
-            and not isinstance(raw_v, bool)
-            and math.isfinite(raw_v)
-            and raw_v > 0
-        ):
-            valid_views.append(int(raw_v))
-    if (
-        not valid_views
-        and isinstance(observed_views, (int, float))
-        and not isinstance(observed_views, bool)
-        and math.isfinite(observed_views)
-        and observed_views > 0
-    ):
-        valid_views = [int(observed_views)]
+    valid_views = [
+        iv for v in videos if (iv := _as_positive_int(v.get("views"))) is not None
+    ]
+    if not valid_views and (obs_iv := _as_positive_int(observed_views)) is not None:
+        valid_views = [obs_iv]
 
     factors: list[str] = []
     score = 0.0
@@ -1564,7 +1581,7 @@ def compute_creator_aqs(
         med = float(median(valid_views))
         mean_v = sum(valid_views) / len(valid_views)
         peak = float(max(valid_views))
-        sd = pstdev(valid_views) if len(valid_views) >= 2 else 0.0
+        sd = pstdev(valid_views)
         cv = (sd / mean_v) if mean_v > 0 else 0.0
         peak_ratio = (peak / med) if med > 0 else 1.0
 
@@ -2020,40 +2037,230 @@ _BOILERPLATE_TOKENS = {
 }
 
 
+_MD_CODE_RE = re.compile(r"```[\s\S]*?```")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_URL_RE = re.compile(r"https?://\S+")
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s*")
+_MD_LIST_RE = re.compile(r"(?m)^\s*(?:[-*•>]+|\d+[.)])\s+")
+_MD_EMPH_RE = re.compile(r"[*_`~]+")
+_CURRENCY_RE = re.compile(
+    r"(?:hk\$|hkd|\$)\s*[0-9,]+(?:\.[0-9]+)?\s*(?:萬|万|w|千|k)?",
+    flags=re.IGNORECASE,
+)
+_NON_ALNUM_CJK_RE = re.compile(r"[^A-Za-z0-9\u4e00-\u9fff\s-]")
+_WS_RE = re.compile(r"\s+")
+_DIGITS_ONLY_RE = re.compile(r"\d+")
+_HAS_ALNUM_CJK_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_PRICE_RE = re.compile(
+    r"(?:賣|售價|定價|客單價|單價|每[件盒個份套支瓶]|"
+    r"priced?(?:\s+at)?|selling(?:\s+(?:for|at))?|price|aov)"
+    r"\s*(?:為|is|:)?\s*(?:hk\$|hkd|\$|港幣|港元)?\s*"
+    r"([0-9,]+(?:\.[0-9]+)?|[一二兩两三四五六七八九十]+)"
+    r"\s*(萬|万|w|千|k)?\s*(?:蚊|港元|港幣|hkd)?",
+    flags=re.IGNORECASE,
+)
+_CN_HALF_BUDGET_RE = re.compile(
+    r"(?:預算|廣告費|投放|資金|budget|spend)\s*(?:約|大概|為|is|:)?\s*"
+    r"(?:hk\$|hkd|\$)?\s*([一二兩两三四五六七八九])萬([一二三四五六七八九半])",
+    flags=re.IGNORECASE,
+)
+_BUDGET_RES = (
+    re.compile(
+        r"(?:預算|廣告費|投放|資金|上限|budget|spend|cap)\s*(?:約|大概|為|of|is|:)?\s*"
+        r"(?:hk\$|hkd|\$|港幣|港元)?\s*"
+        r"([0-9,]+(?:\.[0-9]+)?|[一二兩两三四五六七八九十半]+)"
+        r"\s*(萬|万|w|千|k)?\s*(?:蚊|港元|港幣|hkd)?",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:hk\$|hkd|\$)\s*([0-9,]+(?:\.[0-9]+)?)\s*(萬|万|w|千|k)?",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"([0-9]+(?:\.[0-9]+)?)\s*(萬|万|w)\s*(?:蚊|港元|港幣|hkd)?",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(r"(?<![a-z0-9])([0-9]+(?:\.[0-9]+)?)\s*(k)(?![a-z0-9])", flags=re.IGNORECASE),
+)
+_PLATFORM_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("YouTube", re.compile(r"(?:youtube|(?<![a-z0-9])yt(?![a-z0-9])|油管)", flags=re.IGNORECASE)),
+    (
+        "Instagram",
+        re.compile(r"(?:instagram|(?<![a-z0-9])ig(?![a-z0-9])|ig\s*reels?)", flags=re.IGNORECASE),
+    ),
+    ("Threads", re.compile(r"(?:threads|脆)", flags=re.IGNORECASE)),
+    (
+        "X",
+        re.compile(
+            r"(?:(?<![a-z0-9])x(?![a-z0-9])|(?<![a-z0-9])twitter(?![a-z0-9]))",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "HK Media",
+        re.compile(r"(?:hk\s*media|香港媒體|新聞媒體|傳媒|editorial|press)", flags=re.IGNORECASE),
+    ),
+)
+_HK_MARKET_RE = re.compile(
+    r"(?:香港|港島|九龍|新界|深水埗|旺角|銅鑼灣|中環|尖沙咀|荃灣|沙田|元朗|觀塘|太古|灣仔|"
+    r"(?<![a-z0-9])hk(?![a-z0-9])|hong\s*kong|kowloon|sham\s*shui\s*po|"
+    r"mong\s*kok|causeway\s*bay|(?<![a-z0-9])tst(?![a-z0-9]))",
+    flags=re.IGNORECASE,
+)
+_RECENCY_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "30d",
+        re.compile(
+            r"(?:近\s*30\s*[日天]|30\s*days?|(?<![a-z0-9])30d(?![a-z0-9])|近一個月|近1個月|"
+            r"past\s+30\s+days?|last\s+month|this\s+month)",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "6m",
+        re.compile(
+            r"(?:近半年|半年|近\s*6\s*個月|6\s*個月|六個月|(?<![a-z0-9])6m(?![a-z0-9])|"
+            r"last\s+6\s+months?|past\s+6\s+months?|half\s+year)",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "12m",
+        re.compile(
+            r"(?:近一年|近\s*1\s*年|一年|12\s*個月|(?<![a-z0-9])12m(?![a-z0-9])|"
+            r"last\s+year|past\s+12\s+months?|past\s+year)",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    ("any", re.compile(r"(?:不限時間|所有時間|all\s*time|any\s*time)", flags=re.IGNORECASE)),
+)
+_TIER_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "nano",
+        re.compile(
+            r"(?:納米網紅|納米|(?<![a-z0-9])nano(?![a-z0-9])|素人|(?<![a-z0-9])koc(?![a-z0-9]))",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "micro",
+        re.compile(
+            r"(?:微網紅|微型網紅|微型kol|小網紅|細kol|小kol|"
+            r"(?<![a-z0-9])micro(?:\s+creators?|\s+kols?|\s+influencers?)?(?![a-z0-9]))",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "mid",
+        re.compile(
+            r"(?:中型網紅|腰部kol|腰部|"
+            r"(?<![a-z0-9])mid(?:-tier)?(?:\s+creators?|\s+kols?)?(?![a-z0-9]))",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "macro",
+        re.compile(
+            r"(?:大型網紅|頭部kol|頭部|頂流|明星|"
+            r"(?<![a-z0-9])macro(?:\s+creators?|\s+kols?)?(?![a-z0-9]))",
+            flags=re.IGNORECASE,
+        ),
+    ),
+)
+_GOAL_AWARENESS_RE = re.compile(r"(?:曝光|知名度|打響|awareness|reach)")
+_GOAL_VISITS_RE = re.compile(r"(?:到店|門市|堂食|人流|footfall|store\s*visits?)")
+_GOAL_LAUNCH_RE = re.compile(r"(?:新品|新推出|發佈|launch)")
+_GOAL_CONVERSIONS_RE = re.compile(r"(?:賣|銷量|轉化|下單|購買|sales|conversions?|orders?|roi)")
+_FORMAT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Short-form Reels / Shorts (45–60s)",
+        re.compile(r"(?:reels?|shorts?|短片|short\s*video)", flags=re.IGNORECASE),
+    ),
+    (
+        "Hands-On Unboxing & Review (8–12 min)",
+        re.compile(r"(?:開箱|unboxing)", flags=re.IGNORECASE),
+    ),
+    ("Neighbourhood Vlog & Taste Test", re.compile(r"(?:探店|試食|vlog)", flags=re.IGNORECASE)),
+    (
+        "Dedicated Deep Review & Comparison",
+        re.compile(r"(?:評測|實測|deep\s*review|comparison)", flags=re.IGNORECASE),
+    ),
+    (
+        "Live Stream Shopping & Q&A",
+        re.compile(r"(?:直播|livestream|live\s*stream)", flags=re.IGNORECASE),
+    ),
+)
+_AUDIENCE_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "HK Office Professionals 24–40",
+        re.compile(r"(?:上班族|白領|ol|professionals?|office\s*workers?)", flags=re.IGNORECASE),
+    ),
+    (
+        "HK Gen Z & Students 18–26",
+        re.compile(r"(?:學生|大學生|年輕人|gen\s*z|students?)", flags=re.IGNORECASE),
+    ),
+    (
+        "HK Parents & Families 28–45",
+        re.compile(r"(?:親子|媽媽|家長|家庭|parents?|famil(?:y|ies))", flags=re.IGNORECASE),
+    ),
+    ("HK Local Foodies 20–45", re.compile(r"(?:食貨|為食|foodie)", flags=re.IGNORECASE)),
+)
+_FILLER_RES = (
+    re.compile(
+        r"(?:一定要|必須要|必須|最好有|最好係|最好|希望|想要|想搵|幫我搵|幫我找|"
+        r"我想推廣|推廣|宣傳|廣告|目標|受眾|交付|策略|時間表|備註|計劃|簡報)",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:香港|本地|本地市場|hong\s*kong|(?<![a-z0-9])hk(?![a-z0-9]))",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(r"(?:同埋|以及|加上|還有|仲有|同|和|及|與)", flags=re.IGNORECASE),
+    re.compile(
+        r"(?:must\s+(?:be|have|use)|ideally|prefer(?:ably)?|looking\s+for|"
+        r"want\s+to\s+promote|promote|campaign\s+for|in\s+hk|with|and|from|"
+        r"the|for|last|past|creators?|influencers?|kols?)",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\b(?:in|on|at|to|of|a|an|is|are|be|we|our|my|this|that)\b|"
+        r"(?<![\u4e00-\u9fff])要(?![\u4e00-\u9fff]))",
+        flags=re.IGNORECASE,
+    ),
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?\n;。！？；,，、:：/\\|()（）\[\]{}·•+&~]+")
+
+
 def _strip_markdown(raw: str) -> str:
-    s = re.sub(r"```[\s\S]*?```", " ", raw)
-    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    s = re.sub(r"https?://\S+", " ", s)
-    s = re.sub(r"(?m)^\s*#{1,6}\s*", "", s)
-    s = re.sub(r"(?m)^\s*(?:[-*•>]+|\d+[.)])\s+", "", s)
-    s = re.sub(r"[*_`~]+", " ", s)
-    return s
+    s = _MD_CODE_RE.sub(" ", raw)
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _URL_RE.sub(" ", s)
+    s = _MD_HEADING_RE.sub("", s)
+    s = _MD_LIST_RE.sub("", s)
+    return _MD_EMPH_RE.sub(" ", s)
 
 
 def _sanitize_search_keyword(raw: str, fallback: str) -> str:
     """Produce a crisp 2-5 word YouTube search keyword (1 <= len <= 45), never punctuation-only."""
     s = _strip_markdown(raw or "")
-    s = re.sub(
-        r"(?:hk\$|hkd|\$)\s*[0-9,]+(?:\.[0-9]+)?\s*(?:萬|万|w|千|k)?",
-        " ",
-        s,
-        flags=re.IGNORECASE,
-    )
-    s = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff\s-]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip(" -")
+    s = _CURRENCY_RE.sub(" ", s)
+    s = _NON_ALNUM_CJK_RE.sub(" ", s)
+    s = _WS_RE.sub(" ", s).strip(" -")
 
     # Drop leading/trailing boilerplate ASCII words while preserving CJK product phrases
     tokens = [t for t in s.split(" ") if t]
     filtered: list[str] = []
     for tok in tokens:
         low = tok.lower()
-        if low in _BOILERPLATE_TOKENS:
-            continue
-        if re.fullmatch(r"\d+", tok):
+        if low in _BOILERPLATE_TOKENS or _DIGITS_ONLY_RE.fullmatch(tok):
             continue
         filtered.append(tok)
 
-    candidate_tokens = filtered if filtered else [t for t in tokens if not re.fullmatch(r"\d+", t)]
+    candidate_tokens = (
+        filtered if filtered else [t for t in tokens if not _DIGITS_ONLY_RE.fullmatch(t)]
+    )
     # Cap at 5 space-separated tokens
     candidate = " ".join(candidate_tokens[:5]).strip(" -")
 
@@ -2070,9 +2277,9 @@ def _sanitize_search_keyword(raw: str, fallback: str) -> str:
         else:
             candidate = candidate[:45].strip(" -")
 
-    if len(candidate) < 2 or not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", candidate):
-        fb = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff\s-]", " ", fallback or "香港 KOL")
-        fb = re.sub(r"\s+", " ", fb).strip(" -")[:45].strip(" -")
+    if len(candidate) < 2 or not _HAS_ALNUM_CJK_RE.search(candidate):
+        fb = _NON_ALNUM_CJK_RE.sub(" ", fallback or "香港 KOL")
+        fb = _WS_RE.sub(" ", fb).strip(" -")[:45].strip(" -")
         return fb if len(fb) >= 2 else "香港 KOL"
     return candidate
 
@@ -2114,10 +2321,10 @@ def parse_natural_language_brief(
     raw_input = (brief_text or "")[:8000]
     explicit_kw = _extract_explicit_keyword(raw_input)
     cleaned_md = _strip_markdown(raw_input)
-    text = re.sub(r"\s+", " ", cleaned_md).strip()
+    text = _WS_RE.sub(" ", cleaned_md).strip()
     if not text:
-        text = re.sub(r"\s+", " ", raw_input).strip()
-    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
+        text = _WS_RE.sub(" ", raw_input).strip()
+    has_cjk = bool(_HAS_CJK_RE.search(text))
     if language_hint in ("Cantonese", "English"):
         language = language_hint
     elif has_cjk or "cantonese" in text.lower() or "廣東話" in text or "粵語" in text:
@@ -2132,31 +2339,17 @@ def parse_natural_language_brief(
 
     # 1. Product price extraction before budget so "$180" in "賣$180" is never treated as budget
     product_price_hkd: int | None = None
-    price_patterns = [
-        r"(?:賣|售價|定價|客單價|單價|每[件盒個份套支瓶]|"
-        r"priced?(?:\s+at)?|selling(?:\s+(?:for|at))?|price|aov)"
-        r"\s*(?:為|is|:)?\s*(?:hk\$|hkd|\$|港幣|港元)?\s*"
-        r"([0-9,]+(?:\.[0-9]+)?|[一二兩两三四五六七八九十]+)"
-        r"\s*(萬|万|w|千|k)?\s*(?:蚊|港元|港幣|hkd)?",
-    ]
-    for pat in price_patterns:
-        m = re.search(pat, text, flags=re.IGNORECASE)
-        if m:
-            num = _parse_number_token(m.group(1), m.group(2) or "")
-            if num and 1 <= num <= 500_000:
-                product_price_hkd = int(round(num))
-                field_sources["product_price_hkd"] = "parsed_mandatory"
-                spans_to_strip.append(m.span())
-                break
+    m_price = _PRICE_RE.search(text)
+    if m_price:
+        num = _parse_number_token(m_price.group(1), m_price.group(2) or "")
+        if num and 1 <= num <= 500_000:
+            product_price_hkd = int(round(num))
+            field_sources["product_price_hkd"] = "parsed_mandatory"
+            spans_to_strip.append(m_price.span())
 
     # 2. Budget extraction (supports "預算2萬", "一萬五", "budget HK$25,000", "20k")
     budget_hkd: int | None = None
-    m_cn_half = re.search(
-        r"(?:預算|廣告費|投放|資金|budget|spend)\s*(?:約|大概|為|is|:)?\s*"
-        r"(?:hk\$|hkd|\$)?\s*([一二兩两三四五六七八九])萬([一二三四五六七八九半])",
-        text,
-        flags=re.IGNORECASE,
-    )
+    m_cn_half = _CN_HALF_BUDGET_RE.search(text)
     if m_cn_half:
         base_w = _CHINESE_DIGITS[m_cn_half.group(1)] * 10_000
         tail_key = m_cn_half.group(2)
@@ -2165,17 +2358,8 @@ def parse_natural_language_brief(
         field_sources["budget_hkd"] = "parsed_mandatory"
         spans_to_strip.append(m_cn_half.span())
     else:
-        budget_patterns = [
-            r"(?:預算|廣告費|投放|資金|上限|budget|spend|cap)\s*(?:約|大概|為|of|is|:)?\s*"
-            r"(?:hk\$|hkd|\$|港幣|港元)?\s*"
-            r"([0-9,]+(?:\.[0-9]+)?|[一二兩两三四五六七八九十半]+)"
-            r"\s*(萬|万|w|千|k)?\s*(?:蚊|港元|港幣|hkd)?",
-            r"(?:hk\$|hkd|\$)\s*([0-9,]+(?:\.[0-9]+)?)\s*(萬|万|w|千|k)?",
-            r"([0-9]+(?:\.[0-9]+)?)\s*(萬|万|w)\s*(?:蚊|港元|港幣|hkd)?",
-            r"(?<![a-z0-9])([0-9]+(?:\.[0-9]+)?)\s*(k)(?![a-z0-9])",
-        ]
-        for pat in budget_patterns:
-            for m in re.finditer(pat, text, flags=re.IGNORECASE):
+        for pat in _BUDGET_RES:
+            for m in pat.finditer(text):
                 s_idx, e_idx = m.span()
                 if any(s_idx < pe and e_idx > ps for ps, pe in spans_to_strip):
                     continue
@@ -2189,17 +2373,10 @@ def parse_natural_language_brief(
                 break
 
     # 3. Required platforms (ASCII boundaries handle CJK-adjacent tokens like "同IG")
-    platform_rules: list[tuple[str, str]] = [
-        ("YouTube", r"(?:youtube|(?<![a-z0-9])yt(?![a-z0-9])|油管)"),
-        ("Instagram", r"(?:instagram|(?<![a-z0-9])ig(?![a-z0-9])|ig\s*reels?)"),
-        ("Threads", r"(?:threads|脆)"),
-        ("X", r"(?:(?<![a-z0-9])x(?![a-z0-9])|(?<![a-z0-9])twitter(?![a-z0-9]))"),
-        ("HK Media", r"(?:hk\s*media|香港媒體|新聞媒體|傳媒|editorial|press)"),
-    ]
     platforms: list[str] = []
-    for plat_name, pat in platform_rules:
+    for plat_name, pat in _PLATFORM_RES:
         matched_any = False
-        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+        for m in pat.finditer(text):
             matched_any = True
             spans_to_strip.append(m.span())
         if matched_any:
@@ -2212,42 +2389,18 @@ def parse_natural_language_brief(
         defaults_applied.append("platforms")
 
     # 4. Market detection
-    hk_market_pat = (
-        r"(?:香港|港島|九龍|新界|深水埗|旺角|銅鑼灣|中環|尖沙咀|荃灣|沙田|元朗|觀塘|太古|灣仔|"
-        r"(?<![a-z0-9])hk(?![a-z0-9])|hong\s*kong|kowloon|sham\s*shui\s*po|"
-        r"mong\s*kok|causeway\s*bay|(?<![a-z0-9])tst(?![a-z0-9]))"
-    )
-    if re.search(hk_market_pat, text, flags=re.IGNORECASE):
-        market = "Hong Kong"
+    market = "Hong Kong"
+    if _HK_MARKET_RE.search(text):
         field_sources["market"] = "parsed_mandatory"
     else:
-        market = "Hong Kong"
         field_sources["market"] = "default"
         defaults_applied.append("market")
 
     # 5. Preferences: recency_window
     recency_window = "12m"
-    recency_rules = [
-        (
-            "30d",
-            r"(?:近\s*30\s*[日天]|30\s*days?|(?<![a-z0-9])30d(?![a-z0-9])|近一個月|近1個月|"
-            r"past\s+30\s+days?|last\s+month|this\s+month)",
-        ),
-        (
-            "6m",
-            r"(?:近半年|半年|近\s*6\s*個月|6\s*個月|六個月|(?<![a-z0-9])6m(?![a-z0-9])|"
-            r"last\s+6\s+months?|past\s+6\s+months?|half\s+year)",
-        ),
-        (
-            "12m",
-            r"(?:近一年|近\s*1\s*年|一年|12\s*個月|(?<![a-z0-9])12m(?![a-z0-9])|"
-            r"last\s+year|past\s+12\s+months?|past\s+year)",
-        ),
-        ("any", r"(?:不限時間|所有時間|all\s*time|any\s*time)"),
-    ]
     recency_matched = False
-    for rw_val, pat in recency_rules:
-        m = re.search(pat, text, flags=re.IGNORECASE)
+    for rw_val, pat in _RECENCY_RES:
+        m = pat.search(text)
         if m:
             recency_window = rw_val
             recency_matched = True
@@ -2261,30 +2414,9 @@ def parse_natural_language_brief(
 
     # 6. Preferences: creator_tier
     creator_tier = "any"
-    tier_rules = [
-        (
-            "nano",
-            r"(?:納米網紅|納米|(?<![a-z0-9])nano(?![a-z0-9])|素人|(?<![a-z0-9])koc(?![a-z0-9]))",
-        ),
-        (
-            "micro",
-            r"(?:微網紅|微型網紅|微型kol|小網紅|細kol|小kol|"
-            r"(?<![a-z0-9])micro(?:\s+creators?|\s+kols?|\s+influencers?)?(?![a-z0-9]))",
-        ),
-        (
-            "mid",
-            r"(?:中型網紅|腰部kol|腰部|"
-            r"(?<![a-z0-9])mid(?:-tier)?(?:\s+creators?|\s+kols?)?(?![a-z0-9]))",
-        ),
-        (
-            "macro",
-            r"(?:大型網紅|頭部kol|頭部|頂流|明星|"
-            r"(?<![a-z0-9])macro(?:\s+creators?|\s+kols?)?(?![a-z0-9]))",
-        ),
-    ]
     tier_matched = False
-    for t_val, pat in tier_rules:
-        m = re.search(pat, text, flags=re.IGNORECASE)
+    for t_val, pat in _TIER_RES:
+        m = pat.search(text)
         if m:
             creator_tier = t_val
             tier_matched = True
@@ -2314,16 +2446,16 @@ def parse_natural_language_brief(
 
     goal = "conversions"
     goal_matched = False
-    if re.search(r"(?:曝光|知名度|打響|awareness|reach)", lowered):
+    if _GOAL_AWARENESS_RE.search(lowered):
         goal = "awareness"
         goal_matched = True
-    elif re.search(r"(?:到店|門市|堂食|人流|footfall|store\s*visits?)", lowered):
+    elif _GOAL_VISITS_RE.search(lowered):
         goal = "store_visits"
         goal_matched = True
-    elif re.search(r"(?:新品|新推出|發佈|launch)", lowered):
+    elif _GOAL_LAUNCH_RE.search(lowered):
         goal = "product_launch"
         goal_matched = True
-    elif re.search(r"(?:賣|銷量|轉化|下單|購買|sales|conversions?|orders?|roi)", lowered):
+    elif _GOAL_CONVERSIONS_RE.search(lowered):
         goal = "conversions"
         goal_matched = True
     field_sources["goal"] = "parsed_preference" if goal_matched else "default"
@@ -2332,15 +2464,8 @@ def parse_natural_language_brief(
 
     content_format = str(bench["formats"][0])
     format_matched = False
-    format_rules = [
-        ("Short-form Reels / Shorts (45–60s)", r"(?:reels?|shorts?|短片|short\s*video)"),
-        ("Hands-On Unboxing & Review (8–12 min)", r"(?:開箱|unboxing)"),
-        ("Neighbourhood Vlog & Taste Test", r"(?:探店|試食|vlog)"),
-        ("Dedicated Deep Review & Comparison", r"(?:評測|實測|deep\s*review|comparison)"),
-        ("Live Stream Shopping & Q&A", r"(?:直播|livestream|live\s*stream)"),
-    ]
-    for fmt_val, pat in format_rules:
-        for m in re.finditer(pat, text, flags=re.IGNORECASE):
+    for fmt_val, pat in _FORMAT_RES:
+        for m in pat.finditer(text):
             if not format_matched:
                 content_format = fmt_val
                 format_matched = True
@@ -2353,14 +2478,8 @@ def parse_natural_language_brief(
         "香港本地消費者 (18–45歲)" if language == "Cantonese" else "Hong Kong Local Consumers 18–45"
     )
     audience_matched = False
-    audience_rules = [
-        ("HK Office Professionals 24–40", r"(?:上班族|白領|ol|professionals?|office\s*workers?)"),
-        ("HK Gen Z & Students 18–26", r"(?:學生|大學生|年輕人|gen\s*z|students?)"),
-        ("HK Parents & Families 28–45", r"(?:親子|媽媽|家長|家庭|parents?|famil(?:y|ies))"),
-        ("HK Local Foodies 20–45", r"(?:食貨|為食|foodie)"),
-    ]
-    for aud_val, pat in audience_rules:
-        m = re.search(pat, text, flags=re.IGNORECASE)
+    for aud_val, pat in _AUDIENCE_RES:
+        m = pat.search(text)
         if m:
             target_audience = aud_val
             audience_matched = True
@@ -2382,33 +2501,18 @@ def parse_natural_language_brief(
             for i in range(max(0, s_idx), min(len(chars), e_idx)):
                 chars[i] = " "
         residual = "".join(chars)
-        filler_pats = [
-            r"(?:一定要|必須要|必須|最好有|最好係|最好|希望|想要|想搵|幫我搵|幫我找|"
-            r"我想推廣|推廣|宣傳|廣告|目標|受眾|交付|策略|時間表|備註|計劃|簡報)",
-            r"(?:香港|本地|本地市場|hong\s*kong|(?<![a-z0-9])hk(?![a-z0-9]))",
-            r"(?:同埋|以及|加上|還有|仲有|同|和|及|與)",
-            r"(?:must\s+(?:be|have|use)|ideally|prefer(?:ably)?|looking\s+for|"
-            r"want\s+to\s+promote|promote|campaign\s+for|in\s+hk|with|and|from|"
-            r"the|for|last|past|creators?|influencers?|kols?)",
-            r"(?:\b(?:in|on|at|to|of|a|an|is|are|be|we|our|my|this|that)\b|"
-            r"(?<![\u4e00-\u9fff])要(?![\u4e00-\u9fff]))",
-        ]
-        for fpat in filler_pats:
-            residual = re.sub(fpat, " ", residual, flags=re.IGNORECASE)
+        for fpat in _FILLER_RES:
+            residual = fpat.sub(" ", residual)
 
         # Pick highest-signal clause from multi-sentence residuals
-        clauses = [
-            c.strip()
-            for c in re.split(r"[.!?\n;。！？；,，、:：/\\|()（）\[\]{}·•+&~]+", residual)
-            if c.strip()
-        ]
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(residual) if c.strip()]
         best_clause = ""
         best_clause_score = -1
         for clause in clauses:
             cand = _sanitize_search_keyword(clause, "")
             if not cand or cand == "香港 KOL":
                 continue
-            cjk_count = len(re.findall(r"[\u4e00-\u9fff]", cand))
+            cjk_count = len(_HAS_CJK_RE.findall(cand))
             word_count = len(cand.split())
             c_score = cjk_count * 3 + min(word_count, 5) * 4 + min(len(cand), 24)
             # Bonus if clause contains a sector cue
@@ -2530,6 +2634,20 @@ def parse_natural_language_brief(
     result["preferences"]["target_audience"] = str(result["preferences"]["target_audience"])[:48]
 
     return result
+
+
+def _format_ai_insight(ins: AIInsight | None, risk_flags: list[Any]) -> dict[str, Any] | None:
+    if not ins or ins.status != "completed":
+        return None
+    return {
+        "status": ins.status,
+        "summary": ins.summary,
+        "brand_fit_notes": ins.brand_fit_notes,
+        "hk_relevance_score": ins.hk_relevance_score,
+        "creator_style": ins.creator_style,
+        "topics": ins.topics,
+        "risk_flags": risk_flags,
+    }
 
 
 def build_decision_report(
@@ -2691,19 +2809,7 @@ def build_decision_report(
                 "captured_at": freshness["captured_at"],
                 "age_hours": freshness["age_hours"],
                 "freshness_status": freshness["freshness_status"],
-                "ai_insight": (
-                    {
-                        "status": ins.status,
-                        "summary": ins.summary,
-                        "brand_fit_notes": ins.brand_fit_notes,
-                        "hk_relevance_score": ins.hk_relevance_score,
-                        "creator_style": ins.creator_style,
-                        "topics": ins.topics,
-                        "risk_flags": risk_flags,
-                    }
-                    if ins and ins.status == "completed"
-                    else None
-                ),
+                "ai_insight": _format_ai_insight(ins, risk_flags),
                 "recommended_format": content_format.strip()
                 if content_format and content_format.strip()
                 else bench["formats"][0],
@@ -2767,15 +2873,7 @@ def build_decision_report(
             if ins and ins.status == "completed" and (entry["ai_insight"] is None or is_new_top):
                 risk_flags = list(ins.risk_flags) if ins.risk_flags else []
                 entry["brand_safety"] = "review_recommended" if risk_flags else "low_risk"
-                entry["ai_insight"] = {
-                    "status": ins.status,
-                    "summary": ins.summary,
-                    "brand_fit_notes": ins.brand_fit_notes,
-                    "hk_relevance_score": ins.hk_relevance_score,
-                    "creator_style": ins.creator_style,
-                    "topics": ins.topics,
-                    "risk_flags": risk_flags,
-                }
+                entry["ai_insight"] = _format_ai_insight(ins, risk_flags)
 
     tier_order = {"nano": 0, "micro": 1, "mid": 2, "macro": 3}
     active_platform_set = {p.lower() for p in active_platforms}
@@ -2927,35 +3025,14 @@ def build_decision_report(
     est_impressions = full_plan["estimated_impressions"]
     allocated_spend = float(full_plan["total_allocated_hkd"])
 
-    scenarios = {
-        "conservative": compute_payback_scenario(
-            label="保守底線 (Conservative)",
-            impressions=est_impressions,
-            ctr=bench["base_ctr"] * 0.7,
-            cvr=bench["base_cvr"] * 0.75,
-            value_per_conversion_hkd=bench["avg_order_hkd"],
-            spend_hkd=allocated_spend,
-            contribution_margin=bench["margin"],
-        ),
-        "base": compute_payback_scenario(
-            label="基準預測 (Base)",
-            impressions=est_impressions,
-            ctr=bench["base_ctr"],
-            cvr=bench["base_cvr"],
-            value_per_conversion_hkd=bench["avg_order_hkd"],
-            spend_hkd=allocated_spend,
-            contribution_margin=bench["margin"],
-        ),
-        "optimistic": compute_payback_scenario(
-            label="樂觀潛力 (Optimistic)",
-            impressions=est_impressions,
-            ctr=bench["base_ctr"] * 1.35,
-            cvr=bench["base_cvr"] * 1.25,
-            value_per_conversion_hkd=bench["avg_order_hkd"],
-            spend_hkd=allocated_spend,
-            contribution_margin=bench["margin"],
-        ),
-    }
+    scenarios = _build_three_scenarios(
+        impressions=est_impressions,
+        base_ctr=bench["base_ctr"],
+        base_cvr=bench["base_cvr"],
+        value_per_conversion_hkd=bench["avg_order_hkd"],
+        spend_hkd=allocated_spend,
+        contribution_margin=bench["margin"],
+    )
 
     payback_curve = compute_payback_curve(
         spend_hkd=allocated_spend,

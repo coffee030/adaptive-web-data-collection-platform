@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, Suspense, lazy, useCallback, useEffect, useState } from "react";
 import {
   Activity,
   Bot,
@@ -10,12 +10,52 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { CollectionCoreWorkspace } from "./components/CollectionCoreWorkspace";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { CopilotSidebar } from "./components/CopilotSidebar";
-import { HarbourlineWorkspace } from "./components/HarbourlineWorkspace";
 import { useToast } from "./components/ToastProvider";
 import { Button, Card, Input } from "./components/ui";
+
+const CollectionCoreWorkspace = lazy(() =>
+  import("./components/CollectionCoreWorkspace").then((m) => ({
+    default: m.CollectionCoreWorkspace,
+  }))
+);
+const HarbourlineWorkspace = lazy(() =>
+  import("./components/HarbourlineWorkspace").then((m) => ({
+    default: m.HarbourlineWorkspace,
+  }))
+);
+
+function WorkspaceSkeleton() {
+  return (
+    <div className="space-y-5 animate-pulse" aria-busy="true" aria-label="Loading workspace">
+      <div className="rounded-3xl border border-[#E7E5E0] bg-white/80 p-6 shadow-xs">
+        <div className="flex items-center justify-between gap-4">
+          <div className="h-6 w-56 rounded-full bg-[#EFECE5]" />
+          <div className="h-8 w-40 rounded-full bg-[#EFECE5]" />
+        </div>
+        <div className="mt-4 h-4 w-80 rounded-full bg-[#F5F3ED]" />
+      </div>
+      <div className="grid gap-4 md:grid-cols-3">
+        <div className="h-44 rounded-3xl border border-[#E7E5E0] bg-white/75 p-5">
+          <div className="h-4 w-28 rounded-full bg-[#EFECE5]" />
+          <div className="mt-4 h-8 w-36 rounded-xl bg-[#F5F3ED]" />
+          <div className="mt-4 h-3 w-full rounded-full bg-[#F5F3ED]" />
+        </div>
+        <div className="h-44 rounded-3xl border border-[#E7E5E0] bg-white/75 p-5">
+          <div className="h-4 w-28 rounded-full bg-[#EFECE5]" />
+          <div className="mt-4 h-8 w-36 rounded-xl bg-[#F5F3ED]" />
+          <div className="mt-4 h-3 w-full rounded-full bg-[#F5F3ED]" />
+        </div>
+        <div className="h-44 rounded-3xl border border-[#E7E5E0] bg-white/75 p-5">
+          <div className="h-4 w-28 rounded-full bg-[#EFECE5]" />
+          <div className="mt-4 h-8 w-36 rounded-xl bg-[#F5F3ED]" />
+          <div className="mt-4 h-3 w-full rounded-full bg-[#F5F3ED]" />
+        </div>
+      </div>
+    </div>
+  );
+}
 import {
   api,
   ApiError,
@@ -468,15 +508,19 @@ export default function App() {
               <p className="text-sm text-[#6E6E73]">{accessDeniedMessage}</p>
             </div>
           </Card>
-        ) : activeWorkspace === "harbourline" ? (
-          <HarbourlineWorkspace
-            user={user}
-            campaigns={campaigns}
-            onCampaignCreated={(created) => setCampaigns((prev) => [created, ...prev])}
-            onError={setActionError}
-          />
         ) : (
-          <CollectionCoreWorkspace overview={coreOverview} onError={setActionError} />
+          <Suspense fallback={<WorkspaceSkeleton />}>
+            {activeWorkspace === "harbourline" ? (
+              <HarbourlineWorkspace
+                user={user}
+                campaigns={campaigns}
+                onCampaignCreated={(created) => setCampaigns((prev) => [created, ...prev])}
+                onError={setActionError}
+              />
+            ) : (
+              <CollectionCoreWorkspace overview={coreOverview} onError={setActionError} />
+            )}
+          </Suspense>
         )}
       </main>
 
