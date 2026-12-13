@@ -154,9 +154,28 @@ def test_saved_campaign_plans_actuals_and_company_isolation(test_db: None) -> No
         assert patched.status_code == 200
         assert patched.json()["actual_roas"] == 3.0
 
+        skincare_created = skincare_client.post(
+            "/api/harbourline/plans",
+            json={
+                "name": "Q2 GlowLab Serum Push",
+                "sector": "Skincare",
+                "keyword": "抗老精華",
+                "platforms": ["YouTube", "Instagram"],
+                "budget_hkd": 15000,
+                "goal": "conversions",
+                "selected_kols": [
+                    {"creator_name": "HK Beauty Lab", "quote_hkd": 7500, "observed_views": 32000}
+                ],
+                "predicted_summary": {"expected_roas": 2.1, "payback_days": 18},
+            },
+        )
+        assert skincare_created.status_code == 201
+
         other_list = skincare_client.get("/api/harbourline/plans")
         assert other_list.status_code == 200
-        assert all(p["id"] != plan_id for p in other_list.json())
+        other_plans = other_list.json()
+        assert len(other_plans) > 0, "Expected skincare_client to see its own saved plan"
+        assert all(p["id"] != plan_id for p in other_plans)
 
         forbidden_patch = skincare_client.patch(
             f"/api/harbourline/plans/{plan_id}/actuals",

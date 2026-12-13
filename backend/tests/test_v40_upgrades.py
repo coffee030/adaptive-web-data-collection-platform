@@ -50,16 +50,32 @@ def _login(client: TestClient, username: str, password: str) -> None:
 def test_core_sources_and_schedules_hide_fixtures_by_default(
     v40_env: sessionmaker[Session],
 ) -> None:
+    with v40_env() as db:
+        db.add(
+            Source(
+                name="Live Non-Fixture Check",
+                base_url="https://example.org",
+                approval_status="approved",
+                is_fixture=False,
+                rate_limit_ms=1000,
+            )
+        )
+        db.commit()
+
     with TestClient(app) as client:
         _login(client, "admin", "admin123")
 
         ui_sources = client.get("/api/core/sources?include_fixtures=false")
         assert ui_sources.status_code == 200
-        assert all(not s["is_fixture"] for s in ui_sources.json())
+        non_fixture_sources = ui_sources.json()
+        assert len(non_fixture_sources) > 0, "Expected at least one non-fixture source"
+        assert all(not s["is_fixture"] for s in non_fixture_sources)
+        assert any(s["name"] == "Live Non-Fixture Check" for s in non_fixture_sources)
 
         all_sources = client.get("/api/core/sources?include_fixtures=true")
         assert all_sources.status_code == 200
         assert any(s["is_fixture"] for s in all_sources.json())
+        assert len(all_sources.json()) > len(non_fixture_sources)
 
 
 def test_enriched_schedule_fields_and_last_job_status(

@@ -103,7 +103,9 @@ def test_company_isolation_blocks_core_and_cross_company_reads(client: TestClien
 
     skincare_list = client.get("/api/harbourline/campaigns", headers=skincare_headers)
     assert skincare_list.status_code == 200
-    assert all(item["company_id"] == "glowlab_hk" for item in skincare_list.json())
+    skincare_campaigns = skincare_list.json()
+    assert len(skincare_campaigns) > 0, "Expected seeded campaigns for glowlab_hk"
+    assert all(item["company_id"] == "glowlab_hk" for item in skincare_campaigns)
 
 
 def test_logout_invalidates_session(client: TestClient) -> None:

@@ -428,6 +428,305 @@ _IGNORED_EMAIL_LOCAL_PREFIXES = (
     "do_not_reply",
 )
 
+_KNOWN_VALID_TLDS = {
+    "com",
+    "net",
+    "org",
+    "edu",
+    "gov",
+    "mil",
+    "int",
+    "biz",
+    "info",
+    "name",
+    "pro",
+    "mobi",
+    "coop",
+    "aero",
+    "jobs",
+    "museum",
+    "travel",
+    "asia",
+    "cat",
+    "tel",
+    "xyz",
+    "club",
+    "vip",
+    "top",
+    "win",
+    "icu",
+    "lol",
+    "fun",
+    "run",
+    "bar",
+    "pub",
+    "ink",
+    "art",
+    "bio",
+    "eco",
+    "fit",
+    "law",
+    "tax",
+    "vet",
+    "pet",
+    "car",
+    "cars",
+    "auto",
+    "casa",
+    "haus",
+    "sale",
+    "shop",
+    "store",
+    "boutique",
+    "market",
+    "deals",
+    "gift",
+    "gifts",
+    "gold",
+    "toys",
+    "wine",
+    "beer",
+    "cafe",
+    "coffee",
+    "pizza",
+    "menu",
+    "food",
+    "rest",
+    "kitchen",
+    "cooking",
+    "recipes",
+    "yoga",
+    "golf",
+    "bike",
+    "ski",
+    "surf",
+    "team",
+    "game",
+    "games",
+    "play",
+    "live",
+    "life",
+    "love",
+    "care",
+    "help",
+    "chat",
+    "social",
+    "blog",
+    "news",
+    "media",
+    "press",
+    "video",
+    "film",
+    "movie",
+    "music",
+    "band",
+    "audio",
+    "radio",
+    "photo",
+    "photos",
+    "pics",
+    "camera",
+    "design",
+    "studio",
+    "agency",
+    "works",
+    "work",
+    "world",
+    "earth",
+    "space",
+    "cloud",
+    "tech",
+    "dev",
+    "app",
+    "web",
+    "site",
+    "online",
+    "page",
+    "link",
+    "click",
+    "host",
+    "domains",
+    "email",
+    "codes",
+    "code",
+    "data",
+    "ai",
+    "io",
+    "co",
+    "me",
+    "tv",
+    "cc",
+    "gg",
+    "ly",
+    "to",
+    "fm",
+    "sh",
+    "ac",
+    "im",
+    "vc",
+    "ws",
+    "la",
+    "so",
+    "nu",
+    "cx",
+    "bz",
+    "ag",
+    "sc",
+    "st",
+    "tc",
+    "vg",
+    "ms",
+    "gs",
+    "dj",
+    "hk",
+    "uk",
+    "tw",
+    "sg",
+    "jp",
+    "kr",
+    "cn",
+    "mo",
+    "my",
+    "th",
+    "vn",
+    "ph",
+    "id",
+    "in",
+    "au",
+    "nz",
+    "us",
+    "ca",
+    "mx",
+    "br",
+    "ar",
+    "cl",
+    "pe",
+    "eu",
+    "de",
+    "fr",
+    "es",
+    "it",
+    "nl",
+    "be",
+    "ch",
+    "at",
+    "se",
+    "no",
+    "dk",
+    "fi",
+    "ie",
+    "pt",
+    "pl",
+    "cz",
+    "gr",
+    "hu",
+    "ro",
+    "ru",
+    "ua",
+    "tr",
+    "il",
+    "ae",
+    "sa",
+    "za",
+    "ng",
+    "ke",
+    "eg",
+    "company",
+    "community",
+    "compare",
+    "computer",
+    "comcast",
+    "coach",
+    "college",
+    "cologne",
+    "condos",
+    "construction",
+    "consulting",
+    "contact",
+    "contractors",
+    "cool",
+    "country",
+    "coupons",
+    "courses",
+    "network",
+    "organic",
+    "education",
+    "academy",
+    "digital",
+    "solutions",
+}
+
+_CAMEL_TLD_PREFIXES = tuple(
+    sorted(
+        (*_KNOWN_VALID_TLDS, *_IGNORED_EMAIL_TLDS),
+        key=len,
+        reverse=True,
+    )
+)
+
+_LOWER_TLD_PREFIXES = tuple(
+    sorted(
+        (
+            "company",
+            "community",
+            "computer",
+            "consulting",
+            "contact",
+            "coffee",
+            "codes",
+            "network",
+            "organic",
+            "education",
+            "agency",
+            "studio",
+            "media",
+            "digital",
+            "solutions",
+            "com",
+            "net",
+            "org",
+            "edu",
+            "gov",
+            "biz",
+            "info",
+            "hk",
+            "uk",
+            "io",
+            "co",
+            "tw",
+            "sg",
+            "jp",
+            "kr",
+            "cn",
+            "tv",
+            "cc",
+            "xyz",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _truncate_tld_boundary(raw_last_label: str) -> str:
+    """Strip unspaced trailing bio words (e.g. .comklook, .comIG, .hkBooking) at TLD boundary."""
+    for tld in _CAMEL_TLD_PREFIXES:
+        n = len(tld)
+        if (
+            len(raw_last_label) > n
+            and raw_last_label[:n].lower() == tld
+            and raw_last_label[n - 1].islower()
+            and raw_last_label[n].isupper()
+        ):
+            return tld
+    last_lower = raw_last_label.lower()
+    if last_lower in _KNOWN_VALID_TLDS or last_lower in _IGNORED_EMAIL_TLDS:
+        return last_lower
+    for tld in _LOWER_TLD_PREFIXES:
+        if len(last_lower) > len(tld) and last_lower.startswith(tld):
+            return tld
+    return last_lower
+
 
 def extract_public_emails(text: str) -> list[str]:
     """Extract deduplicated public business contact emails, filtering static/placeholder noise."""
@@ -441,10 +740,20 @@ def extract_public_emails(text: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for match in _EMAIL_RE.finditer(decoded):
-        email = match.group(1).strip().lower()
-        if not email or len(email) > 160 or ".." in email:
+        raw_email = match.group(1).strip()
+        if not raw_email or ".." in raw_email or "@" not in raw_email:
             continue
-        local_part, domain = email.split("@", 1)
+        raw_local, raw_domain = raw_email.split("@", 1)
+        raw_labels = raw_domain.split(".")
+        if len(raw_labels) < 2:
+            continue
+        truncated_last = _truncate_tld_boundary(raw_labels[-1])
+        labels = [lbl.lower() for lbl in raw_labels[:-1]] + [truncated_last]
+        local_part = raw_local.lower()
+        domain = ".".join(labels)
+        email = f"{local_part}@{domain}"
+        if len(email) > 160:
+            continue
         if (
             not local_part
             or local_part.startswith(".")
@@ -454,7 +763,6 @@ def extract_public_emails(text: str) -> list[str]:
             continue
         if domain.startswith(".") or domain.startswith("-") or ".-" in domain or "-." in domain:
             continue
-        labels = domain.split(".")
         if labels[-1] in _IGNORED_EMAIL_TLDS:
             continue
         if re.fullmatch(r"\d+(?:\.\d+)?x", labels[0]) or domain.startswith(
