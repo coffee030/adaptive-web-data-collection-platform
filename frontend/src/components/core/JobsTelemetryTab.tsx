@@ -1,5 +1,33 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { motion } from "framer-motion";
+import {
+  AlertTriangle,
+  ArrowUpDown,
+  BarChart3,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Cpu,
+  Download,
+  ExternalLink,
+  FileCode2,
+  GitCompareArrows,
+  Info,
+  LayoutGrid,
+  Loader2,
+  Lock,
+  Network,
+  Pause,
+  Play,
+  RotateCcw,
+  Search,
+  Send,
+  Sparkles,
+  Square,
+  Table2,
+  X,
+  Zap,
+} from "lucide-react";
 import {
   Bar,
   BarChart,
@@ -12,32 +40,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import {
-  AlertTriangle,
-  ArrowUpDown,
-  CheckCircle2,
-  Clock,
-  Cpu,
-  Download,
-  ExternalLink,
-  FileCode2,
-  GitCompareArrows,
-  LayoutGrid,
-  Loader2,
-  Lock,
-  Network,
-  Pause,
-  Play,
-  RotateCcw,
-  Send,
-  Sparkles,
-  Square,
-  Table2,
-  X,
-  Zap,
-} from "lucide-react";
 import type {
   AIInsightItem,
+  CoreOverview,
   CoreTelemetryOverview,
   EvidenceDetailItem,
   JobInspectResponse,
@@ -52,16 +57,17 @@ import { useI18n } from "../../lib/i18n";
 import { classifyAccessWall, ShimmerBlock } from "../CreatorProfileView";
 import { Input } from "../ui";
 import {
-  CHART_COLORS,
   formatBytes,
+  formatDisplayUrl,
   formatDuration,
-  PIPELINE_STAGES,
+  statusChartColor,
   statusPillTone,
   type InspectorTab,
+  type JobQueueFilter,
 } from "./coreHelpers";
 
 export interface JobsTelemetryTabProps {
-  activePipelineStep: number;
+  overview: CoreOverview | null;
   workerCtrl: WorkerControlStatus | null;
   targetConcurrency: number;
   scalingValue: number | null;
@@ -83,6 +89,8 @@ export interface JobsTelemetryTabProps {
   selectedJobId: string | null;
   setSelectedJobId: (id: string | null) => void;
   inspectLoading: boolean;
+  inspectError: string | null;
+  onRetryInspect: () => void;
   inspected: JobInspectResponse | null;
   inspectorTab: InspectorTab;
   setInspectorTab: (tab: InspectorTab) => void;
@@ -119,11 +127,29 @@ export interface JobsTelemetryTabProps {
   handleReplayJobOffline: (jobId: string, payload: JobReplayPayload) => Promise<void>;
 }
 
+function isNeedsAttention(j: JobItem): boolean {
+  return j.status === "failed" || j.status === "partial" || j.quarantined_count > 0;
+}
+
+function buildReadableJobLabel(j: JobItem | undefined, fallbackId: string): string {
+  if (!j) return fallbackId;
+  const target = (j.target_label || "").trim();
+  if (target && /^https?:\/\//i.test(target)) {
+    const { host } = formatDisplayUrl(target);
+    return host.length > 18 ? `${host.slice(0, 16)}…` : host;
+  }
+  const src = (j.source_name || "").replace(/^Custom:\s*/i, "").trim();
+  if (src) {
+    return src.length > 16 ? `${src.slice(0, 14)}…` : src;
+  }
+  return fallbackId;
+}
+
 export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
   const { pick } = useI18n();
 
   const {
-    activePipelineStep,
+    overview,
     workerCtrl,
     targetConcurrency,
     scalingValue,
@@ -142,6 +168,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
     selectedJobId,
     setSelectedJobId,
     inspectLoading,
+    inspectError,
+    onRetryInspect,
     inspected,
     inspectorTab,
     setInspectorTab,
@@ -172,6 +200,11 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
     handleReplayJobOffline,
   } = props;
 
+  const [jobSearch, setJobSearch] = useState("");
+  const [queueFilter, setQueueFilter] = useState<JobQueueFilter>("all");
+  const [showTechMeta, setShowTechMeta] = useState(false);
+  const [showAnalytics, setShowAnalytics] = useState(false);
+
   const [replayItemSelector, setReplayItemSelector] = useState("");
   const [replayTitleSelector, setReplayTitleSelector] = useState("");
   const [replayLinkSelector, setReplayLinkSelector] = useState("");
@@ -180,7 +213,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
 
   useEffect(() => {
     setShowHealthyReplay(false);
-  }, [inspected?.job.id]);
+    setShowTechMeta(false);
+  }, [selectedJobId]);
 
   useEffect(() => {
     const suggested = jobDrift?.suggested_recipe;
@@ -218,158 +252,268 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
     });
   };
 
+  const healthyProxyCount = proxies.filter((p) => p.health_status === "healthy").length;
+  const needsAttentionCount = useMemo(() => jobs.filter(isNeedsAttention).length, [jobs]);
+  const runningCount = useMemo(
+    () => jobs.filter((j) => j.status === "running" || j.status === "queued").length,
+    [jobs]
+  );
+  const completedCount = useMemo(
+    () => jobs.filter((j) => j.status === "completed").length,
+    [jobs]
+  );
+
+  const filteredJobs = useMemo(() => {
+    const q = jobSearch.trim().toLowerCase();
+    return jobs.filter((j) => {
+      if (queueFilter === "attention" && !isNeedsAttention(j)) return false;
+      if (queueFilter === "running" && j.status !== "running" && j.status !== "queued") return false;
+      if (queueFilter === "completed" && j.status !== "completed") return false;
+      if (!q) return true;
+      return (
+        (j.source_name || "").toLowerCase().includes(q) ||
+        (j.target_label || "").toLowerCase().includes(q) ||
+        j.id.toLowerCase().includes(q) ||
+        j.status.toLowerCase().includes(q)
+      );
+    });
+  }, [jobs, jobSearch, queueFilter]);
+
+  const chartJobSeries = useMemo(() => {
+    if (!telemetry) return [];
+    const seenCounts = new Map<string, number>();
+    return telemetry.job_series.map((pt) => {
+      const match = jobs.find((j) => j.id.startsWith(pt.job));
+      const base = buildReadableJobLabel(match, pt.job);
+      const count = (seenCounts.get(base) ?? 0) + 1;
+      seenCounts.set(base, count);
+      const displayLabel = count > 1 ? `${base} #${count}` : base;
+      return {
+        ...pt,
+        label: displayLabel,
+        fullTitle: match?.source_name || match?.target_label || pt.job,
+      };
+    });
+  }, [telemetry, jobs]);
+
+  const totalStatusCount = useMemo(
+    () => statusPieData.reduce((acc, s) => acc + s.value, 0),
+    [statusPieData]
+  );
+
+  const activeInspected = inspected && inspected.job.id === selectedJobId ? inspected : null;
+
   return (
     <div className="space-y-5">
-      {/* 5-Stage Pipeline Bar */}
-      <div className="rounded-[26px] border border-black/[0.06] bg-white/95 p-4 shadow-[0_2px_12px_rgba(0,0,0,0.03)]">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-          {PIPELINE_STAGES.map((st, idx) => {
-            const completed = activePipelineStep >= idx + 1;
-            return (
-              <div
-                key={st.key}
-                className={`flex items-center gap-2 rounded-2xl border px-3 py-2 text-xs font-medium transition ${
-                  completed
-                    ? "border-emerald-200 bg-emerald-50/80 text-emerald-900"
-                    : "border-black/[0.06] bg-[#F5F5F7]/70 text-[#6E6E73]"
-                }`}
-              >
-                <CheckCircle2
-                  className={`h-3.5 w-3.5 shrink-0 ${completed ? "text-emerald-600" : "text-[#A1A1AA]"}`}
-                />
-                <span className="truncate">{pick(st.en, st.zh)}</span>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Operational Control Bento: 1x–8x Concurrency + Proxy A/B Failover + Reclaim Stale Leases */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Worker Concurrency 1x-8x */}
-        <div className="rounded-[26px] border border-black/[0.06] bg-white/95 p-4 lg:col-span-5">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#111113]">
+      {/* 1-Row Compact System Health Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[24px] border border-black/[0.06] bg-white/95 px-5 py-3.5 shadow-[0_2px_12px_rgba(0,0,0,0.03)]">
+        {/* Workers Compact Selector */}
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[#F5F5F7] text-[#111113]">
               <Cpu className="h-4 w-4" />
-              {pick("Worker Pool Concurrency (1x–8x)", "Worker 併發擴縮 (1x–8x)")}
             </span>
-            <span className="font-mono text-xs text-[#6E6E73] tabular-nums">
-              {workerCtrl ? `${workerCtrl.total_concurrency}x live` : "—"}
-            </span>
+            <div>
+              <div className="text-[10px] font-medium uppercase tracking-wide text-[#86868B]">
+                {pick("Workers", "工作執行緒")}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label={pick("Worker Concurrency", "Worker 併發數")}
+                  value={targetConcurrency}
+                  disabled={scalingValue !== null}
+                  onChange={(e) => void handleScaleConcurrency(Number(e.target.value))}
+                  className="h-6 cursor-pointer rounded-lg border border-black/10 bg-[#F5F5F7] px-2 text-xs font-semibold text-[#111113]"
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <option key={n} value={n}>
+                      {n}x
+                    </option>
+                  ))}
+                </select>
+                {scalingValue !== null ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6E6E73]" />
+                ) : (
+                  <span className="text-xs text-[#6E6E73] tabular-nums">
+                    {workerCtrl ? `${workerCtrl.online_workers} ${pick("online", "線上")}` : "—"}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
-          <div className="mt-3 grid grid-cols-8 gap-1">
-            {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-              <button
-                key={n}
-                type="button"
-                disabled={scalingValue !== null}
-                onClick={() => void handleScaleConcurrency(n)}
-                className={`flex h-9 cursor-pointer items-center justify-center rounded-xl text-xs font-semibold tabular-nums transition active:scale-95 ${
-                  targetConcurrency === n
-                    ? "bg-[#111113] text-white shadow-sm"
-                    : "border border-black/[0.08] bg-[#F5F5F7] text-[#111113] hover:bg-black/[0.08]"
-                }`}
-              >
-                {scalingValue === n ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : `${n}x`}
-              </button>
-            ))}
-          </div>
-        </div>
 
-        {/* Proxy A/B Failover */}
-        <div className="rounded-[26px] border border-black/[0.06] bg-white/95 p-4 lg:col-span-4">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#111113]">
+          <div className="hidden h-7 w-px bg-black/[0.07] sm:block" />
+
+          {/* Proxies Status + Check Health / Test Failover */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[#F5F5F7] text-[#111113]">
               <Network className="h-4 w-4" />
-              {pick("Proxy A/B Failover Pool", "Proxy A/B 容錯池")}
             </span>
-            <div className="flex items-center gap-1">
+            <div>
+              <div className="text-[10px] font-medium uppercase tracking-wide text-[#86868B]">
+                {pick("Proxies", "代理節點")}
+              </div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#111113] tabular-nums">
+                <span
+                  className={`inline-block h-2 w-2 rounded-full ${
+                    healthyProxyCount > 0 ? "bg-emerald-500" : "bg-rose-500"
+                  }`}
+                />
+                <span>
+                  {healthyProxyCount}/{proxies.length} {pick("Healthy", "健康")}
+                </span>
+                {failoverDemo && (
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                    {failoverDemo.active_route}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="ml-1 flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => void handleCheckProxies()}
                 disabled={checkingProxies}
-                className="cursor-pointer rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#111113]"
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 text-[11px] font-medium text-[#111113] transition hover:bg-black/[0.08] disabled:opacity-50"
               >
-                {checkingProxies ? <Loader2 className="h-3 w-3 animate-spin" /> : pick("Check", "檢測")}
+                {checkingProxies && <Loader2 className="h-3 w-3 animate-spin" />}
+                <span>{pick("Check Health", "檢測健康")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => void handleProxyFailoverDemo()}
                 disabled={runningFailover}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#111113] px-2.5 py-1 text-[11px] font-medium text-white"
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 text-[11px] font-medium text-[#111113] transition hover:bg-[#F5F5F7] disabled:opacity-50"
               >
                 {runningFailover && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>{pick("Failover Demo", "容錯演練")}</span>
+                <span>{pick("Test Failover", "測試容錯")}</span>
               </button>
             </div>
           </div>
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
-            {proxies.map((p) => (
-              <span
-                key={p.id}
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${statusPillTone(p.health_status)}`}
-              >
-                <span>{p.name}</span>
-                {p.last_latency_ms !== null && (
-                  <span className="font-mono text-[10px]">{p.last_latency_ms}ms</span>
-                )}
-              </span>
-            ))}
-          </div>
-          {failoverDemo && (
-            <div className="mt-2 truncate text-[11px] text-emerald-700">
-              {pick("Active Route:", "啟用路由:")} {failoverDemo.active_route}
-            </div>
+
+          <div className="hidden h-7 w-px bg-black/[0.07] md:block" />
+
+          {/* Needs Attention Clickable Filter Pill */}
+          <button
+            type="button"
+            onClick={() =>
+              setQueueFilter((prev) => (prev === "attention" ? "all" : "attention"))
+            }
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+              queueFilter === "attention"
+                ? "border-amber-500 bg-amber-100 text-amber-950"
+                : needsAttentionCount > 0
+                  ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  : "border-emerald-200 bg-emerald-50 text-emerald-700"
+            }`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            <span className="tabular-nums">
+              {needsAttentionCount} {pick("Needs Attention", "需處理")}
+            </span>
+          </button>
+
+          {overview && (
+            <span className="hidden rounded-full border border-black/[0.07] bg-[#F5F5F7] px-2.5 py-1 text-[11px] text-[#6E6E73] xl:inline-flex">
+              DB: {overview.database}
+            </span>
           )}
         </div>
 
-        {/* Lease Reclaim & AI Batch */}
-        <div className="flex flex-col justify-between rounded-[26px] border border-black/[0.06] bg-white/95 p-4 lg:col-span-3">
-          <span className="text-xs font-semibold text-[#111113]">
-            {pick("Resilience & AI Queue", "租約回收與 AI 富化")}
-          </span>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void handleReclaimStaleLeases()}
-              disabled={reclaimingLeases}
-              className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-black/[0.1] bg-[#F5F5F7] px-3 py-2 text-xs font-medium text-[#111113] transition hover:bg-black/[0.08] active:scale-[0.98]"
-            >
-              {reclaimingLeases ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-              <span>{pick("Reclaim Stale Leases", "回收逾時租約")}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleRunAiBatch()}
-              disabled={runningAiBatch}
-              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#111113] px-3 py-2 text-xs font-medium text-white transition hover:bg-black/85 active:scale-[0.98]"
-            >
-              {runningAiBatch ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-              <span>AI</span>
-            </button>
-          </div>
+        {/* Recover Stuck Jobs & Enrich with AI */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleReclaimStaleLeases()}
+            disabled={reclaimingLeases}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.1] bg-[#F5F5F7] px-3.5 text-xs font-medium text-[#111113] transition hover:bg-black/[0.08] disabled:opacity-50"
+          >
+            {reclaimingLeases ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3.5 w-3.5" />
+            )}
+            <span>{pick("Recover Stuck Jobs", "恢復卡住任務")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleRunAiBatch()}
+            disabled={runningAiBatch}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#111113] px-3.5 text-xs font-medium text-white transition hover:bg-black/85 disabled:opacity-50"
+          >
+            {runningAiBatch ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+            <span>{pick("Enrich with AI", "AI 批次富化")}</span>
+          </button>
         </div>
       </div>
 
-      {/* Jobs List + Clickable Inspector */}
+      {/* Triage-First Job Queue + Job Inspector */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Jobs List */}
-        <div className="min-w-0 rounded-[28px] border border-black/[0.06] bg-white/95 p-4 lg:col-span-4">
+        {/* LEFT: Triage-First Job Queue */}
+        <div className="min-w-0 rounded-[28px] border border-black/[0.06] bg-white/95 p-5 lg:col-span-4">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#111113]">
-              {pick("Recent Collection Jobs", "近期採集任務")}
+              {pick("Job Queue", "採集任務佇列")}
             </h2>
-            <span className="text-xs text-[#6E6E73] tabular-nums">{jobs.length}</span>
+            <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-xs font-medium text-[#6E6E73] tabular-nums">
+              {filteredJobs.length} / {jobs.length}
+            </span>
           </div>
-          <div className="max-h-[520px] space-y-2 overflow-y-auto pr-1">
-            {jobs.map((j) => {
+
+          {/* Search + Filter Pills */}
+          <div className="mb-3 space-y-2.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#86868B]" />
+              <Input
+                value={jobSearch}
+                onChange={(e) => setJobSearch(e.target.value)}
+                placeholder={pick("Search source, URL, or status…", "搜尋來源、網址或狀態…")}
+                className="h-9 rounded-xl pl-8 text-xs"
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: "all" as const, label: pick("All", "全部"), count: jobs.length },
+                  { id: "attention" as const, label: pick("Needs Attention", "需處理"), count: needsAttentionCount },
+                  { id: "running" as const, label: pick("Running", "執行中"), count: runningCount },
+                  { id: "completed" as const, label: pick("Completed", "已完成"), count: completedCount },
+                ] as const
+              ).map((fp) => {
+                const active = queueFilter === fp.id;
+                return (
+                  <button
+                    key={fp.id}
+                    type="button"
+                    onClick={() => setQueueFilter(fp.id)}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? "border-[#111113] bg-[#111113] text-white"
+                        : "border-black/[0.08] bg-[#F5F5F7] text-[#6E6E73] hover:text-[#111113]"
+                    }`}
+                  >
+                    <span>{fp.label}</span>
+                    <span className="font-mono text-[10px] opacity-80 tabular-nums">{fp.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="max-h-[540px] space-y-2 overflow-y-auto pr-1">
+            {filteredJobs.map((j) => {
               const selected = selectedJobId === j.id;
+              const pageUnit = j.pages_fetched === 1 ? pick("page", "頁") : pick("pages", "頁");
               return (
                 <button
                   key={j.id}
                   type="button"
                   onClick={() => setSelectedJobId(j.id)}
-                  className={`w-full cursor-pointer rounded-2xl border p-3 text-left transition ${
+                  className={`w-full cursor-pointer rounded-2xl border p-3.5 text-left transition ${
                     selected
                       ? "border-[#111113] bg-[#F5F5F7]"
                       : "border-black/[0.06] bg-white hover:bg-[#F5F5F7]/60"
@@ -379,31 +523,36 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                     <span className="truncate text-xs font-semibold text-[#111113]">
                       {j.source_name || j.id.slice(0, 8)}
                     </span>
-                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusPillTone(j.status)}`}>
+                    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusPillTone(j.status)}`}>
                       {j.status}
                     </span>
                   </div>
                   <div className="mt-1 truncate text-[11px] text-[#6E6E73]">{j.target_label || "—"}</div>
-                  <div className="mt-1.5 flex items-center justify-between text-[10px] text-[#86868B] tabular-nums">
-                    <span>
-                      {j.accepted_count} ok · {j.quarantined_count} quar · {j.pages_fetched}p
+                  <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[#6E6E73] tabular-nums">
+                    <span className="truncate">
+                      {j.accepted_count} {pick("verified", "已驗證")} · {j.quarantined_count}{" "}
+                      {pick("flagged", "已標記")} · {j.pages_fetched} {pageUnit}
                     </span>
-                    <span>{formatDuration(j.duration_ms)}</span>
+                    <span className="shrink-0 font-medium text-[#111113]">
+                      {formatDuration(j.duration_ms)}
+                    </span>
                   </div>
                 </button>
               );
             })}
-            {jobs.length === 0 && (
-              <div className="rounded-2xl border border-dashed border-black/10 p-6 text-center text-xs text-[#6E6E73]">
-                {pick("No live jobs yet. Run a crawl from the Playground.", "尚無任務，請由互動工作室啟動採集。")}
+            {filteredJobs.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-black/10 p-8 text-center text-xs text-[#6E6E73]">
+                {jobs.length === 0
+                  ? pick("No collection jobs yet. Run a task from Extract Data.", "尚無採集任務，請從「擷取數據」開始。")
+                  : pick("No jobs match the current filter.", "沒有符合目前篩選條件的任務。")}
               </div>
             )}
           </div>
         </div>
 
-        {/* Job Inspector */}
-        <div className="min-w-0 rounded-[28px] border border-black/[0.06] bg-white/95 p-5 lg:col-span-8">
-          {inspectLoading && !inspected ? (
+        {/* RIGHT: Job Inspector */}
+        <div className="min-w-0 rounded-[28px] border border-black/[0.06] bg-white/95 p-6 lg:col-span-8">
+          {inspectLoading && !activeInspected ? (
             <div className="space-y-4 py-4">
               <div className="flex items-center justify-between">
                 <div className="space-y-2">
@@ -418,73 +567,120 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                 ))}
               </div>
             </div>
-          ) : inspected ? (
+          ) : inspectError ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-rose-200 bg-rose-50/70 px-6 py-14 text-center">
+              <AlertTriangle className="h-7 w-7 text-rose-600" />
+              <div className="mt-2.5 text-sm font-semibold text-rose-950">
+                {pick("Could not load job details", "無法載入任務詳情")}
+              </div>
+              <p className="mt-1 max-w-md text-xs text-rose-800">{inspectError}</p>
+              <button
+                type="button"
+                onClick={onRetryInspect}
+                className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#111113] px-4 py-2 text-xs font-medium text-white transition hover:bg-black/85"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>{pick("Retry", "重試")}</span>
+              </button>
+            </div>
+          ) : activeInspected ? (
             <div className="space-y-4">
-              {inspected.job.error_message && (
+              {activeInspected.job.error_message && (
                 <div className="flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950">
                   <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
                   <div>
                     <span className="font-semibold">
-                      {classifyAccessWall(inspected.job.error_message) === "captcha_blocked"
+                      {classifyAccessWall(activeInspected.job.error_message) === "captcha_blocked"
                         ? pick("CAPTCHA Gate Stopped · ", "CAPTCHA 驗證閘安全停止 · ")
-                        : classifyAccessWall(inspected.job.error_message) === "login_walled"
+                        : classifyAccessWall(activeInspected.job.error_message) === "login_walled"
                           ? pick("Login Wall Stopped · ", "登入牆安全停止 · ")
                           : pick("Job Notice · ", "任務狀態說明 · ")}
                     </span>
-                    <span>{inspected.job.error_message}</span>
+                    <span>{activeInspected.job.error_message}</span>
                   </div>
                 </div>
               )}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] pb-3">
+
+              {/* Inspector Header + Technical Metadata Popover */}
+              <div className="relative flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] pb-3.5">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-sm font-semibold text-[#111113]">
-                      {inspected.job.source_name || inspected.job.id}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-base font-semibold text-[#111113]">
+                      {activeInspected.job.source_name || activeInspected.job.id}
                     </span>
-                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusPillTone(inspected.job.status)}`}>
-                      {inspected.job.status}
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${statusPillTone(activeInspected.job.status)}`}
+                    >
+                      {activeInspected.job.status}
                     </span>
-                  </div>
-                  <div className="mt-0.5 truncate font-mono text-[11px] text-[#86868B]">
-                    {inspected.job.id} · hash {inspected.job.config_hash.slice(0, 12)}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(inspected.job.status === "running" || inspected.job.status === "queued") && (
                     <button
                       type="button"
-                      onClick={() => void handleControlJob(inspected.job.id, "pause")}
+                      onClick={() => setShowTechMeta((v) => !v)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.08] bg-[#F5F5F7] px-2.5 py-0.5 text-[10px] font-medium text-[#6E6E73] transition hover:text-[#111113]"
+                    >
+                      <Info className="h-3 w-3" />
+                      <span>{pick("Technical Metadata", "技術中繼資料")}</span>
+                    </button>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#6E6E73] tabular-nums">
+                    <span>
+                      {activeInspected.job.accepted_count} {pick("verified", "已驗證")} ·{" "}
+                      {activeInspected.job.quarantined_count} {pick("flagged", "已標記")} ·{" "}
+                      {activeInspected.job.pages_fetched}{" "}
+                      {activeInspected.job.pages_fetched === 1 ? pick("page", "頁") : pick("pages", "頁")}
+                    </span>
+                    <span>·</span>
+                    <span>{formatDuration(activeInspected.job.duration_ms)}</span>
+                  </div>
+
+                  {showTechMeta && (
+                    <div className="mt-2 rounded-2xl border border-black/[0.08] bg-[#F5F5F7] px-3.5 py-2.5 font-mono text-[11px] text-[#6E6E73]">
+                      <div>
+                        <span className="text-[#86868B]">Job ID:</span> {activeInspected.job.id}
+                      </div>
+                      <div className="mt-0.5 break-all">
+                        <span className="text-[#86868B]">config_hash:</span> {activeInspected.job.config_hash}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(activeInspected.job.status === "running" || activeInspected.job.status === "queued") && (
+                    <button
+                      type="button"
+                      onClick={() => void handleControlJob(activeInspected.job.id, "pause")}
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-black/10 bg-white px-3 text-xs font-medium"
                     >
                       <Pause className="h-3 w-3" /> {pick("Pause", "暫停")}
                     </button>
                   )}
-                  {(inspected.job.status === "paused" || inspected.job.status === "partial") && (
+                  {(activeInspected.job.status === "paused" || activeInspected.job.status === "partial") && (
                     <button
                       type="button"
-                      onClick={() => void handleControlJob(inspected.job.id, "resume")}
+                      onClick={() => void handleControlJob(activeInspected.job.id, "resume")}
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full bg-[#111113] px-3 text-xs font-medium text-white"
                     >
                       <Play className="h-3 w-3" /> {pick("Resume", "續傳")}
                     </button>
                   )}
-                  {["queued", "running", "paused"].includes(inspected.job.status) && (
+                  {["queued", "running", "paused"].includes(activeInspected.job.status) && (
                     <button
                       type="button"
-                      onClick={() => void handleControlJob(inspected.job.id, "cancel")}
+                      onClick={() => void handleControlJob(activeInspected.job.id, "cancel")}
                       className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-3 text-xs font-medium text-rose-700"
                     >
                       <Square className="h-3 w-3" /> {pick("Cancel", "取消")}
                     </button>
                   )}
                   <a
-                    href={`/api/core/records/export?format=csv&job_id=${inspected.job.id}`}
+                    href={`/api/core/records/export?format=csv&job_id=${activeInspected.job.id}`}
                     className="inline-flex h-8 items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-3 text-xs font-medium text-[#111113]"
                   >
                     <Download className="h-3 w-3" /> CSV
                   </a>
                   <a
-                    href={`/api/core/records/export?format=json&job_id=${inspected.job.id}`}
+                    href={`/api/core/records/export?format=json&job_id=${activeInspected.job.id}`}
                     className="inline-flex h-8 items-center gap-1 rounded-full border border-black/10 bg-[#F5F5F7] px-3 text-xs font-medium text-[#111113]"
                   >
                     <Download className="h-3 w-3" /> JSON
@@ -493,153 +689,163 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
               </div>
 
               {/* Structural Drift Monitor & 0-Network Offline Replay */}
-              {jobDrift && jobDrift.job_id === inspected.job.id && (() => {
-                const isDriftOrQuarantine = jobDrift.drift_detected || jobDrift.quarantined_count > 0;
-                const expanded = isDriftOrQuarantine || showHealthyReplay;
-                return (
-                  <div
-                    className={`space-y-3 rounded-2xl border p-4 text-xs ${
-                      isDriftOrQuarantine
-                        ? "border-amber-200 bg-amber-50/75"
-                        : "border-black/[0.07] bg-[#F5F5F7]/75"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-start gap-2">
-                        {isDriftOrQuarantine ? (
-                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                        ) : (
-                          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-                        )}
-                        <div>
-                          <div className={`flex items-center gap-1.5 font-semibold ${isDriftOrQuarantine ? "text-amber-950" : "text-[#111113]"}`}>
-                            <span>
-                              {jobDrift.drift_detected
-                                ? pick("Structural Drift / Quarantine Alert", "結構漂移 / 資料隔離警報")
-                                : jobDrift.quarantined_count > 0
-                                  ? pick("Quarantined Records Ready for Offline Repair", "發現隔離異常資料（可離線修復）")
-                                  : pick("Drift Monitor: Healthy · Offline Replay Ready", "結構監控：正常 · 支援離線重放")}
-                            </span>
-                            {driftLoading && <Loader2 className="h-3 w-3 animate-spin text-[#86868B]" />}
-                          </div>
-                          <p className={`mt-0.5 text-[11px] ${isDriftOrQuarantine ? "text-amber-900" : "text-[#6E6E73]"}`}>
-                            {jobDrift.reason ||
-                              pick(
-                                `${jobDrift.accepted_count} accepted · ${jobDrift.quarantined_count} quarantined across ${jobDrift.evidence_count} snapshot(s).`,
-                                `${jobDrift.accepted_count} 筆通過 · ${jobDrift.quarantined_count} 筆隔離（共 ${jobDrift.evidence_count} 份快照）。`
-                              )}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${
-                            isDriftOrQuarantine
-                              ? "border-amber-300 bg-white text-amber-900"
-                              : "border-black/10 bg-white text-[#111113]"
-                          }`}
-                        >
-                          {jobDrift.has_saved_html
-                            ? pick("Saved HTML Ready", "已存檔 HTML 可重放")
-                            : pick("No Snapshot On Disk", "磁碟無快照")}
-                        </span>
-                        {!isDriftOrQuarantine && jobDrift.has_saved_html && (
-                          <button
-                            type="button"
-                            onClick={() => setShowHealthyReplay((v) => !v)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#111113] px-3 py-1 text-[11px] font-medium text-white transition hover:bg-black/85"
-                          >
-                            <Zap className="h-3 w-3 text-amber-300" />
-                            <span>
-                              {showHealthyReplay
-                                ? pick("Hide Offline Replay", "收起離線重放")
-                                : pick("⚡ Offline Replay (0 Network Calls)", "⚡ 離線重放（0 次網路請求）")}
-                            </span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {expanded && jobDrift.has_saved_html && (
-                      <>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {jobDrift &&
+                jobDrift.job_id === activeInspected.job.id &&
+                (() => {
+                  const isDriftOrQuarantine = jobDrift.drift_detected || jobDrift.quarantined_count > 0;
+                  const expanded = isDriftOrQuarantine || showHealthyReplay;
+                  return (
+                    <div
+                      className={`space-y-3 rounded-2xl border p-4 text-xs ${
+                        isDriftOrQuarantine
+                          ? "border-amber-200 bg-amber-50/75"
+                          : "border-black/[0.07] bg-[#F5F5F7]/75"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle
+                            className={`mt-0.5 h-4 w-4 shrink-0 ${
+                              isDriftOrQuarantine ? "text-amber-700" : "text-emerald-700"
+                            }`}
+                          />
                           <div>
-                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
-                              {pick("Repaired Item Selector", "修復後項目選擇器")}
-                            </label>
-                            <Input
-                              value={replayItemSelector}
-                              onChange={(e) => setReplayItemSelector(e.target.value)}
-                              placeholder="article.product_pod"
-                              className="h-8 bg-white font-mono text-[11px]"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
-                              {pick("Repaired Title Selector", "修復後標題選擇器")}
-                            </label>
-                            <Input
-                              value={replayTitleSelector}
-                              onChange={(e) => setReplayTitleSelector(e.target.value)}
-                              placeholder="h3 > a::attr(title)"
-                              className="h-8 bg-white font-mono text-[11px]"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
-                              {pick("Repaired Link Selector", "修復後連結選擇器")}
-                            </label>
-                            <Input
-                              value={replayLinkSelector}
-                              onChange={(e) => setReplayLinkSelector(e.target.value)}
-                              placeholder="h3 > a::attr(href)"
-                              className="h-8 bg-white font-mono text-[11px]"
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[10px] font-medium text-[#111113]">
-                              {pick("Extra Selectors (k=sel)", "額外欄位 (鍵=選擇器)")}
-                            </label>
-                            <Input
-                              value={replayExtraSelectors}
-                              onChange={(e) => setReplayExtraSelectors(e.target.value)}
-                              placeholder="price=p.price_color"
-                              className="h-8 bg-white font-mono text-[11px]"
-                            />
+                            <div
+                              className={`flex items-center gap-1.5 font-semibold ${
+                                isDriftOrQuarantine ? "text-amber-950" : "text-[#111113]"
+                              }`}
+                            >
+                              <span>
+                                {jobDrift.drift_detected
+                                  ? pick("Layout Drift Detected · Offline Selector Repair", "偵測到版面漂移 · 離線選擇器修復")
+                                  : jobDrift.quarantined_count > 0
+                                    ? pick("Flagged Records Ready for Offline Repair", "發現已標記資料（可離線修復）")
+                                    : pick("Layout Health: Normal · Offline Replay Ready", "版面結構正常 · 支援離線重放")}
+                              </span>
+                              {driftLoading && <Loader2 className="h-3 w-3 animate-spin text-[#86868B]" />}
+                            </div>
+                            <p
+                              className={`mt-0.5 text-[11px] ${
+                                isDriftOrQuarantine ? "text-amber-900" : "text-[#6E6E73]"
+                              }`}
+                            >
+                              {jobDrift.reason ||
+                                pick(
+                                  `${jobDrift.accepted_count} verified · ${jobDrift.quarantined_count} flagged across ${jobDrift.evidence_count} snapshot(s).`,
+                                  `${jobDrift.accepted_count} 筆已驗證 · ${jobDrift.quarantined_count} 筆已標記（共 ${jobDrift.evidence_count} 份快照）。`
+                                )}
+                            </p>
                           </div>
                         </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={submitOfflineReplay}
-                            disabled={replayingJob || !replayItemSelector.trim()}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#111113] px-4 py-1.5 text-[11px] font-medium text-white shadow-xs transition hover:bg-black/85 disabled:opacity-50"
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${
+                              isDriftOrQuarantine
+                                ? "border-amber-300 bg-white text-amber-900"
+                                : "border-black/10 bg-white text-[#111113]"
+                            }`}
                           >
-                            {replayingJob ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Zap className="h-3.5 w-3.5 text-amber-300" />
-                            )}
-                            <span>
-                              {pick(
-                                "⚡ Replay Saved HTML Offline (0 Network Calls)",
-                                "⚡ 離線重放已存證 HTML（0 次網路請求）"
-                              )}
-                            </span>
-                          </button>
-                          {jobDrift.suggested_recipe && (
-                            <span className="font-mono text-[10px] text-emerald-800">
-                              {pick("Auto-suggested:", "自動建議：")} {jobDrift.suggested_recipe.item_selector} (
-                              {jobDrift.suggested_recipe.valid_count}/{jobDrift.suggested_recipe.sample_count})
-                            </span>
+                            {jobDrift.has_saved_html
+                              ? pick("Saved HTML Ready", "已存檔 HTML 可重放")
+                              : pick("No Snapshot On Disk", "磁碟無快照")}
+                          </span>
+                          {!isDriftOrQuarantine && jobDrift.has_saved_html && (
+                            <button
+                              type="button"
+                              onClick={() => setShowHealthyReplay((v) => !v)}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#111113] px-3 py-1 text-[11px] font-medium text-white transition hover:bg-black/85"
+                            >
+                              <Zap className="h-3 w-3 text-amber-300" />
+                              <span>
+                                {showHealthyReplay
+                                  ? pick("Hide Offline Replay", "收起離線重放")
+                                  : pick("⚡ Offline Replay (0 Network Calls)", "⚡ 離線重放（0 次網路請求）")}
+                              </span>
+                            </button>
                           )}
                         </div>
-                      </>
-                    )}
-                  </div>
-                );
-              })()}
+                      </div>
+
+                      {expanded && jobDrift.has_saved_html && (
+                        <>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[#111113]">
+                                {pick("Repaired Item Selector", "修復後項目選擇器")}
+                              </label>
+                              <Input
+                                value={replayItemSelector}
+                                onChange={(e) => setReplayItemSelector(e.target.value)}
+                                placeholder="article.product_pod"
+                                className="h-8 bg-white font-mono text-[11px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[#111113]">
+                                {pick("Repaired Title Selector", "修復後標題選擇器")}
+                              </label>
+                              <Input
+                                value={replayTitleSelector}
+                                onChange={(e) => setReplayTitleSelector(e.target.value)}
+                                placeholder="h3 > a::attr(title)"
+                                className="h-8 bg-white font-mono text-[11px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[#111113]">
+                                {pick("Repaired Link Selector", "修復後連結選擇器")}
+                              </label>
+                              <Input
+                                value={replayLinkSelector}
+                                onChange={(e) => setReplayLinkSelector(e.target.value)}
+                                placeholder="h3 > a::attr(href)"
+                                className="h-8 bg-white font-mono text-[11px]"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[#111113]">
+                                {pick("Extra Selectors (k=sel)", "額外欄位 (鍵=選擇器)")}
+                              </label>
+                              <Input
+                                value={replayExtraSelectors}
+                                onChange={(e) => setReplayExtraSelectors(e.target.value)}
+                                placeholder="price=p.price_color"
+                                className="h-8 bg-white font-mono text-[11px]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={submitOfflineReplay}
+                              disabled={replayingJob || !replayItemSelector.trim()}
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#111113] px-4 py-1.5 text-[11px] font-medium text-white shadow-xs transition hover:bg-black/85 disabled:opacity-50"
+                            >
+                              {replayingJob ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Zap className="h-3.5 w-3.5 text-amber-300" />
+                              )}
+                              <span>
+                                {pick(
+                                  "⚡ Replay Saved HTML Offline (0 Network Calls)",
+                                  "⚡ 離線重放已存證 HTML（0 次網路請求）"
+                                )}
+                              </span>
+                            </button>
+                            {jobDrift.suggested_recipe && (
+                              <span className="font-mono text-[10px] text-emerald-800">
+                                {pick("Auto-suggested:", "自動建議：")} {jobDrift.suggested_recipe.item_selector} (
+                                {jobDrift.suggested_recipe.valid_count}/{jobDrift.suggested_recipe.sample_count})
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {replayResult && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
@@ -659,7 +865,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
               <div className="flex flex-wrap gap-1.5">
                 {(
                   [
-                    { id: "records", label: `${pick("Records", "紀錄")} (${inspected.records.length})` },
+                    { id: "records", label: `${pick("Records", "紀錄")} (${activeInspected.records.length})` },
                     {
                       id: "diff",
                       label: `${pick("Diff", "差異比對")}${
@@ -668,9 +874,9 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                           : ""
                       }`,
                     },
-                    { id: "quarantined", label: `${pick("Quarantined", "隔離")} (${inspected.quarantined.length})` },
-                    { id: "events", label: `${pick("Events", "事件")} (${inspected.events.length})` },
-                    { id: "evidences", label: `${pick("SHA-256", "存證")} (${inspected.evidences.length})` },
+                    { id: "quarantined", label: `${pick("Flagged", "已標記")} (${activeInspected.quarantined.length})` },
+                    { id: "events", label: `${pick("Events", "事件")} (${activeInspected.events.length})` },
+                    { id: "evidences", label: `${pick("Snapshots", "存證快照")} (${activeInspected.evidences.length})` },
                     { id: "ai", label: `AI (${aiInsights.length})` },
                   ] as const
                 ).map((it) => (
@@ -831,19 +1037,19 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                 </div>
               )}
 
-              {/* QUARANTINED TAB */}
+              {/* QUARANTINED / FLAGGED TAB */}
               {inspectorTab === "quarantined" && (
                 <div className="max-h-[360px] space-y-2 overflow-auto">
-                  {inspected.quarantined.map((q) => (
+                  {activeInspected.quarantined.map((q) => (
                     <div key={q.id} className="rounded-2xl border border-rose-200 bg-rose-50/50 p-3 text-xs">
                       <div className="font-mono text-[11px] text-rose-800">
                         {q.problems.map((p) => `${p.field}: ${p.reason}`).join(" · ")}
                       </div>
                     </div>
                   ))}
-                  {inspected.quarantined.length === 0 && (
+                  {activeInspected.quarantined.length === 0 && (
                     <div className="py-8 text-center text-xs text-[#6E6E73]">
-                      {pick("Zero quarantined rows.", "無隔離異常資料。")}
+                      {pick("Zero flagged rows.", "無標記異常資料。")}
                     </div>
                   )}
                 </div>
@@ -852,7 +1058,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
               {/* EVENTS TAB */}
               {inspectorTab === "events" && (
                 <div className="max-h-[360px] space-y-1.5 overflow-auto">
-                  {inspected.events.map((ev) => (
+                  {activeInspected.events.map((ev) => (
                     <div key={ev.id} className="flex items-start justify-between gap-2 rounded-xl bg-[#F5F5F7]/70 px-3 py-2 text-xs">
                       <div className="min-w-0">
                         <span className="mr-2 font-mono text-[10px] font-semibold uppercase text-[#6E6E73]">
@@ -872,7 +1078,7 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
               {/* EVIDENCES TAB */}
               {inspectorTab === "evidences" && (
                 <div className="max-h-[360px] space-y-2 overflow-auto">
-                  {inspected.evidences.map((ev) => (
+                  {activeInspected.evidences.map((ev) => (
                     <div
                       key={ev.id}
                       className="flex items-center justify-between gap-2 rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/60 p-3 text-xs"
@@ -903,8 +1109,8 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
                       <span>
                         {pick(
-                          "LLM Offline Fallback active — unconfigured AI scores display honestly as — while deterministic capture/SHA-256 runs normally.",
-                          "目前為 LLM 離線備援模式 — 未啟用 AI 評分將以 — 如實顯示，確定性採集與 SHA-256 存證照常運作。"
+                          "Offline Scoring Mode — unconfigured AI scores display honestly as — while deterministic capture/SHA-256 runs normally.",
+                          "目前為離線模式 — 未設定 AI 金鑰時評分以 — 如實顯示，確定性採集與 SHA-256 存證照常運作。"
                         )}
                       </span>
                     </div>
@@ -936,51 +1142,134 @@ export function JobsTelemetryTab(props: JobsTelemetryTabProps) {
         </div>
       </div>
 
-      {/* Telemetry Charts */}
+      {/* Collapsed-by-Default Analytics & Throughput Disclosure Drawer */}
       {telemetry && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="rounded-[28px] border border-black/[0.06] bg-white/95 p-5 lg:col-span-7">
-            <h3 className="mb-3 text-xs font-semibold text-[#111113]">
-              {pick("Recent Job Throughput (Accepted vs Quarantined)", "近期任務吞吐量（有效 vs 隔離）")}
-            </h3>
-            <div className="h-56 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={telemetry.job_series}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E5E5EA" />
-                  <XAxis dataKey="job" tick={{ fontSize: 11 }} />
-                  <YAxis tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Bar dataKey="accepted" fill="#111113" radius={[6, 6, 0, 0]} />
-                  <Bar dataKey="quarantined" fill="#F59E0B" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+        <div className="rounded-[28px] border border-black/[0.06] bg-white/95 shadow-[0_2px_12px_rgba(0,0,0,0.03)]">
+          <button
+            type="button"
+            onClick={() => setShowAnalytics((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between px-6 py-4 text-left"
+          >
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[#F5F5F7] text-[#111113]">
+                <BarChart3 className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="text-sm font-semibold text-[#111113]">
+                  {pick("Analytics & Throughput", "吞吐量與任務狀態分析")}
+                </div>
+                <div className="text-xs text-[#6E6E73] tabular-nums">
+                  {telemetry.total_accepted.toLocaleString()} {pick("verified records", "筆已驗證紀錄")} ·{" "}
+                  {telemetry.total_jobs} {pick("total jobs", "項任務")} ·{" "}
+                  {telemetry.total_quarantined} {pick("flagged", "筆已標記")}
+                </div>
+              </div>
             </div>
-          </div>
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-3 py-1 text-xs font-medium text-[#111113]">
+              {showAnalytics ? pick("Hide Charts", "收合圖表") : pick("Show Charts", "展開圖表")}
+              {showAnalytics ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </span>
+          </button>
 
-          <div className="rounded-[28px] border border-black/[0.06] bg-white/95 p-5 lg:col-span-5">
-            <h3 className="mb-3 text-xs font-semibold text-[#111113]">
-              {pick("Job Status Breakdown", "任務狀態分佈")}
-            </h3>
-            <div className="h-56 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={statusPieData}
-                    dataKey="value"
-                    nameKey="name"
-                    innerRadius={48}
-                    outerRadius={78}
-                    paddingAngle={3}
-                  >
-                    {statusPieData.map((_, i) => (
-                      <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip />
-                </PieChart>
-              </ResponsiveContainer>
+          {showAnalytics && (
+            <div className="grid grid-cols-1 gap-6 border-t border-black/[0.06] p-6 lg:grid-cols-12">
+              {/* Throughput Chart with Readable Job Names / Short Domains */}
+              <div className="lg:col-span-7">
+                <h3 className="mb-3 text-xs font-semibold text-[#111113]">
+                  {pick("Recent Job Throughput (Verified vs Flagged)", "近期任務吞吐量（已驗證 vs 已標記）")}
+                </h3>
+                <div className="h-60 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={chartJobSeries} margin={{ top: 8, right: 12, left: 0, bottom: 16 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#E5E5EA" />
+                      <XAxis
+                        dataKey="label"
+                        tick={{ fontSize: 11, fill: "#6E6E73" }}
+                        interval={0}
+                        angle={-15}
+                        textAnchor="end"
+                        height={44}
+                      />
+                      <YAxis tick={{ fontSize: 11, fill: "#6E6E73" }} />
+                      <Tooltip
+                        formatter={(value, name) => [
+                          value,
+                          name === "accepted"
+                            ? pick("Verified", "已驗證")
+                            : pick("Flagged", "已標記"),
+                        ]}
+                        labelFormatter={(_label, payload) =>
+                          payload && payload[0]?.payload?.fullTitle
+                            ? String(payload[0].payload.fullTitle)
+                            : String(_label)
+                        }
+                      />
+                      <Bar dataKey="accepted" fill="#111113" radius={[6, 6, 0, 0]} />
+                      <Bar dataKey="quarantined" fill="#F59E0B" radius={[6, 6, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              {/* Status Breakdown Donut with Explicit Color Legend + Counts */}
+              <div className="lg:col-span-5">
+                <h3 className="mb-3 text-xs font-semibold text-[#111113]">
+                  {pick("Job Status Breakdown", "任務狀態分佈")}
+                </h3>
+                <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-2">
+                  <div className="h-52 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={statusPieData}
+                          dataKey="value"
+                          nameKey="name"
+                          innerRadius={44}
+                          outerRadius={72}
+                          paddingAngle={3}
+                        >
+                          {statusPieData.map((entry, i) => (
+                            <Cell key={entry.name} fill={statusChartColor(entry.name, i)} />
+                          ))}
+                        </Pie>
+                        <Tooltip />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+
+                  {/* Explicit Color Legend + Counts */}
+                  <div className="space-y-2">
+                    {statusPieData.map((entry, i) => {
+                      const pct =
+                        totalStatusCount > 0 ? Math.round((entry.value / totalStatusCount) * 100) : 0;
+                      return (
+                        <div
+                          key={entry.name}
+                          className="flex items-center justify-between gap-2 rounded-xl bg-[#F5F5F7]/70 px-3 py-1.5 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: statusChartColor(entry.name, i) }}
+                            />
+                            <span className="truncate font-medium capitalize text-[#111113]">
+                              {entry.name}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] text-[#6E6E73] tabular-nums">
+                            {entry.value} ({pct}%)
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {statusPieData.length === 0 && (
+                      <div className="text-xs text-[#6E6E73]">{pick("No status data yet.", "尚無狀態統計。")}</div>
+                    )}
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 

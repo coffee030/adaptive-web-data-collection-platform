@@ -7,6 +7,8 @@ import type {
 import type { BatchMarkdownResponse, NoCssExtractResponse } from "../../lib/coreV8Api";
 
 export type CoreTab = "playground" | "monitors" | "jobs";
+export type MonitorsSubTab = "monitors" | "keys" | "sources";
+export type JobQueueFilter = "all" | "attention" | "running" | "completed";
 export type PlaygroundMode = "css" | "extract" | "markdown" | "map" | "js" | "live";
 export type PlaygroundOutputTab = "table" | "markdown" | "json" | "proof";
 export type OutputTab = PlaygroundOutputTab;
@@ -42,6 +44,7 @@ export interface StarterRecipe {
   titleZh: string;
   badge: string;
   url: string;
+  extractFields: string;
   itemSelector: string;
   titleSelector: string;
   urlSelector: string;
@@ -57,29 +60,12 @@ export interface StarterRecipe {
 
 export const DOMAIN_STARTER_RECIPES: StarterRecipe[] = [
   {
-    id: "tech-news",
-    titleEn: "Tech News",
-    titleZh: "科技新聞清單",
-    badge: "HTTP",
-    url: "https://news.ycombinator.com/",
-    itemSelector: "tr.athing",
-    titleSelector: "span.titleline > a",
-    urlSelector: "span.titleline > a::attr(href)",
-    creatorSelector: "",
-    extraFields: "site=span.sitestr",
-    requiredFields: "title,url",
-    nextSelector: "a.morelink",
-    maxPages: "1",
-    renderMode: "http",
-    maxDepth: "1",
-    linkSelector: "",
-  },
-  {
     id: "ecommerce-books",
-    titleEn: "E-Commerce Prices",
-    titleZh: "電商商品價格",
+    titleEn: "Bookstore Catalog",
+    titleZh: "書店商品目錄",
     badge: "HTTP",
     url: "https://books.toscrape.com/",
+    extractFields: "title, price, rating, url",
     itemSelector: "article.product_pod",
     titleSelector: "h3 > a::attr(title)",
     urlSelector: "h3 > a::attr(href)",
@@ -93,11 +79,31 @@ export const DOMAIN_STARTER_RECIPES: StarterRecipe[] = [
     linkSelector: "",
   },
   {
+    id: "tech-news",
+    titleEn: "Tech News",
+    titleZh: "科技新聞清單",
+    badge: "HTTP",
+    url: "https://news.ycombinator.com/",
+    extractFields: "title, site, url",
+    itemSelector: "tr.athing",
+    titleSelector: "span.titleline > a",
+    urlSelector: "span.titleline > a::attr(href)",
+    creatorSelector: "",
+    extraFields: "site=span.sitestr",
+    requiredFields: "title,url",
+    nextSelector: "a.morelink",
+    maxPages: "1",
+    renderMode: "http",
+    maxDepth: "1",
+    linkSelector: "",
+  },
+  {
     id: "quotes-directory",
     titleEn: "Public Directory",
     titleZh: "公開名言目錄",
     badge: "HTTP",
     url: "https://quotes.toscrape.com/",
+    extractFields: "title, author, tags",
     itemSelector: "div.quote",
     titleSelector: "span.text",
     urlSelector: "span > a::attr(href)",
@@ -116,6 +122,7 @@ export const DOMAIN_STARTER_RECIPES: StarterRecipe[] = [
     titleZh: "動態 JS 渲染",
     badge: "JS",
     url: "https://quotes.toscrape.com/js/",
+    extractFields: "title, author, tags",
     itemSelector: "div.quote",
     titleSelector: "span.text",
     urlSelector: "",
@@ -153,11 +160,36 @@ export const PLAYGROUND_STAGES_ZH = [
 export const LIVE_PROXY_MODE = "auto";
 export const SCHED_MAX_ITEMS = 30;
 
-export const CHART_COLORS = ["#111113", "#10B981", "#F59E0B", "#EF4444", "#3B82F6", "#8B5CF6"];
+export const CHART_COLORS = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444", "#8B5CF6", "#111113"];
+
+const STATUS_COLOR_MAP: Record<string, string> = {
+  completed: "#10B981",
+  running: "#3B82F6",
+  queued: "#0EA5E9",
+  partial: "#F59E0B",
+  paused: "#8B5CF6",
+  failed: "#EF4444",
+  cancelled: "#6E6E73",
+};
+
+export function statusChartColor(status: string, index: number): string {
+  return STATUS_COLOR_MAP[status.toLowerCase()] ?? CHART_COLORS[index % CHART_COLORS.length];
+}
 
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "—";
-  if (ms < 1000) return `${ms}ms`;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec >= 3600) {
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+  if (totalSec >= 60) {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
@@ -181,6 +213,28 @@ export function formatRelativeTime(iso: string | null | undefined, pick: PickFn)
   if (ago < 1) return pick("Just now", "剛剛");
   if (ago < 60) return pick(`${ago}m ago`, `${ago} 分鐘前`);
   return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export function formatDisplayUrl(rawUrl: string): { host: string; path: string; display: string } {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^www\./, "");
+    const path = parsed.pathname === "/" && !parsed.search ? "" : `${parsed.pathname}${parsed.search}`;
+    return { host, path, display: `${host}${path}` };
+  } catch {
+    const stripped = rawUrl.replace(/^https?:\/\/(www\.)?/i, "");
+    return { host: stripped, path: "", display: stripped };
+  }
+}
+
+export function formatEventLabel(evt: string, pick: PickFn): string {
+  if (evt === "job.diff.changed") {
+    return pick("Notify when data changes", "資料異動時通知");
+  }
+  if (evt === "job.completed") {
+    return pick("Notify after every run", "每次任務完成時通知");
+  }
+  return evt;
 }
 
 export function statusPillTone(status: string | null | undefined): string {

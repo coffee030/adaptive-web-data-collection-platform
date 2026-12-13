@@ -66,7 +66,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const toast = useToast();
 
   const [tab, setTab] = useState<CoreTab>("playground");
-  const [playgroundMode, setPlaygroundMode] = useState<PlaygroundMode>("css");
+  const [playgroundMode, setPlaygroundMode] = useState<PlaygroundMode>("extract");
   const [outputTab, setOutputTab] = useState<PlaygroundOutputTab>("table");
   const [apiSnippetLang, setApiSnippetLang] = useState<"curl" | "python">("curl");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -91,15 +91,15 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [loading, setLoading] = useState(false);
 
   // Playground inputs & outputs
-  const [customUrl, setCustomUrl] = useState("https://news.ycombinator.com/");
-  const [customItemSelector, setCustomItemSelector] = useState("tr.athing");
-  const [customTitleSelector, setCustomTitleSelector] = useState("span.titleline > a");
-  const [customUrlSelector, setCustomUrlSelector] = useState("span.titleline > a::attr(href)");
+  const [customUrl, setCustomUrl] = useState("https://books.toscrape.com/");
+  const [customItemSelector, setCustomItemSelector] = useState("article.product_pod");
+  const [customTitleSelector, setCustomTitleSelector] = useState("h3 > a::attr(title)");
+  const [customUrlSelector, setCustomUrlSelector] = useState("h3 > a::attr(href)");
   const [customCreatorSelector, setCustomCreatorSelector] = useState("");
-  const [customExtraFields, setCustomExtraFields] = useState("site=span.sitestr");
+  const [customExtraFields, setCustomExtraFields] = useState("price=p.price_color,availability=p.instock");
   const [customRequiredFields, setCustomRequiredFields] = useState("title,url");
   const [customDomainPrompt, setCustomDomainPrompt] = useState("");
-  const [customNextSelector, setCustomNextSelector] = useState("a.morelink");
+  const [customNextSelector, setCustomNextSelector] = useState("li.next > a");
   const [customMaxPages, setCustomMaxPages] = useState("1");
   const [customMaxDepth, setCustomMaxDepth] = useState("1");
   const [customLinkSelector, setCustomLinkSelector] = useState("");
@@ -145,10 +145,8 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [playgroundNotice, setPlaygroundNotice] = useState<PlaygroundNotice | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
   const [showProofDetails, setShowProofDetails] = useState(false);
-  const [showSourcesPanel, setShowSourcesPanel] = useState(false);
 
   // Schedules form
-  const [schedName, setSchedName] = useState("Hourly Price & Content Monitor");
   const [schedSourceId, setSchedSourceId] = useState("");
   const [schedKeyword, setSchedKeyword] = useState("香港咖啡店");
   const [schedInterval, setSchedInterval] = useState("60");
@@ -157,8 +155,8 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [busySchedId, setBusySchedId] = useState<string | null>(null);
 
   // Webhooks form
-  const [whName, setWhName] = useState("Slack / n8n Change Alert");
-  const [whUrl, setWhUrl] = useState("https://httpbin.org/post");
+  const [whName, setWhName] = useState("Price & Content Change Alert");
+  const [whUrl, setWhUrl] = useState("");
   const [whSourceId, setWhSourceId] = useState("");
   const [whEvents, setWhEvents] = useState<string[]>(["job.diff.changed", "job.completed"]);
   const [creatingWh, setCreatingWh] = useState(false);
@@ -183,6 +181,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [inspected, setInspected] = useState<JobInspectResponse | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("records");
   const [evidenceModal, setEvidenceModal] = useState<EvidenceDetailItem | null>(null);
   const [jobDiff, setJobDiff] = useState<JobDiffResponse | null>(null);
@@ -202,6 +201,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   const loadJobInspection = useCallback(
     async (jobId: string, preserveReplay = false) => {
       setInspectLoading(true);
+      setInspectError(null);
       setDiffLoading(true);
       setDriftLoading(true);
       if (!preserveReplay) {
@@ -219,7 +219,13 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         setAiInsights(insights.filter((it) => it.job_id === jobId));
         setJobDrift(driftData);
       } catch (err) {
-        onError(err instanceof ApiError ? err.message : pick("Failed to load job details", "無法載入任務詳情"));
+        setInspected(null);
+        setJobDiff(null);
+        setAiInsights([]);
+        setJobDrift(null);
+        const msg = err instanceof ApiError ? err.message : pick("Failed to load job details", "無法載入任務詳情");
+        setInspectError(msg);
+        onError(msg);
       } finally {
         setInspectLoading(false);
         setDiffLoading(false);
@@ -373,8 +379,12 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
       .filter(Boolean);
 
   const applyStarterRecipe = (recipe: StarterRecipe) => {
-    setPlaygroundMode(recipe.renderMode === "js" ? "js" : "css");
     setCustomUrl(recipe.url);
+    setExtractFieldsInput(recipe.extractFields);
+    setPlaygroundNotice(null);
+    if (playgroundMode === "css" || playgroundMode === "js") {
+      setPlaygroundMode(recipe.renderMode === "js" ? "js" : "css");
+    }
     setCustomItemSelector(recipe.itemSelector);
     setCustomTitleSelector(recipe.titleSelector);
     setCustomUrlSelector(recipe.urlSelector);
@@ -606,7 +616,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         res.fields.join(", ")
       );
     } catch (err) {
-      recordPlaygroundError(err, "No-CSS extraction failed", "人話拎表失敗", customUrl.trim());
+      recordPlaygroundError(err, "Table extraction failed", "表格擷取失敗", customUrl.trim());
     } finally {
       setRunningExtract(false);
     }
@@ -698,31 +708,6 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
   // Schedules & Webhooks handlers
   const selectedSchedSource = sources.find((s) => s.id === schedSourceId);
   const isLiveSchedSource = selectedSchedSource?.name.toLowerCase().includes("live") ?? false;
-
-  const handleCreateSchedule = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!schedName.trim() || !schedSourceId) return;
-    setCreatingSched(true);
-    try {
-      const created = await api.createSchedule({
-        name: schedName.trim(),
-        source_id: schedSourceId,
-        interval_minutes: Math.max(1, Number(schedInterval) || 60),
-        keyword_override: isLiveSchedSource ? schedKeyword.trim() || undefined : undefined,
-        proxy_mode: schedProxyMode,
-        max_items: isLiveSchedSource ? SCHED_MAX_ITEMS : 30,
-      });
-      await refreshAll();
-      toast.success(
-        pick(`Schedule "${created.name}" created`, `已建立排程「${created.name}」`),
-        pick(`Every ${created.interval_minutes}m`, `每 ${created.interval_minutes} 分鐘執行`)
-      );
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : pick("Create schedule failed", "建立排程失敗"));
-    } finally {
-      setCreatingSched(false);
-    }
-  };
 
   const handleRunScheduleNow = async (s: ScheduledJobItem) => {
     setBusySchedId(s.id);
@@ -1013,7 +998,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
         toast.error(pick("No healthy proxy route found", "未找到可用代理路由"));
       }
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : pick("Failover demo failed", "容錯演練失敗"));
+      toast.error(err instanceof ApiError ? err.message : pick("Failover test failed", "容錯切換測試失敗"));
     } finally {
       setRunningFailover(false);
     }
@@ -1288,15 +1273,6 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     return list;
   }, [inspected, recordSearch, recordSortKey, recordSortDir]);
 
-  const activePipelineStep = useMemo(() => {
-    const st = inspected?.job.status;
-    if (!st) return 0;
-    if (st === "queued") return 1;
-    if (st === "running") return 2;
-    if (st === "completed" || st === "partial") return 5;
-    return 3;
-  }, [inspected]);
-
   const statusPieData = useMemo(() => {
     if (!telemetry) return [];
     return Object.entries(telemetry.status_counts).map(([name, value]) => ({ name, value }));
@@ -1315,53 +1291,44 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
     () => (locale === "zh-HK" ? PLAYGROUND_STAGES_ZH : PLAYGROUND_STAGES_EN),
     [locale]
   );
+  const healthyProxyCount = proxies.filter((p) => p.health_status === "healthy").length;
+  const onlineWorkerCount = workerCtrl?.online_workers ?? 0;
 
   return (
     <div className="min-w-0 space-y-5">
-      {/* Top Ceramic Command Header + Clean 3-Tab Bar */}
-      <div className="flex flex-col gap-3 rounded-[28px] border border-black/[0.06] bg-white/90 p-5 shadow-[0_2px_12px_rgba(0,0,0,0.03)] backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-2xl bg-[#111113] text-white shadow-sm">
-              <Zap className="h-4 w-4" />
-            </span>
-            <h1 className="truncate text-xl font-semibold tracking-tight text-[#111113]">
-              {pick("Collection Core Playground", "Collection Core 開發者與無代碼工作室")}
-            </h1>
-            <span className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 sm:inline-flex">
-              v8.0
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-[#6E6E73]">
-            {pick(
-              "Firecrawl-grade LLM Markdown, Site Mapper, Auto-Detect CSS, and Browse AI Webhooks with SHA-256 provenance.",
-              "支援 LLM Markdown、站點地圖掃描、自動偵測 CSS 與簽章 Webhook 變更監控，全程 SHA-256 存證。"
-            )}
-          </p>
+      {/* Spacious 1-Row Ceramic Header */}
+      <div className="flex flex-col gap-3 rounded-[26px] border border-black/[0.06] bg-white/90 px-5 py-3.5 shadow-[0_2px_12px_rgba(0,0,0,0.03)] backdrop-blur-xl lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex min-w-0 items-center gap-3 shrink-0">
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-2xl bg-[#111113] text-white shadow-sm">
+            <Zap className="h-4 w-4" />
+          </span>
+          <h1 className="whitespace-nowrap text-lg font-semibold tracking-tight text-[#111113]">
+            {pick("Collection Core", "Collection Core 數據核心")}
+          </h1>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-full border border-black/[0.07] bg-[#F5F5F7] p-1">
+        <div className="flex flex-wrap items-center gap-2.5 lg:flex-nowrap">
+          <div className="inline-flex shrink-0 rounded-full border border-black/[0.07] bg-[#F5F5F7] p-1">
             {(
               [
                 {
                   id: "playground",
-                  en: "Playground",
-                  zh: "互動工作室",
+                  en: "Extract Data",
+                  zh: "擷取數據",
                   icon: Sparkles,
                   badge: tableItemCount > 0 || markdownResult ? String(tableItemCount || 1) : undefined,
                 },
                 {
                   id: "monitors",
-                  en: "Monitors & Webhooks",
-                  zh: "排程與 Webhooks",
+                  en: "Monitors & API",
+                  zh: "監控與 API",
                   icon: Webhook,
                   badge: String(schedules.length + webhooks.length),
                 },
                 {
                   id: "jobs",
-                  en: "Jobs & Telemetry",
-                  zh: "任務與遙測",
+                  en: "Admin Console",
+                  zh: "管理控制台",
                   icon: Activity,
                   badge: String(jobs.length),
                 },
@@ -1374,13 +1341,13 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
                   key={t.id}
                   type="button"
                   onClick={() => setTab(t.id)}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-150 active:scale-[0.98] ${
+                  className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-150 active:scale-[0.98] ${
                     active
                       ? "bg-[#111113] text-white shadow-sm"
                       : "text-[#6E6E73] hover:text-[#111113]"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span>{pick(t.en, t.zh)}</span>
                   {"badge" in t && t.badge !== undefined && (
                     <span
@@ -1398,55 +1365,31 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
           <button
             type="button"
+            onClick={() => setTab("jobs")}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border border-black/[0.08] bg-[#F5F5F7]/80 px-3 py-1.5 text-xs font-medium text-[#111113] transition hover:bg-black/[0.06]"
+            title={pick("Open Admin Console", "前往管理控制台")}
+          >
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                onlineWorkerCount > 0 && healthyProxyCount > 0 ? "bg-emerald-500" : "bg-amber-500"
+              }`}
+            />
+            <span className="tabular-nums">
+              {workerCtrl ? onlineWorkerCount : "—"} {pick("Workers", "Workers")} · {healthyProxyCount}/{proxies.length}{" "}
+              {pick("Proxies Online", "代理線上")}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => void refreshAll()}
             disabled={loading}
-            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-black/[0.08] bg-white text-[#111113] transition hover:bg-[#F5F5F7] active:scale-95 disabled:opacity-50"
+            className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-black/[0.08] bg-white text-[#111113] transition hover:bg-[#F5F5F7] active:scale-95 disabled:opacity-50"
             title={pick("Refresh", "重新整理")}
           >
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           </button>
         </div>
-      </div>
-
-      {/* Compact KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {[
-          {
-            label: pick("Active Workers", "線上 Worker"),
-            value: workerCtrl ? `${workerCtrl.total_concurrency}x` : "—",
-            sub: workerCtrl
-              ? `${workerCtrl.online_workers} ${pick("node(s)", "節點")}`
-              : pick("Connecting…", "連線中…"),
-          },
-          {
-            label: pick("Verified Records", "已驗證紀錄"),
-            value: telemetry ? telemetry.total_accepted.toLocaleString() : "—",
-            sub: `${jobs.length} ${pick("live jobs", "個任務")}${overview ? ` · DB ${overview.database}` : ""}`,
-          },
-          {
-            label: pick("Monitors & Hooks", "排程與 Webhook"),
-            value: `${schedules.filter((s) => s.is_enabled).length} / ${webhooks.filter((w) => w.is_enabled).length}`,
-            sub: pick("schedules / webhooks", "排程 / 通知端點"),
-          },
-          {
-            label: pick("Healthy Proxies", "健康代理節點"),
-            value: `${proxies.filter((p) => p.health_status === "healthy").length} / ${proxies.length}`,
-            sub: aiOfflineFallback
-              ? pick("LLM Offline · Deterministic Fallback", "LLM 離線 · 確定性備援")
-              : aiStatus?.provider
-                ? `AI: ${aiStatus.provider}`
-                : "SHA-256 Verified",
-          },
-        ].map((card) => (
-          <div
-            key={card.label}
-            className="rounded-[22px] border border-black/[0.06] bg-white/85 px-4 py-3.5 shadow-[0_1px_4px_rgba(0,0,0,0.02)]"
-          >
-            <div className="text-[11px] font-medium text-[#6E6E73]">{card.label}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums text-[#111113]">{card.value}</div>
-            <div className="mt-0.5 text-[11px] text-[#86868B]">{card.sub}</div>
-          </div>
-        ))}
       </div>
 
       {tab === "playground" && (
@@ -1558,8 +1501,6 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           webhooks={webhooks}
           sources={sources}
           proxies={proxies}
-          schedName={schedName}
-          setSchedName={setSchedName}
           schedSourceId={schedSourceId}
           setSchedSourceId={setSchedSourceId}
           schedKeyword={schedKeyword}
@@ -1571,7 +1512,6 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           isLiveSchedSource={isLiveSchedSource}
           creatingSched={creatingSched}
           busySchedId={busySchedId}
-          handleCreateSchedule={handleCreateSchedule}
           handleRunScheduleNow={handleRunScheduleNow}
           handleToggleSchedule={handleToggleSchedule}
           handleDeleteSchedule={handleDeleteSchedule}
@@ -1589,8 +1529,6 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           handleCreateWebhook={handleCreateWebhook}
           handleTestWebhook={handleTestWebhook}
           handleDeleteWebhook={handleDeleteWebhook}
-          showSourcesPanel={showSourcesPanel}
-          setShowSourcesPanel={setShowSourcesPanel}
           editingSourceId={editingSourceId}
           setEditingSourceId={setEditingSourceId}
           editReqPerMin={editReqPerMin}
@@ -1619,7 +1557,7 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
 
       {tab === "jobs" && (
         <JobsTelemetryTab
-          activePipelineStep={activePipelineStep}
+          overview={overview}
           workerCtrl={workerCtrl}
           targetConcurrency={targetConcurrency}
           scalingValue={scalingValue}
@@ -1638,6 +1576,10 @@ export function CollectionCoreWorkspace({ overview, onError }: Props) {
           selectedJobId={selectedJobId}
           setSelectedJobId={setSelectedJobId}
           inspectLoading={inspectLoading}
+          inspectError={inspectError}
+          onRetryInspect={() => {
+            if (selectedJobId) void loadJobInspection(selectedJobId);
+          }}
           inspected={inspected}
           inspectorTab={inspectorTab}
           setInspectorTab={setInspectorTab}
