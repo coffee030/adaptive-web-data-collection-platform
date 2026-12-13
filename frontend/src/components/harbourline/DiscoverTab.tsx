@@ -3,11 +3,15 @@ import { motion } from "framer-motion";
 import {
   AlertCircle,
   AlertTriangle,
+  Bell,
+  BellRing,
   Check,
   ChevronRight,
   Clock,
   Copy,
+  Download,
   ExternalLink,
+  FileSpreadsheet,
   GitCompare,
   Loader2,
   Lock,
@@ -15,7 +19,9 @@ import {
   MessageSquareText,
   Plus,
   RefreshCw,
+  Scale,
   Search,
+  ShieldCheck,
   Sliders,
   SlidersHorizontal,
   Sparkles,
@@ -31,11 +37,15 @@ import type {
 import {
   copyTextToClipboard,
   type CreatorPipelineItem,
-  type DecisionReportV6,
-  type KolRecommendationV6,
   type OutreachLanguage,
   type SimulatedPlanResponseV6,
 } from "../../lib/harbourlineV6Api";
+import {
+  harbourlineV8Api,
+  type DecisionReportV8,
+  type KolRecommendationV8,
+  type MarketWatchlistItem,
+} from "../../lib/harbourlineV8Api";
 import { useI18n } from "../../lib/i18n";
 import {
   AnimatedNumber,
@@ -119,7 +129,13 @@ export interface DiscoverTabProps {
   refreshingStale: boolean;
   analyzeError: string | null;
   progressIdx: number;
-  report: DecisionReportV6 | null;
+  runId: string | null;
+  report: DecisionReportV8 | null;
+  activeWatchlist: MarketWatchlistItem | null;
+  togglingWatchlist: boolean;
+  handleToggleWatchMarket: () => Promise<void>;
+  copiedNegotiateCreator: string | null;
+  handleCopyNegotiationScript: (kol: KolRecommendationV8) => Promise<void>;
   executeAnalyze: (overrides?: AnalyzeOverrides, forceRefresh?: boolean) => Promise<void>;
   handleAnalyze: (e?: FormEvent, forceRefresh?: boolean) => Promise<void>;
   handleRefreshStale: () => Promise<void>;
@@ -135,7 +151,7 @@ export interface DiscoverTabProps {
   handleApplySensitivity: (patch: SensitivityPatch) => void;
   handlePickUnderBudgetMix: () => void;
 
-  filteredSortedKols: KolRecommendationV6[];
+  filteredSortedKols: KolRecommendationV8[];
   kolSearch: string;
   setKolSearch: (q: string) => void;
   kolPricingFilter: KolPricingFilter;
@@ -150,10 +166,10 @@ export interface DiscoverTabProps {
   pipelineByCreatorKey: Map<string, CreatorPipelineItem>;
   toggleKolSelection: (creatorName: string) => void;
   togglePkCompare: (creatorName: string) => void;
-  handleCopyCardOutreach: (kol: KolRecommendationV6) => Promise<void>;
-  handleOpenLookalike: (kol: KolRecommendationV6) => Promise<void>;
+  handleCopyCardOutreach: (kol: KolRecommendationV8) => Promise<void>;
+  handleOpenLookalike: (kol: KolRecommendationV8) => Promise<void>;
   handleAddCreatorToPipeline: (kol: AddPipelineKolInput) => Promise<void>;
-  onSelectKol: (kol: KolRecommendationV6) => void;
+  onSelectKol: (kol: KolRecommendationV8) => void;
   onOpenPkCompare: () => void;
   onNavigate: (tab: NavSection) => void;
 }
@@ -205,7 +221,13 @@ export function DiscoverTab({
   refreshingStale,
   analyzeError,
   progressIdx,
+  runId,
   report,
+  activeWatchlist,
+  togglingWatchlist,
+  handleToggleWatchMarket,
+  copiedNegotiateCreator,
+  handleCopyNegotiationScript,
   executeAnalyze,
   handleAnalyze,
   handleRefreshStale,
@@ -1272,6 +1294,145 @@ export function DiscoverTab({
             </div>
           )}
 
+          {/* Scraped Market Intelligence Strip (Track A Public Evidence Only) */}
+          {(() => {
+            const mi = report.market_intelligence;
+            const videoCount = mi?.scraped_video_count ?? report.provenance.kol_videos_scraped;
+            const creatorCount = mi?.scraped_creator_count ?? report.kol_recommendations.length;
+            const firstHash = mi?.raw_evidence_hashes?.[0] ?? null;
+            const topSponsors = mi?.competitor_radar ?? [];
+            const topHooks = mi?.winning_hooks ?? [];
+            const cpmVal = mi?.cohort_median_cpm_hkd;
+
+            return (
+              <div className="editorial-card p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-[11px] font-medium text-emerald-800">
+                      <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" />
+                      {pick(
+                        `${videoCount} scraped videos · ${creatorCount} creators · SHA-256 verified`,
+                        `已驗證擷取 ${videoCount} 條影片 · ${creatorCount} 位創作者 · SHA-256 存證`
+                      )}
+                      {firstHash ? ` (${firstHash.slice(0, 8)})` : ""}
+                    </span>
+                    <span className="rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2.5 py-0.5 text-[10px] font-medium text-[#6E6E73]">
+                      {pick("Track A Market Intel", "Track A 公開市場情報")}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={togglingWatchlist}
+                      onClick={() => void handleToggleWatchMarket()}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer disabled:opacity-60 ${
+                        activeWatchlist
+                          ? "border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                          : "border border-[#E7E5E0] bg-white text-[#141413] hover:bg-[#FAF9F5]"
+                      }`}
+                    >
+                      {togglingWatchlist ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : activeWatchlist ? (
+                        <BellRing className="h-3.5 w-3.5 text-emerald-700" />
+                      ) : (
+                        <Bell className="h-3.5 w-3.5" />
+                      )}
+                      {activeWatchlist
+                        ? pick("Watching Market · Unsubscribe", "已追蹤此市場 · 取消追蹤")
+                        : pick("Watch This Market", "追蹤此市場")}
+                    </button>
+                    {runId && (
+                      <>
+                        <a
+                          href={harbourlineV8Api.getDataPackUrl(runId, "csv")}
+                          download
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E0] bg-white px-3 py-1.5 text-xs font-medium text-[#141413] hover:bg-[#FAF9F5]"
+                        >
+                          <FileSpreadsheet className="h-3.5 w-3.5" />
+                          {pick("Export Data Pack (CSV)", "匯出情報包 (CSV)")}
+                        </a>
+                        <a
+                          href={harbourlineV8Api.getDataPackUrl(runId, "json")}
+                          download
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#141413] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#272725]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          JSON
+                        </a>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Compact 3-Tile Market Pulse */}
+                <div className="grid gap-3 md:grid-cols-3">
+                  <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 space-y-1">
+                    <div className="text-[11px] font-medium text-[#6E6E73]">
+                      {pick("Cohort Fair CPM", "同類創作者中位 CPM")}
+                    </div>
+                    <div className="font-mono text-lg font-semibold text-[#141413]">
+                      {cpmVal != null ? `HK$${cpmVal.toLocaleString("en-HK")}` : "—"}
+                    </div>
+                    <div className="text-[11px] text-[#6E6E73]">
+                      {mi?.value_summary
+                        ? pick(
+                            `${mi.value_summary.undervalued_count} undervalued · ${mi.value_summary.fair_count} fair · ${mi.value_summary.overpriced_count} overpriced`,
+                            `${mi.value_summary.undervalued_count} 抵買 · ${mi.value_summary.fair_count} 合理 · ${mi.value_summary.overpriced_count} 偏貴`
+                          )
+                        : "—"}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 space-y-1.5">
+                    <div className="text-[11px] font-medium text-[#6E6E73]">
+                      {pick("Competitor Sponsors", "偵測競品贊助商")}
+                    </div>
+                    {topSponsors.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {topSponsors.slice(0, 4).map((sp) => (
+                          <span
+                            key={sp.brand}
+                            title={sp.sample_creators.join(", ")}
+                            className="rounded-full border border-[#E7E5E0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#141413]"
+                          >
+                            {sp.brand} · {sp.creator_count}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-[#8E8E93]">
+                        {pick("None detected in scraped sample", "樣本中暫無明顯商業贊助")}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-2xl border border-[#E7E5E0] bg-[#FAF9F5] p-3.5 space-y-1.5">
+                    <div className="text-[11px] font-medium text-[#6E6E73]">
+                      {pick("Winning Content Hooks", "高流量內容切入點")}
+                    </div>
+                    {topHooks.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {topHooks.slice(0, 4).map((hk) => (
+                          <span
+                            key={hk.hook}
+                            title={`${hk.video_count} videos · avg ${hk.avg_views.toLocaleString()} views`}
+                            className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-medium text-blue-800"
+                          >
+                            {hk.hook} · {hk.lift_multiplier.toFixed(1)}×
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-[#8E8E93]">—</div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Toolbar: Recency / Freshness / Filter / Sort / Compare / Open Shortlist */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -1659,6 +1820,92 @@ export function DiscoverTab({
                           {kol.ai_insight.brand_fit_notes}
                         </p>
                       )}
+
+                      {/* v8 Deterministic Track A Market Intel Badges */}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        {kol.intel ? (
+                          <>
+                            {kol.intel.momentum_label === "rising_star" ? (
+                              <span className="rounded-full border border-orange-200 bg-orange-50 px-2 py-0.5 font-semibold text-orange-800">
+                                🔥{" "}
+                                {pick(
+                                  `Rising Star (${kol.intel.momentum_pct != null ? `+${kol.intel.momentum_pct}%` : "—"})`,
+                                  `急升潛力 (${kol.intel.momentum_pct != null ? `+${kol.intel.momentum_pct}%` : "—"})`
+                                )}
+                              </span>
+                            ) : kol.intel.momentum_label === "declining" ? (
+                              <span className="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 font-medium text-rose-700">
+                                📉{" "}
+                                {pick(
+                                  `Declining (${kol.intel.momentum_pct != null ? `${kol.intel.momentum_pct}%` : "—"})`,
+                                  `熱度回落 (${kol.intel.momentum_pct != null ? `${kol.intel.momentum_pct}%` : "—"})`
+                                )}
+                              </span>
+                            ) : kol.intel.momentum_label === "steady" ? (
+                              <span className="rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 font-medium text-[#52525B]">
+                                {pick(
+                                  `Steady (${kol.intel.momentum_pct != null ? `${kol.intel.momentum_pct >= 0 ? "+" : ""}${kol.intel.momentum_pct}%` : "—"})`,
+                                  `走勢平穩 (${kol.intel.momentum_pct != null ? `${kol.intel.momentum_pct >= 0 ? "+" : ""}${kol.intel.momentum_pct}%` : "—"})`
+                                )}
+                              </span>
+                            ) : (
+                              <span className="rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 text-[#8E8E93]">
+                                {pick("Momentum: —", "動能: —")}
+                              </span>
+                            )}
+
+                            {kol.intel.value_tier === "undervalued" ? (
+                              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800">
+                                🟢{" "}
+                                {pick(
+                                  `Undervalued (${kol.intel.market_delta_pct != null ? `${kol.intel.market_delta_pct}%` : "—"})`,
+                                  `抵買低估 (${kol.intel.market_delta_pct != null ? `${kol.intel.market_delta_pct}%` : "—"})`
+                                )}
+                              </span>
+                            ) : kol.intel.value_tier === "overpriced" ? (
+                              <span className="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 font-semibold text-rose-700">
+                                🔴{" "}
+                                {pick(
+                                  `Overpriced (${kol.intel.market_delta_pct != null ? `+${kol.intel.market_delta_pct}%` : "—"})`,
+                                  `高於市價 (${kol.intel.market_delta_pct != null ? `+${kol.intel.market_delta_pct}%` : "—"})`
+                                )}
+                              </span>
+                            ) : kol.intel.value_tier === "fair" ? (
+                              <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 font-medium text-blue-700">
+                                {pick("Fair Rate", "合理市價")}
+                              </span>
+                            ) : (
+                              <span className="rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 text-[#8E8E93]">
+                                {pick("Rate: —", "市價: —")}
+                              </span>
+                            )}
+
+                            <span
+                              title={
+                                kol.intel.detected_brands.length > 0
+                                  ? `Detected sponsors: ${kol.intel.detected_brands.join(", ")}`
+                                  : undefined
+                              }
+                              className={`rounded-full border px-2 py-0.5 font-mono ${
+                                kol.intel.ad_fatigue_tier === "saturated"
+                                  ? "border-rose-200 bg-rose-50 text-rose-700"
+                                  : kol.intel.ad_fatigue_tier === "moderate"
+                                    ? "border-amber-200 bg-amber-50 text-amber-800"
+                                    : "border-emerald-200 bg-emerald-50 text-emerald-700"
+                              }`}
+                            >
+                              {pick("Ad Fatigue", "廣告飽和")}{" "}
+                              {kol.intel.ad_saturation_pct != null
+                                ? `${kol.intel.ad_saturation_pct}%`
+                                : "—"}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="rounded-full border border-[#E7E5E0] bg-[#FAF9F5] px-2 py-0.5 text-[#8E8E93]">
+                            {pick("Intel: —", "市場指標: —")}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E5E0] pt-3">
@@ -1715,6 +1962,24 @@ export function DiscoverTab({
                               {pick("Pipeline", "跟進")}
                             </>
                           )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyNegotiationScript(kol)}
+                          title={pick(
+                            "Copy fair-market CPM negotiation script",
+                            "一鍵複製市價 CPM 議價話術"
+                          )}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#E7E5E0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#141413] hover:bg-[#FAF9F5] cursor-pointer"
+                        >
+                          {copiedNegotiateCreator === kol.creator_name ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Scale className="h-3 w-3 text-blue-600" />
+                          )}
+                          {copiedNegotiateCreator === kol.creator_name
+                            ? pick("Copied", "已複製")
+                            : pick("Negotiate (Copy Script)", "複製議價話術")}
                         </button>
                         <button
                           type="button"

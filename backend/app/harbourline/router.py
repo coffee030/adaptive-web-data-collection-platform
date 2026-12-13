@@ -4,7 +4,7 @@ import inspect
 import io
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, StringConstraints
@@ -15,6 +15,7 @@ from app.ai.analyzer import analyze_record, analyze_top_cohort
 from app.celery_app import analyze_job_insights_task, run_collection_job_task
 from app.config import settings
 from app.core.live_discovery import run_live_keyword_scrape
+from app.core.scraper import validate_target_url
 from app.db import get_db
 from app.harbourline.advisor import (
     GOOGLE_TRENDS_CATEGORIES,
@@ -33,6 +34,10 @@ from app.harbourline.advisor import (
     resolve_export_simulation,
     simulate_custom_plan,
 )
+from app.harbourline.market_intel import (
+    build_market_intel_datapack_payload,
+    render_market_intel_datapack_csv,
+)
 from app.harbourline.optimizer import (
     compute_scenario_metrics,
     optimize_budget_dp,
@@ -46,7 +51,9 @@ from app.models import (
     CommercialEvidence,
     CreatorPipelineItem,
     JobStatus,
+    MarketWatchlist,
     ProfileVersion,
+    RawEvidence,
     ResearchRun,
     Source,
     User,
@@ -282,6 +289,17 @@ class UpgradeQuoteRequest(BaseModel):
     ] = "Advertiser Entered Firm Quote"
 
 
+class MarketWatchlistCreate(BaseModel):
+    keyword: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)
+    ]
+    sector: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ] = "Dining"
+    interval_minutes: int = Field(default=1440, ge=15, le=43200)
+    webhook_url: str | None = Field(default=None, max_length=512)
+
+
 def serialize_evidence(row: CommercialEvidence) -> CommercialEvidenceItem:
     return CommercialEvidenceItem(
         id=row.id,
@@ -364,6 +382,16 @@ def _parse_positive_int(raw: str | None) -> int | None:
     return int(num)
 
 
+def _load_evidence_hashes(db: Session, records: list[AcceptedRecord]) -> dict[str, str]:
+    ev_ids = list({r.raw_evidence_id for r in records if r.raw_evidence_id})
+    if not ev_ids:
+        return {}
+    rows = db.execute(
+        select(RawEvidence.id, RawEvidence.content_hash).where(RawEvidence.id.in_(ev_ids))
+    ).all()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
 def _rebuild_run_report(
     db: Session,
     run: ResearchRun,
@@ -378,6 +406,7 @@ def _rebuild_run_report(
         ).all()
     )
     insights_by_record, track_b_rows = _load_insights_and_track_b(db, company_id, records)
+    evidence_hashes = _load_evidence_hashes(db, records)
     updated_report = build_decision_report(
         sector=str(c.get("sector", "Dining")),
         keyword=str(c.get("keyword", "")),
@@ -395,6 +424,7 @@ def _rebuild_run_report(
         content_format=c.get("content_format"),
         creator_tier=c.get("creator_tier"),
         recency_window=str(c.get("recency_window", "12m")),
+        evidence_hashes_by_id=evidence_hashes,
     )
     run.allocation_result = updated_report
     return updated_report
@@ -1134,6 +1164,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         insights_by_record, track_b_rows = _load_insights_and_track_b(
             db, user.company_id, scraped_records
         )
+        evidence_hashes = _load_evidence_hashes(db, scraped_records)
 
         report = build_decision_report(
             sector=payload.sector,
@@ -1152,6 +1183,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             content_format=payload.content_format,
             creator_tier=payload.creator_tier,
             recency_window=payload.recency_window,
+            evidence_hashes_by_id=evidence_hashes,
         )
 
         run = ResearchRun(
@@ -1354,6 +1386,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
             insights_by_record, track_b_rows = _load_insights_and_track_b(
                 db, user.company_id, scraped_records
             )
+            evidence_hashes = _load_evidence_hashes(db, scraped_records)
             updated_report = build_decision_report(
                 sector=eff_sector,
                 keyword=eff_keyword,
@@ -1371,6 +1404,7 @@ def build_harbourline_router(require_company_user) -> APIRouter:
                 content_format=c.get("content_format"),
                 creator_tier=c.get("creator_tier"),
                 recency_window=eff_recency,
+                evidence_hashes_by_id=evidence_hashes,
             )
             run.linked_job_id = job.id
             run.findings = updated_report["provenance"]
@@ -1447,6 +1481,39 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         return Response(
             content=html_doc,
             media_type="text/html; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @router.get("/analyze/{run_id}/data-pack")
+    def export_market_intel_data_pack(
+        run_id: str,
+        user: CompanyUser,
+        db: DbSession,
+        export_format: Literal["csv", "json"] = Query(default="csv", alias="format"),
+    ) -> Response:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        run = db.get(ResearchRun, run_id)
+        if run is None or run.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Analysis run not found")
+        report_data = run.allocation_result or {}
+        if export_format == "json":
+            payload_json = build_market_intel_datapack_payload(
+                run_id=run.id,
+                report=report_data,
+                exported_at=utcnow().isoformat(),
+            )
+            filename = f"harbourline_datapack_{run.id[:8]}.json"
+            return Response(
+                content=json.dumps(payload_json, ensure_ascii=False, indent=2),
+                media_type="application/json",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        csv_bytes = render_market_intel_datapack_csv(report_data)
+        filename = f"harbourline_datapack_{run.id[:8]}.csv"
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
@@ -1854,6 +1921,74 @@ def build_harbourline_router(require_company_user) -> APIRouter:
         row = db.get(CreatorPipelineItem, item_id)
         if row is None or row.company_id != user.company_id:
             raise HTTPException(status_code=404, detail="Pipeline item not found")
+        db.delete(row)
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    def _serialize_watchlist(row: MarketWatchlist) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "company_id": row.company_id,
+            "keyword": row.keyword,
+            "sector": row.sector,
+            "interval_minutes": row.interval_minutes,
+            "webhook_url": row.webhook_url,
+            "is_enabled": row.is_enabled,
+            "last_alert_summary": row.last_alert_summary,
+            "created_at": row.created_at.isoformat(),
+            "updated_at": row.updated_at.isoformat(),
+        }
+
+    @router.get("/watchlists")
+    def list_market_watchlists(user: CompanyUser, db: DbSession) -> list[dict[str, Any]]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        rows = db.scalars(
+            select(MarketWatchlist)
+            .where(MarketWatchlist.company_id == user.company_id)
+            .order_by(MarketWatchlist.created_at.desc())
+        ).all()
+        return [_serialize_watchlist(r) for r in rows]
+
+    @router.post("/watchlists", status_code=status.HTTP_201_CREATED)
+    def create_market_watchlist(
+        payload: MarketWatchlistCreate,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> dict[str, Any]:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        clean_webhook: str | None = None
+        if payload.webhook_url and payload.webhook_url.strip():
+            clean_webhook = payload.webhook_url.strip()
+            try:
+                validate_target_url(clean_webhook, allow_fixture=False)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        row = MarketWatchlist(
+            company_id=user.company_id,
+            keyword=payload.keyword,
+            sector=payload.sector,
+            interval_minutes=payload.interval_minutes,
+            webhook_url=clean_webhook,
+            is_enabled=True,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return _serialize_watchlist(row)
+
+    @router.delete("/watchlists/{watchlist_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_market_watchlist(
+        watchlist_id: str,
+        user: CompanyUser,
+        db: DbSession,
+    ) -> Response:
+        if not user.company_id:
+            raise HTTPException(status_code=403, detail="Company scope required")
+        row = db.get(MarketWatchlist, watchlist_id)
+        if row is None or row.company_id != user.company_id:
+            raise HTTPException(status_code=404, detail="Market watchlist not found")
         db.delete(row)
         db.commit()
         return Response(status_code=status.HTTP_204_NO_CONTENT)

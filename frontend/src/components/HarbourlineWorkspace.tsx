@@ -25,13 +25,17 @@ import {
   CsvImportApiError,
   harbourlineV6Api,
   type CreatorPipelineItem,
-  type DecisionReportV6,
-  type KolRecommendationV6,
   type LookalikeCreator,
   type OutreachLanguage,
   type PipelineStage,
   type SimulatedPlanResponseV6,
 } from "../lib/harbourlineV6Api";
+import {
+  harbourlineV8Api,
+  type DecisionReportV8,
+  type KolRecommendationV8,
+  type MarketWatchlistItem,
+} from "../lib/harbourlineV8Api";
 import { useI18n } from "../lib/i18n";
 import { CreatorProfileView, KolCompareModal } from "./CreatorProfileView";
 import { useToast } from "./ToastProvider";
@@ -106,6 +110,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     locale === "zh-HK" ? "yue" : "en"
   );
   const [copiedCreatorName, setCopiedCreatorName] = useState<string | null>(null);
+  const [copiedNegotiateCreator, setCopiedNegotiateCreator] = useState<string | null>(null);
   const [pkCompareNames, setPkCompareNames] = useState<string[]>([]);
   const [pkCompareOpen, setPkCompareOpen] = useState(false);
 
@@ -114,7 +119,9 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [progressIdx, setProgressIdx] = useState(0);
   const [runId, setRunId] = useState<string | null>(null);
-  const [report, setReport] = useState<DecisionReportV6 | null>(null);
+  const [report, setReport] = useState<DecisionReportV8 | null>(null);
+  const [watchlists, setWatchlists] = useState<MarketWatchlistItem[]>([]);
+  const [togglingWatchlist, setTogglingWatchlist] = useState(false);
 
   const [pickedNames, setPickedNames] = useState<string[]>([]);
   const [aovInput, setAovInput] = useState<string>("280");
@@ -133,7 +140,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const [importingCsv, setImportingCsv] = useState(false);
   const [csvImportResult, setCsvImportResult] = useState<CsvImportResult | null>(null);
 
-  const [activeKol, setActiveKol] = useState<KolRecommendationV6 | null>(null);
+  const [activeKol, setActiveKol] = useState<KolRecommendationV8 | null>(null);
   const [showAudit, setShowAudit] = useState(false);
   const [showTrackBRateCard, setShowTrackBRateCard] = useState(false);
   const [undoEntries, setUndoEntries] = useState<UndoToastEntry[]>([]);
@@ -216,17 +223,19 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [cat, plans, evidence, pipeline] = await Promise.all([
+      const [cat, plans, evidence, pipeline, wl] = await Promise.all([
         api.getHarbourlineCatalog(),
         api.listCampaignPlans(),
         api.listCommercialEvidence(),
         harbourlineV6Api.listPipeline().catch(() => [] as CreatorPipelineItem[]),
+        harbourlineV8Api.listWatchlists().catch(() => [] as MarketWatchlistItem[]),
       ]);
       setCategories(cat.categories);
       setPlatformsCatalog(cat.platforms);
       setSavedPlans(plans);
       setTrackBEvidence(evidence);
       setPipelineItems(pipeline);
+      setWatchlists(wl);
     } catch (err) {
       onError(err instanceof ApiError ? err.message : pick("Failed to load catalog", "無法載入平台資料"));
     }
@@ -248,7 +257,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
   const runSimulation = useCallback(
     async (
       names: string[],
-      currentReport: DecisionReportV6,
+      currentReport: DecisionReportV8,
       currentBudget: number,
       currentPlatforms: string[],
       overrides?: { aov?: number; margin?: number; ctr?: number; cvr?: number; ltv?: number },
@@ -370,7 +379,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
         recency_window: effectiveRecency,
         force_refresh: forceRefresh,
       });
-      const v6Report = res.report as DecisionReportV6;
+      const v6Report = res.report as DecisionReportV8;
       setRunId(res.run_id);
       setReport(v6Report);
       const defaultAov = v6Report.assumptions?.aov_hkd ?? (priceNum || 500);
@@ -503,7 +512,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       });
       if (res.refreshed && res.report) {
         if (res.run_id) setRunId(res.run_id);
-        const refreshedReport = res.report as DecisionReportV6;
+        const refreshedReport = res.report as DecisionReportV8;
         setReport(refreshedReport);
         const validCreatorSet = new Set(
           refreshedReport.kol_recommendations.map((k) => k.creator_name)
@@ -734,7 +743,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     );
   };
 
-  const handleCopyCardOutreach = async (kol: KolRecommendationV6) => {
+  const handleCopyCardOutreach = async (kol: KolRecommendationV8) => {
     if (!report) return;
     const draft = buildOutreachDraft(
       {
@@ -766,6 +775,80 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       );
     } else {
       toast.error(pick("Clipboard unavailable", "無法存取剪貼簿"));
+    }
+  };
+
+  const handleCopyNegotiationScript = async (kol: KolRecommendationV8) => {
+    const script = kol.intel?.negotiation_script;
+    if (!script) {
+      toast.info(pick("No rate benchmark available for this creator", "暫無該創作者的市價對比數據"));
+      return;
+    }
+    const text = cardOutreachLang === "yue" ? script.zh : script.en;
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedNegotiateCreator(kol.creator_name);
+      window.setTimeout(() => {
+        setCopiedNegotiateCreator((prev) => (prev === kol.creator_name ? null : prev));
+      }, 1800);
+      toast.success(
+        pick(
+          `Copied fair-rate negotiation script for ${kol.creator_name}`,
+          `已複製 ${kol.creator_name} 嘅市價議價話術`
+        )
+      );
+    } else {
+      toast.error(pick("Clipboard unavailable", "無法存取剪貼簿"));
+    }
+  };
+
+  const activeWatchlist = useMemo(() => {
+    const kw = (report?.query.keyword ?? keyword).trim().toLowerCase();
+    const sec = (report?.query.sector ?? sector).trim().toLowerCase();
+    if (!kw) return null;
+    return (
+      watchlists.find(
+        (w) =>
+          w.is_enabled &&
+          w.keyword.trim().toLowerCase() === kw &&
+          w.sector.trim().toLowerCase() === sec
+      ) ?? null
+    );
+  }, [watchlists, report, keyword, sector]);
+
+  const handleToggleWatchMarket = async () => {
+    const targetKw = (report?.query.keyword ?? keyword).trim();
+    const targetSec = (report?.query.sector ?? sector).trim() || "Dining";
+    if (!targetKw || togglingWatchlist) return;
+    setTogglingWatchlist(true);
+    try {
+      if (activeWatchlist) {
+        await harbourlineV8Api.deleteWatchlist(activeWatchlist.id);
+        setWatchlists((prev) => prev.filter((w) => w.id !== activeWatchlist.id));
+        toast.info(
+          pick(
+            `Stopped watching "${targetKw}"`,
+            `已取消追蹤市場關鍵字「${targetKw}」`
+          )
+        );
+      } else {
+        const created = await harbourlineV8Api.createWatchlist({
+          keyword: targetKw,
+          sector: targetSec,
+          interval_minutes: 1440,
+        });
+        setWatchlists((prev) => [created, ...prev]);
+        toast.success(
+          pick(
+            `Watching "${targetKw}" (daily alert enabled)`,
+            `已開啟每日追蹤「${targetKw}」市場異動`
+          )
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : pick("Watchlist update failed", "市場追蹤設定失敗"));
+    } finally {
+      setTogglingWatchlist(false);
     }
   };
 
@@ -846,7 +929,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     if (!runId || !val || val < 500) return;
     try {
       const updated = await api.upgradeKolQuote(runId, creatorName, val);
-      const updatedReport = updated.report as DecisionReportV6;
+      const updatedReport = updated.report as DecisionReportV8;
       setReport(updatedReport);
       const refreshedKol =
         updatedReport.kol_recommendations.find((k) => k.creator_name === creatorName) ?? null;
@@ -1107,7 +1190,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
     });
   };
 
-  const handleOpenLookalike = async (kol: KolRecommendationV6) => {
+  const handleOpenLookalike = async (kol: KolRecommendationV8) => {
     setLookalikeSeed(kol.creator_name);
     setLookalikeResults([]);
     setLookalikeOpen(true);
@@ -1188,7 +1271,7 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
       return true;
     });
 
-    const calcNetProfit = (k: KolRecommendationV6) => {
+    const calcNetProfit = (k: KolRecommendationV8) => {
       const views = Math.max(8000, k.observed_views ?? 18000);
       const rev =
         views *
@@ -1472,7 +1555,13 @@ export function HarbourlineWorkspace({ user, onError }: Props) {
               refreshingStale={refreshingStale}
               analyzeError={analyzeError}
               progressIdx={progressIdx}
+              runId={runId}
               report={report}
+              activeWatchlist={activeWatchlist}
+              togglingWatchlist={togglingWatchlist}
+              handleToggleWatchMarket={handleToggleWatchMarket}
+              copiedNegotiateCreator={copiedNegotiateCreator}
+              handleCopyNegotiationScript={handleCopyNegotiationScript}
               executeAnalyze={executeAnalyze}
               handleAnalyze={handleAnalyze}
               handleRefreshStale={handleRefreshStale}

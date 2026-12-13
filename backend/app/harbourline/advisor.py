@@ -13,6 +13,7 @@ import httpx
 
 from app.config import settings
 from app.core.live_discovery import parse_published_age_days
+from app.harbourline.market_intel import build_market_intelligence
 from app.harbourline.optimizer import (
     EligiblePlacement,
     compute_scenario_metrics,
@@ -2668,6 +2669,7 @@ def build_decision_report(
     content_format: str | None = None,
     creator_tier: str | None = None,
     recency_window: str = "12m",
+    evidence_hashes_by_id: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     bench = dict(get_sector_benchmark(sector))
     if product_price_hkd is not None and product_price_hkd > 0:
@@ -3074,6 +3076,14 @@ def build_decision_report(
         kol_candidates=kol_candidates,
     )
 
+    market_intelligence, intel_by_creator = build_market_intelligence(
+        kol_candidates=kol_candidates,
+        records=records,
+        evidence_hashes_by_id=evidence_hashes_by_id,
+    )
+    for c in kol_candidates:
+        c["intel"] = intel_by_creator.get(c["creator_name"])
+
     return {
         "query": {
             "sector": sector,
@@ -3143,6 +3153,7 @@ def build_decision_report(
             ],
         },
         "platform_matrix": platform_matrix,
+        "market_intelligence": market_intelligence,
         "kol_recommendations": kol_candidates[:45],
         "kol_breakdown": kol_breakdown,
         "full_plan": full_plan,

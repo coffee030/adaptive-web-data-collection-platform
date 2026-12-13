@@ -18,6 +18,7 @@ import {
   Download,
   FileSpreadsheet,
   Loader2,
+  ShieldCheck,
   Sliders,
   Upload,
   X,
@@ -28,6 +29,7 @@ import {
   SAMPLE_TRACK_B_CSV,
   type SimulatedPlanResponseV6,
 } from "../../lib/harbourlineV6Api";
+import { computeDiversificationSummary } from "../../lib/harbourlineV8Api";
 import { useI18n } from "../../lib/i18n";
 import { Button, Input } from "../ui";
 import {
@@ -727,6 +729,66 @@ export function BudgetLabTab({
           </div>
         </div>
       </div>
+
+      {/* Risk Diversification Summary (Deterministic Track B Read-Only Check) */}
+      {(() => {
+        const activeRows = activeSim?.kol_breakdown ?? report.kol_breakdown ?? [];
+        const div = computeDiversificationSummary(activeRows);
+        if (div.creatorCount === 0) {
+          return (
+            <div className="editorial-card flex items-center justify-between gap-3 p-4 text-xs text-[#6E6E73]">
+              <span className="font-semibold text-[#141413]">
+                {pick("Risk Diversification Summary", "預算分散風險摘要")}
+              </span>
+              <span className="font-mono">—</span>
+            </div>
+          );
+        }
+        return (
+          <div
+            className={`editorial-card flex flex-wrap items-center justify-between gap-3 p-4 text-xs ${
+              div.isConcentrated
+                ? "border-amber-200 bg-amber-50/70 text-amber-950"
+                : "border-emerald-200 bg-emerald-50/50 text-emerald-950"
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              {div.isConcentrated ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              ) : (
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              )}
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  {div.isConcentrated
+                    ? pick(
+                        `Concentration Risk: ${div.topCreatorName} takes ${div.topSharePct.toFixed(1)}% of allocated spend (> 40% cap).`,
+                        `預算集中風險：${div.topCreatorName} 佔總投放 ${div.topSharePct.toFixed(1)}%（高於 40% 分散上限）。`
+                      )
+                    : pick(
+                        `Balanced Diversification: Top creator (${div.topCreatorName}) is ${div.topSharePct.toFixed(1)}% of spend across ${div.creatorCount} creators.`,
+                        `風險分散良好：最大單一創作者（${div.topCreatorName}）僅佔 ${div.topSharePct.toFixed(1)}%，分散於 ${div.creatorCount} 位創作者。`
+                      )}
+                </div>
+                <div className="text-[11px] opacity-85">
+                  {div.isConcentrated
+                    ? pick(
+                        `Suggested split: keep each creator at or below ${formatHkd(div.suggestedMaxPerCreatorHkd)} (40% of ${formatHkd(div.totalSpendHkd)}) across 3+ creators to reduce single-post variance.`,
+                        `建議分散配置：將單一創作者預算控制於 ${formatHkd(div.suggestedMaxPerCreatorHkd)}（總額 ${formatHkd(div.totalSpendHkd)} 之 40%）或以下，分配予 3 位以上創作者以降低單片表現波動風險。`
+                      )
+                    : pick(
+                        "No single creator exceeds 40% of total campaign spend.",
+                        "沒有任何單一創作者超過總投放預算 40%。"
+                      )}
+                </div>
+              </div>
+            </div>
+            <span className="rounded-full border border-current/20 bg-white/80 px-2.5 py-0.5 font-mono text-[11px] font-semibold">
+              {pick("Max Share", "最高佔比")}: {div.topSharePct.toFixed(1)}%
+            </span>
+          </div>
+        );
+      })()}
 
       {/* Per-KOL Contribution Table */}
       <div className="editorial-card overflow-hidden">
