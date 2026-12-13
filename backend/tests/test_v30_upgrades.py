@@ -1,6 +1,7 @@
 import json
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -314,6 +315,7 @@ def test_harbourline_subcategories_x_platform_and_real_social_links(
 
 def test_core_anti_flag_circuit_breaker_schedules_and_settings(
     v30_env: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Verify custom required_fields in parse_html_items
     items, _ = parse_html_items(
@@ -424,10 +426,26 @@ def test_core_anti_flag_circuit_breaker_schedules_and_settings(
         assert op_client.delete(f"/api/core/schedules/{sched_id}").status_code == 204
 
         # Worker control & Proxy failover demo endpoints
+        from app.celery_app import celery_app
+
+        def _offline_inspect(*_args: Any, **_kwargs: Any) -> Any:
+            raise ConnectionError("broker offline in unit test")
+
+        monkeypatch.setattr(celery_app.control, "inspect", _offline_inspect)
         wc = op_client.get("/api/core/workers/control")
         assert wc.status_code == 200
         assert wc.json()["max_concurrency"] == 8
 
+        orig_get = httpx.Client.get
+
+        def _fast_proxy_get(
+            self: httpx.Client, url: Any, *args: Any, **kwargs: Any
+        ) -> httpx.Response:
+            if str(url).startswith(("http://proxy_", "https://proxy_")):
+                return httpx.Response(200, json={"status": "ok"})
+            return orig_get(self, url, *args, **kwargs)
+
+        monkeypatch.setattr(httpx.Client, "get", _fast_proxy_get)
         fo = op_client.post("/api/core/proxies/failover-demo")
         assert fo.status_code == 200
         assert "steps" in fo.json()
@@ -859,19 +877,26 @@ def test_advisor_preserves_top_video_insight_and_cohort_timeout_handling(
         assert db.query(AIInsight).filter(AIInsight.job_id == job.id).count() == 0
 
         # 2. ThreadPoolExecutor path (http_client=None) respects total_budget_seconds on slow calls
-        def slow_fetch(*args, **kwargs):
-            time.sleep(2.5)
+        import threading
+
+        stop_evt = threading.Event()
+
+        def slow_fetch(*_args, **_kwargs):
+            stop_evt.wait(1.5)
             raise TimeoutError("too slow")
 
         monkeypatch.setattr("app.ai.analyzer._fetch_structured_insight_bounded", slow_fetch)
         t0 = time.monotonic()
-        b_res = analyze_top_cohort(
-            db,
-            [low_rec, high_rec],
-            limit=2,
-            total_budget_seconds=0.6,
-            http_client=None,
-        )
+        try:
+            b_res = analyze_top_cohort(
+                db,
+                [low_rec, high_rec],
+                limit=2,
+                total_budget_seconds=0.6,
+                http_client=None,
+            )
+        finally:
+            stop_evt.set()
         elapsed = time.monotonic() - t0
         assert elapsed < 1.8
         assert b_res["skipped_timeout"] == 2
@@ -946,3 +971,94 @@ def test_advisor_preserves_top_video_insight_and_cohort_timeout_handling(
         assert kol["ai_insight"] is not None
         assert kol["ai_insight"]["status"] == "completed"
         assert kol["ai_insight"]["summary"] == "Viral HK dining tour."
+
+
+def test_live_discovery_parallel_youtube_waves(
+    v30_env: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from app.core.live_discovery import run_live_keyword_scrape
+
+    monkeypatch.setattr(settings, "youtube_api_key", "")
+    active_yt = 0
+    max_concurrent_yt = 0
+    lock = threading.Lock()
+    wave_barrier = threading.Barrier(3, timeout=2.0)
+
+    def _make_yt_html(vid: str, creator: str) -> str:
+        vr = {
+            "videoId": vid,
+            "title": {"runs": [{"text": f"HK Review {vid}"}]},
+            "ownerText": {"runs": [{"text": creator}]},
+            "viewCountText": {"simpleText": "15,000 views"},
+            "publishedTimeText": {"simpleText": "3 days ago"},
+        }
+        payload = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {"itemSectionRenderer": {"contents": [{"videoRenderer": vr}]}}
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        return (
+            "<html><body><script>"
+            f"var ytInitialData = {json.dumps(payload)};"
+            "</script></body></html>"
+        )
+
+    class FakeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def get(self, url: str, **_kwargs: Any) -> httpx.Response:
+            nonlocal active_yt, max_concurrent_yt
+            if "youtube.com/results" in url:
+                with lock:
+                    active_yt += 1
+                    max_concurrent_yt = max(max_concurrent_yt, active_yt)
+                try:
+                    # All 3 waves must arrive concurrently; sequential execution would time out
+                    wave_barrier.wait()
+                finally:
+                    with lock:
+                        active_yt -= 1
+                idx = "w1"
+                if "%E6%8E%A8%E4%BB%8B" in url:
+                    idx = "w2"
+                elif "%E9%96%8B%E7%AE%B1" in url:
+                    idx = "w3"
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", url),
+                    text=_make_yt_html(f"vid_{idx}", f"Creator_{idx}"),
+                )
+            return httpx.Response(
+                200, request=httpx.Request("GET", url), text="<rss><channel/></rss>"
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("app.core.live_discovery.httpx.Client", FakeClient)
+
+    with v30_env() as db:
+        job, rows = run_live_keyword_scrape(
+            db,
+            keyword="咖啡",
+            sector="Dining",
+            language="Cantonese",
+            enrich_social=False,
+            enrich_channel_rss=False,
+        )
+        assert max_concurrent_yt == 3
+        assert job.status == JobStatus.COMPLETED.value
+        assert len(rows) == 3
+        assert {r.payload["creator"] for r in rows} == {"Creator_w1", "Creator_w2", "Creator_w3"}

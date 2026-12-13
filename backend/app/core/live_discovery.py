@@ -223,6 +223,11 @@ def parse_view_count(text: str) -> int | None:
     return None
 
 
+_YT_INITIAL_DATA_ASSIGN_RE = re.compile(
+    r"(?:var\s+|window\[['\"])?ytInitialData(?:['\"]\])?\s*=\s*"
+)
+
+
 def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
     if not html or not html.strip():
         return None
@@ -284,16 +289,11 @@ def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
         if parsed is not None:
             return parsed
 
-    assign_re = re.compile(r"(?:var\s+|window\[['\"])?ytInitialData(?:['\"]\])?\s*=\s*")
     for script in selector.css("script"):
         text = script.text or ""
         if not text:
             continue
-        if script.attrib.get("id") == "yt-initial-data":
-            parsed = _try_decode_at(text, 0)
-            if parsed is not None:
-                return parsed
-        for match in assign_re.finditer(text):
+        for match in _YT_INITIAL_DATA_ASSIGN_RE.finditer(text):
             parsed = _try_decode_at(text, match.end())
             if parsed is not None:
                 return parsed
@@ -853,6 +853,25 @@ def is_search_wall_blocked(status_code: int, final_url: str, html_text: str) -> 
     return False
 
 
+def _with_http_client(
+    http_client: httpx.Client | None,
+    proxy_url: str | None,
+    timeout: float,
+    fn: Any,
+) -> Any:
+    if http_client is not None:
+        return fn(http_client)
+    kwargs: dict[str, Any] = {
+        "headers": YOUTUBE_HEADERS,
+        "follow_redirects": True,
+        "timeout": timeout,
+    }
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    with httpx.Client(**kwargs) as client:
+        return fn(client)
+
+
 def _fetch_channel_social_links(
     channel_url: str,
     *,
@@ -865,13 +884,6 @@ def _fetch_channel_social_links(
         if channel_url.rstrip("/").endswith("/about")
         else f"{channel_url.rstrip('/')}/about"
     )
-    kwargs: dict[str, Any] = {
-        "headers": YOUTUBE_HEADERS,
-        "follow_redirects": True,
-        "timeout": timeout,
-    }
-    if proxy_url:
-        kwargs["proxy"] = proxy_url
 
     def _get(client: httpx.Client) -> dict[str, Any]:
         resp = client.get(about_url, timeout=timeout)
@@ -892,10 +904,7 @@ def _fetch_channel_social_links(
         }
 
     try:
-        if http_client is not None:
-            return _get(http_client)
-        with httpx.Client(**kwargs) as client:
-            return _get(client)
+        return _with_http_client(http_client, proxy_url, timeout, _get)
     except Exception:
         return {"links": {}, "emails": [], "status": "timeout", "channel_id": None}
 
@@ -907,14 +916,6 @@ def _fetch_public_social_og(
     timeout: float = 2.5,
     http_client: httpx.Client | None = None,
 ) -> dict[str, str]:
-    kwargs: dict[str, Any] = {
-        "headers": YOUTUBE_HEADERS,
-        "follow_redirects": True,
-        "timeout": timeout,
-    }
-    if proxy_url:
-        kwargs["proxy"] = proxy_url
-
     def _get(client: httpx.Client) -> dict[str, str]:
         resp = client.get(url, timeout=timeout, follow_redirects=True)
         loc = str(resp.headers.get("location") or "")
@@ -952,10 +953,7 @@ def _fetch_public_social_og(
         return result
 
     try:
-        if http_client is not None:
-            return _get(http_client)
-        with httpx.Client(**kwargs) as client:
-            return _get(client)
+        return _with_http_client(http_client, proxy_url, timeout, _get)
     except Exception:
         return {"status": "channel_linked"}
 
@@ -1156,13 +1154,6 @@ def _fetch_channel_rss_feed(
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     rss_url = YOUTUBE_CHANNEL_RSS_URL.format(channel_id=channel_id)
-    kwargs: dict[str, Any] = {
-        "headers": YOUTUBE_HEADERS,
-        "follow_redirects": True,
-        "timeout": timeout,
-    }
-    if proxy_url:
-        kwargs["proxy"] = proxy_url
 
     def _get(client: httpx.Client) -> list[dict[str, Any]]:
         resp = client.get(rss_url, timeout=timeout)
@@ -1173,10 +1164,7 @@ def _fetch_channel_rss_feed(
         )
 
     try:
-        if http_client is not None:
-            return _get(http_client)
-        with httpx.Client(**kwargs) as client:
-            return _get(client)
+        return _with_http_client(http_client, proxy_url, timeout, _get)
     except Exception:
         return []
 
@@ -1430,7 +1418,7 @@ def _unwrap_ddg_href(raw_href: str) -> str:
 
 def _extract_ddg_creator_name(title: str, handle: str) -> str:
     cleaned = title.strip()
-    for sep in ("(@", "•", "|", " - ", " on X", " on Instagram", " on Threads", " (@"):
+    for sep in ("(@", "•", "|", " - ", " on X", " on Instagram", " on Threads"):
         if sep in cleaned:
             candidate = cleaned.split(sep, 1)[0].strip()
             if candidate:
@@ -1886,6 +1874,51 @@ def run_live_keyword_scrape(
             added += 1
         return added
 
+    def _save_raw_evidence(url: str, http_status: int, content_bytes: bytes) -> str:
+        ev = RawEvidence(
+            job_id=job.id,
+            url=url,
+            http_status=http_status,
+            content_hash=hashlib.sha256(content_bytes).hexdigest(),
+            storage_path="",
+            byte_size=len(content_bytes),
+            captured_at=utcnow(),
+        )
+        db.add(ev)
+        db.flush()
+        ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
+        job.pages_fetched += 1
+        return ev.id
+
+    def _fetch_youtube_wave(
+        wave_idx: int, wave_query: str, yt_url: str, *, per_wave_timeout: float = 8.0
+    ) -> tuple[int, str, str, int, bytes, list[dict[str, Any]], int, Exception | None]:
+        t0 = time.perf_counter()
+        try:
+            resp = client.get(yt_url, timeout=per_wave_timeout)
+            yt_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code != 200:
+                return wave_idx, wave_query, str(resp.url), resp.status_code, b"", [], yt_ms, None
+            content_bytes = resp.content
+            parsed_items = parse_youtube_search_html(
+                resp.text,
+                limit=min(30, yt_cap),
+                recency_window=norm_recency,
+            )
+            return (
+                wave_idx,
+                wave_query,
+                str(resp.url),
+                resp.status_code,
+                content_bytes,
+                parsed_items,
+                yt_ms,
+                None,
+            )
+        except Exception as exc:
+            yt_ms = int((time.perf_counter() - t0) * 1000)
+            return wave_idx, wave_query, yt_url, 0, b"", [], yt_ms, exc
+
     try:
         # 1a. Optional YouTube Data API v3 when YOUTUBE_API_KEY is configured
         used_yt_api = False
@@ -1901,20 +1934,7 @@ def run_live_keyword_scrape(
                 )
                 last_ev_id: str | None = None
                 for ev_url, ev_status, ev_bytes in api_evs:
-                    ev_api = RawEvidence(
-                        job_id=job.id,
-                        url=ev_url,
-                        http_status=ev_status,
-                        content_hash=hashlib.sha256(ev_bytes).hexdigest(),
-                        storage_path="",
-                        byte_size=len(ev_bytes),
-                        captured_at=utcnow(),
-                    )
-                    db.add(ev_api)
-                    db.flush()
-                    ev_api.storage_path = save_capture_bytes(job.id, ev_api.id, ev_bytes)
-                    job.pages_fetched += 1
-                    last_ev_id = ev_api.id
+                    last_ev_id = _save_raw_evidence(ev_url, ev_status, ev_bytes)
                 if api_items and last_ev_id:
                     added_api = _persist_items(api_items, last_ev_id, base_kw, count_yt=True)
                     db.commit()
@@ -1946,65 +1966,91 @@ def run_live_keyword_scrape(
                     level="warning",
                 )
 
-        # 1b. Scrape real YouTube public search pages (primary when API unset, or seamless fallback)
-        if not used_yt_api:
-            for wave_idx, (wave_query, yt_url) in enumerate(yt_queries, start=1):
-                if yt_collected >= yt_cap:
-                    break
-                t0 = time.perf_counter()
+        # 1b. Scrape real YouTube public search pages (parallel waves when API unset/fallback)
+        if not used_yt_api and yt_queries:
+            wave_results: dict[
+                int, tuple[int, str, str, int, bytes, list[dict[str, Any]], int, Exception | None]
+            ] = {}
+            if len(yt_queries) == 1:
+                w_idx, w_q, w_url = 1, yt_queries[0][0], yt_queries[0][1]
                 log_event(
                     db,
                     job.id,
                     "fetching",
-                    f"Wave {wave_idx}/{len(yt_queries)}: Scrapling fetching YouTube '{wave_query}'",
+                    f"Wave {w_idx}/1: Scrapling fetching YouTube '{w_q}'",
+                )
+                wave_results[1] = _fetch_youtube_wave(w_idx, w_q, w_url)
+            else:
+                for wave_idx, (wave_query, _) in enumerate(yt_queries, start=1):
+                    log_event(
+                        db,
+                        job.id,
+                        "fetching",
+                        f"Wave {wave_idx}/{len(yt_queries)}: "
+                        f"Scrapling fetching YouTube '{wave_query}'",
+                    )
+                wave_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(3, len(yt_queries))
                 )
                 try:
-                    yt_resp = client.get(yt_url)
-                    yt_ms = int((time.perf_counter() - t0) * 1000)
-                    if yt_resp.status_code == 200:
-                        content_bytes = yt_resp.content
-                        ev = RawEvidence(
-                            job_id=job.id,
-                            url=str(yt_resp.url),
-                            http_status=yt_resp.status_code,
-                            content_hash=hashlib.sha256(content_bytes).hexdigest(),
-                            storage_path="",
-                            byte_size=len(content_bytes),
-                            captured_at=utcnow(),
-                        )
-                        db.add(ev)
-                        db.flush()
-                        ev.storage_path = save_capture_bytes(job.id, ev.id, content_bytes)
-                        job.pages_fetched += 1
+                    fut_to_idx = {
+                        wave_executor.submit(_fetch_youtube_wave, w_idx, w_q, w_url): w_idx
+                        for w_idx, (w_q, w_url) in enumerate(yt_queries, start=1)
+                    }
+                    done_waves, _ = concurrent.futures.wait(fut_to_idx.keys(), timeout=10.0)
+                    for fut, w_idx in fut_to_idx.items():
+                        if fut in done_waves:
+                            try:
+                                wave_results[w_idx] = fut.result()
+                            except Exception as exc:
+                                w_q, w_url = yt_queries[w_idx - 1]
+                                wave_results[w_idx] = (w_idx, w_q, w_url, 0, b"", [], 0, exc)
+                        else:
+                            w_q, w_url = yt_queries[w_idx - 1]
+                            wave_results[w_idx] = (
+                                w_idx,
+                                w_q,
+                                w_url,
+                                0,
+                                b"",
+                                [],
+                                10000,
+                                TimeoutError("YouTube wave timed out after 10.0s"),
+                            )
+                finally:
+                    wave_executor.shutdown(wait=False, cancel_futures=True)
 
-                        remaining = max(1, yt_cap - yt_collected)
-                        yt_items = parse_youtube_search_html(
-                            yt_resp.text,
-                            limit=min(30, remaining),
-                            recency_window=norm_recency,
-                        )
-                        added_in_wave = _persist_items(yt_items, ev.id, base_kw, count_yt=True)
-                        db.commit()
-                        log_event(
-                            db,
-                            job.id,
-                            "parsing",
-                            f"Wave {wave_idx}: Scrapling extracted {added_in_wave} "
-                            f"new YouTube videos ({yt_collected} total) in {yt_ms}ms",
-                            details={
-                                "source": "youtube",
-                                "wave": wave_idx,
-                                "count": added_in_wave,
-                                "latency_ms": yt_ms,
-                            },
-                        )
-                except Exception as exc:
+            for wave_idx in range(1, len(yt_queries) + 1):
+                if yt_collected >= yt_cap:
+                    break
+                _, _, resp_url, status_code, content_bytes, yt_items, yt_ms, exc = wave_results[
+                    wave_idx
+                ]
+                if exc is not None:
                     log_event(
                         db,
                         job.id,
                         "fetching",
                         f"YouTube wave {wave_idx} skipped/failed: {exc}",
                         level="warning",
+                    )
+                    continue
+                if status_code == 200:
+                    ev_id = _save_raw_evidence(resp_url, status_code, content_bytes)
+                    added_in_wave = _persist_items(yt_items, ev_id, base_kw, count_yt=True)
+                    db.commit()
+                    log_event(
+                        db,
+                        job.id,
+                        "parsing",
+                        f"Wave {wave_idx}: Scrapling extracted {added_in_wave} "
+                        f"new YouTube videos ({yt_collected} total) in {yt_ms}ms",
+                        details={
+                            "source": "youtube",
+                            "wave": wave_idx,
+                            "count": added_in_wave,
+                            "latency_ms": yt_ms,
+                        },
                     )
 
         # 2. Scrape real HK public editorial RSS feed
@@ -2016,23 +2062,11 @@ def run_live_keyword_scrape(
             rss_resp = client.get(rss_url)
             rss_ms = int((time.perf_counter() - t1) * 1000)
             if rss_resp.status_code == 200:
-                content_bytes = rss_resp.content
-                ev2 = RawEvidence(
-                    job_id=job.id,
-                    url=str(rss_resp.url),
-                    http_status=rss_resp.status_code,
-                    content_hash=hashlib.sha256(content_bytes).hexdigest(),
-                    storage_path="",
-                    byte_size=len(content_bytes),
-                    captured_at=utcnow(),
+                ev2_id = _save_raw_evidence(
+                    str(rss_resp.url), rss_resp.status_code, rss_resp.content
                 )
-                db.add(ev2)
-                db.flush()
-                ev2.storage_path = save_capture_bytes(job.id, ev2.id, content_bytes)
-                job.pages_fetched += 1
-
                 rss_items = parse_hk_rss_xml(rss_resp.text, limit=max(1, min(max_rss_items, 20)))
-                added_rss = _persist_items(rss_items, ev2.id, base_kw, count_yt=False)
+                added_rss = _persist_items(rss_items, ev2_id, base_kw, count_yt=False)
                 db.commit()
                 log_event(
                     db,
@@ -2119,20 +2153,7 @@ def run_live_keyword_scrape(
                     s_items = parse_duckduckgo_html(sr.text, platform_filter=plat, limit=6)
                     if not s_items:
                         continue
-                    s_bytes = sr.content
-                    ev3 = RawEvidence(
-                        job_id=job.id,
-                        url=str(sr.url),
-                        http_status=sr.status_code,
-                        content_hash=hashlib.sha256(s_bytes).hexdigest(),
-                        storage_path="",
-                        byte_size=len(s_bytes),
-                        captured_at=utcnow(),
-                    )
-                    db.add(ev3)
-                    db.flush()
-                    ev3.storage_path = save_capture_bytes(job.id, ev3.id, s_bytes)
-                    job.pages_fetched += 1
+                    ev3_id = _save_raw_evidence(str(sr.url), sr.status_code, sr.content)
 
                     for s_it in s_items:
                         if og_probes_used < 10:
@@ -2153,7 +2174,7 @@ def run_live_keyword_scrape(
                                 s_it["social_profiles"][plat_key].update(
                                     {k: v for k, v in og.items() if v}
                                 )
-                    _persist_items(s_items, ev3.id, base_kw, count_yt=False)
+                    _persist_items(s_items, ev3_id, base_kw, count_yt=False)
                 except Exception as exc:
                     log_event(
                         db,
